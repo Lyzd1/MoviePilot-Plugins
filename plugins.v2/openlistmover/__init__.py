@@ -144,7 +144,7 @@ class OpenlistMover(_PluginBase):
     # 插件图标
     plugin_icon = "Ombi_A.png"
     # 插件版本
-    plugin_version = "4.7.1"
+    plugin_version = "4.7.2"
     # 插件作者
     plugin_author = "Lyzd1"
     # 作者主页
@@ -188,8 +188,7 @@ class OpenlistMover(_PluginBase):
     _extra_first_enabled = True
     # {local_dir(str): {
     #     "queues": [{"items": [item...], "deadline": float, "started": bool,
-    #                 "src_dir": str, "wait_since": float|None,
-    #                 "wait_timeout_warned": bool}],
+    #                 "src_dir": str}],
     #     "pending": [{"file_path": str, "src_dir": str, "dst_dir": str,
     #                  "name": str, "ready_at": float}],
     # }}
@@ -198,7 +197,6 @@ class OpenlistMover(_PluginBase):
     _queue_worker_thread: Optional[threading.Thread] = None
     _queue_worker_running = False
     _queue_poll_interval = 0.5  # 队列扫描间隔（秒）
-    _queue_wait_max_seconds = 900  # 队列等待额外文件的总时长上限（秒），0 = 不限
     # ==================================================
 
     # === 新增洗版配置 ===
@@ -303,12 +301,6 @@ class OpenlistMover(_PluginBase):
 
             # === 加载「额外文件优先上传」配置 ===
             self._extra_first_enabled = bool(config.get("extra_first_enabled", True))
-
-            # === 加载队列等待上限配置 ===
-            try:
-                self._queue_wait_max_seconds = int(config.get("queue_wait_max_seconds", 900))
-            except (TypeError, ValueError):
-                self._queue_wait_max_seconds = 900
 
             # === 加载洗版配置 ===
             self._wash_mode_enabled = config.get("wash_mode_enabled", False)
@@ -836,23 +828,6 @@ class OpenlistMover(_PluginBase):
                                 "props": {"cols": 12, "md": 6},
                                 "content": [
                                     {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "queue_wait_max_seconds",
-                                            "label": "队列等待上限 (秒)",
-                                            "type": "number",
-                                            "min": 0,
-                                            "placeholder": "默认 900 (0 = 不限)",
-                                            "hint": "队列等待额外文件的总时长上限，超时告警后强行放行音视频。",
-                                        },
-                                    }
-                                ]
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
                                         "component": "VSwitch",
                                         "props": {
                                             "model": "extra_first_enabled",
@@ -877,7 +852,7 @@ class OpenlistMover(_PluginBase):
                                             "type": "info",
                                             "variant": "tonal",
                                             "title": "额外文件优先上传（按目录上传队列）",
-                                            "text": "开启后，以单个目录（一张专辑/一部剧）为单位区分两类文件：①配置的额外后缀文件（如 .lrc/.txt/.png/.jpg/.yaml/.ass）一出现就立即上传（仅做最多 3 秒、大小连续 1 秒不变的稳定性检查），上传后触发一次「归队」；②音视频文件稳定后各自按「稳定时刻 + 移动延迟」独立等待（pending 独立媒体），不会自动并入已有队列。归队规则：若同目录有尚未开始上传的队列，则把所有 pending 媒体按 ready_at 升序追加到队尾并重置倒计时；若已有队列均已开始上传，则用当前 pending 新建一个队列（与旧队列互不影响）；没有队列时仅在有 pending 时新建。批次队列只有在该目录内不再存在额外文件、且没有额外文件正在上传/等待 STRM 回拷，并到达 deadline 后，才按 FIFO 每轮放行一个。关闭时恢复 4.6.9 行为：每个文件各自稳定检查 + 移动延迟，不排队。",
+                                            "text": "开启后，以单个目录（一张专辑/一部剧）为单位区分两类文件：①配置的额外后缀文件（如 .lrc/.txt/.png/.jpg/.yaml/.ass）一出现就立即上传（仅做最多 3 秒、大小连续 1 秒不变的稳定性检查），上传后触发一次「归队」；②音视频文件稳定后各自按「稳定时刻 + 移动延迟」独立等待（pending 独立媒体），不会自动并入已有队列。归队规则：若同目录有尚未开始上传的队列，则把所有 pending 媒体按 ready_at 升序追加到队尾并重置倒计时；若已有队列均已开始上传，则用当前 pending 新建一个队列（与旧队列互不影响）；没有队列时仅在有 pending 时新建。批次队列仅以自身 deadline 为放行条件，到达 deadline 后按 FIFO 每轮放行一个，不再等待目录内额外文件是否传完。关闭时恢复 4.6.9 行为：每个文件各自稳定检查 + 移动延迟，不排队。",
                                         },
                                     }
                                 ]
@@ -1179,7 +1154,6 @@ class OpenlistMover(_PluginBase):
             "strm_copy_extensions": "", # 额外后缀默认值
             # === 新增配置默认值 ===
             "move_delay_seconds": 0,
-            "queue_wait_max_seconds": 900,
             "extra_first_enabled": True,
             "wash_mode_enabled": False,
             "wash_delay_seconds": 60,
@@ -2291,7 +2265,16 @@ class OpenlistMover(_PluginBase):
         try:
             # 2. 检查是否需要洗版（主动检查类似文件，预检查复用已预填充的目录缓存）
             is_wash = False
-            if self._wash_mode_enabled:
+            # 2.1 大小写不敏感的同名判定：云盘上存在仅大小写不同的同名条目时，
+            #     普通 move 会因目标“已存在”而失败（源文件残留），因此直接按洗版覆盖处理。
+            #     该逻辑对所有后缀（含 .lrc/.jpg 等额外文件）生效。
+            case_target = self._find_case_insensitive_target(dst_dir, name)
+            if case_target is not None and case_target != name:
+                is_wash = True
+                logger.info(
+                    f"文件 {name} 在目标目录存在大小写不同的同名文件 {case_target}，使用覆盖模式"
+                )
+            elif self._wash_mode_enabled:
                 is_wash = self._check_and_clean_similar_files(dst_dir, name)
                 if is_wash:
                     logger.debug(f"洗版模式：已清理类似文件，准备覆盖移动 {name}")
@@ -2315,7 +2298,7 @@ class OpenlistMover(_PluginBase):
                 task_started = True
 
             # 5. 检查是否需要传统洗版（基于 403 错误）
-            elif self._wash_mode_enabled and err_code == 403 and err_msg and "exists" in err_msg:
+            elif self._wash_mode_enabled and err_code == 403 and err_msg and "exists" in str(err_msg).lower():
                 logger.info(f"文件 {name} 已存在，启动传统洗版模式 (覆盖)...")
                 payload["overwrite"] = True
 
@@ -2353,7 +2336,7 @@ class OpenlistMover(_PluginBase):
 
                 self._start_task_monitor()
             else:
-                if err_code != 403 or "exists" not in str(err_msg):
+                if err_code != 403 or "exists" not in str(err_msg).lower():
                     logger.error(f"Openlist API 报告失败: {err_msg} (Payload: {payload})")
 
                 logger.error(f"Openlist API 移动失败: {name}")
@@ -2474,8 +2457,6 @@ class OpenlistMover(_PluginBase):
                     target["items"].extend(pending)
                     state["pending"] = []
                 target["deadline"] = now + self._move_delay_seconds
-                target["wait_since"] = None
-                target["wait_timeout_warned"] = False
                 logger.debug(
                     f"目录 {local_dir} 归队：追加 pending 媒体到未开始队列，"
                     f"队列长度 {len(target['items'])}，deadline=+{self._move_delay_seconds}s"
@@ -2487,8 +2468,6 @@ class OpenlistMover(_PluginBase):
                     "deadline": now + self._move_delay_seconds,
                     "started": False,
                     "src_dir": src_dir or pending[0]["src_dir"],
-                    "wait_since": None,
-                    "wait_timeout_warned": False,
                 }
                 state["queues"].append(queue)
                 state["pending"] = []
@@ -2562,8 +2541,7 @@ class OpenlistMover(_PluginBase):
             self._submit_move(item["src_dir"], item["dst_dir"], item["name"])
 
     def _process_queues_for_dir(self, local_dir: str, now: float):
-        """扫描单个目录：额外文件收尾且到达 deadline 后，逐队列按 FIFO 每次放行一个"""
-        extras_present = self._scan_dir_extras(local_dir)
+        """扫描单个目录：到达 deadline 后，逐队列按 FIFO 每次放行一个"""
         submissions = []
         with self._dir_queues_lock:
             state = self._dir_queues.get(local_dir)
@@ -2575,34 +2553,7 @@ class OpenlistMover(_PluginBase):
                     state["queues"].remove(queue)
                     continue
 
-                # 目录内仍有额外文件 / 额外文件上传、回拷未收尾 → 需要等待
-                wait_reason = None
-                if extras_present:
-                    wait_reason = "目录内仍有额外文件"
-                elif self._dir_has_pending_extra_task(queue.get("src_dir")):
-                    wait_reason = "额外文件上传/回拷未收尾"
-
-                if wait_reason:
-                    if queue.get("wait_since") is None:
-                        queue["wait_since"] = now
-                    waited = now - queue["wait_since"]
-
-                    # 等待兜底上限：超时告警（每轮等待只告警一次）后强行放行
-                    if self._queue_wait_max_seconds > 0 and waited >= self._queue_wait_max_seconds:
-                        if not queue.get("wait_timeout_warned"):
-                            queue["wait_timeout_warned"] = True
-                            logger.warning(
-                                f"目录 {local_dir} 等待额外文件超时（{int(waited)}s），"
-                                f"放行媒体文件 {queue['items'][0]['name']}"
-                            )
-                    else:
-                        logger.debug(f"目录 {local_dir} {wait_reason}，继续等待 ({waited:.1f}s)")
-                        continue
-                else:
-                    # 等待条件解除，重置超时计时
-                    queue["wait_since"] = None
-                    queue["wait_timeout_warned"] = False
-
+                # 队列放行的唯一条件：到达 deadline（不再等待额外文件收尾）
                 if now < queue["deadline"]:
                     continue
 
@@ -2619,44 +2570,6 @@ class OpenlistMover(_PluginBase):
                 continue
             logger.info(f"上传队列放行: {item['name']} (目录 {local_dir})")
             self._submit_move(item["src_dir"], item["dst_dir"], item["name"])
-
-    def _scan_dir_extras(self, local_dir: str) -> bool:
-        """返回目录内当前是否存在额外后缀文件（放行队列前的等待条件之一）"""
-        if not self._strm_copy_extensions_set:
-            return False
-
-        try:
-            with os.scandir(local_dir) as entries:
-                for entry in entries:
-                    try:
-                        if not entry.is_file():
-                            continue
-                    except OSError:
-                        continue
-                    if Path(entry.name).suffix.lower() in self._strm_copy_extensions_set:
-                        return True
-        except OSError:
-            # 目录不存在或不可读：视为没有额外文件，避免永久阻塞队列
-            pass
-        return False
-
-    def _dir_has_pending_extra_task(self, src_dir: str) -> bool:
-        """该目录（Openlist 源目录）是否存在未收尾的额外文件任务"""
-        if not src_dir or not self._strm_copy_extensions_set:
-            return False
-        with task_lock:
-            for task in self._move_tasks:
-                if task.get("src_dir") != src_dir:
-                    continue
-                if not self._is_extra_extension_file(task):
-                    continue
-                status = task.get("status")
-                if status in (TASK_STATUS_WAITING, TASK_STATUS_RUNNING):
-                    return True
-                # 移动已成功但 STRM 回拷未收尾（strm_status 明确终态才放行）
-                if status == TASK_STATUS_SUCCESS and not self._is_strm_final(task.get("strm_status")):
-                    return True
-        return False
 
     # ===== 按目录上传队列结束 =====
 
@@ -2790,7 +2703,7 @@ class OpenlistMover(_PluginBase):
                             return task_id, 200, "Success", is_wash
                         
                         # 检查 403 exists (即使在 200 响应中)
-                        elif not is_wash and response_data_code == 403 and "exists" in response_data_msg:
+                        elif not is_wash and response_data_code == 403 and "exists" in str(response_data_msg).lower():
                             logger.debug(f"检测到文件已存在 (Code {response_data_code}): {response_data_msg}")
                             return None, 403, response_data_msg, False
                         
@@ -2818,7 +2731,7 @@ class OpenlistMover(_PluginBase):
                 err_msg = error_body or str(e)
             
             # 关键：捕获 403 exists
-            if not is_wash and err_code == 403 and "exists" in err_msg:
+            if not is_wash and err_code == 403 and "exists" in str(err_msg).lower():
                 logger.debug(f"检测到文件已存在 (HTTP {e.code}): {err_msg}")
                 return None, 403, err_msg, False
                 
@@ -3215,6 +3128,24 @@ class OpenlistMover(_PluginBase):
         except Exception as e:
             logger.error(f"调用 Openlist Get API 时出错: {e} - {traceback.format_exc()}")
             return None, None  # 结果不明确，应取消操作
+
+    def _find_case_insensitive_target(self, dst_dir: str, name: str) -> Optional[str]:
+        """
+        在目标目录中查找与 name 仅大小写不同（或完全相同）的实际条目名。
+        返回实际条目名；目录列表结果不明确（None）时返回 None（不猜测）。
+        优先返回精确同名条目，其次返回大小写不同的同名条目。
+        """
+        names = self._get_dir_listing_cached(dst_dir)
+        if names is None:
+            return None
+        target_lower = name.lower()
+        for actual in names:
+            if actual == name:
+                return actual
+        for actual in names:
+            if actual.lower() == target_lower:
+                return actual
+        return None
 
     def _check_and_clean_similar_files(self, dst_dir: str, target_file: str) -> bool:
         """
