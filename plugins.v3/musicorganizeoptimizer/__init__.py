@@ -107,7 +107,7 @@ class MusicOrganizeOptimizer(_PluginBase):
         "并在本地元数据路线下把繁体标签转简体"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.0.1"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musicorganizeoptimizer_"
@@ -193,7 +193,16 @@ class MusicOrganizeOptimizer(_PluginBase):
     # ------------------------------------------------------------------ #
     @eventmanager.register(EventType.AudioTransferComplete)
     def on_audio_transfer_complete(self, event: Event) -> None:
-        """音频整理完成：提取本地目标文件，立即投递到后台队列。"""
+        """音频整理完成（非主媒体音频）：交给统一入口处理。"""
+        self._handle_transfer_event(event)
+
+    @eventmanager.register(EventType.TransferComplete)
+    def on_transfer_complete(self, event: Event) -> None:
+        """媒体整理完成：音乐音轨在宿主里被判为主要媒体文件，走的是本事件。"""
+        self._handle_transfer_event(event)
+
+    def _handle_transfer_event(self, event: Event) -> None:
+        """整理完成统一入口：提取本地目标音频文件，立即投递到后台队列。"""
         if not self._enabled:
             return
         try:
