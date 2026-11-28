@@ -87,7 +87,7 @@ class KugouProvider(BaseProvider):
                     continue
                 seen.add(candidate.provider_id)
                 merged.append(candidate)
-            if merged:
+            if merged and rank_candidates(query, merged):
                 break
         return merged
 

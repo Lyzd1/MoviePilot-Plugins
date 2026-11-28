@@ -157,11 +157,19 @@ class NetEaseProvider(BaseProvider):
             if query.primary_artist:
                 terms.append(f"{variant}+{query.primary_artist}")
             terms.append(variant)
+        merged: list[Candidate] = []
+        seen: set[str] = set()
         for term in dict.fromkeys(terms):
-            candidates = self._search_term(term, deadline)
-            if candidates:
-                return candidates
-        return []
+            for candidate in self._search_term(term, deadline):
+                if candidate.provider_id in seen:
+                    continue
+                seen.add(candidate.provider_id)
+                merged.append(candidate)
+            # 首个检索词只要返回了结果就不再继续请求；但结果全部对不上时
+            # （如「英文曲名 + 歌手」搜回一堆无关歌），换下一个检索词再试。
+            if merged and rank_candidates(query, merged):
+                break
+        return merged
 
     def _search_term(self, term: str, deadline: float) -> list[Candidate]:
         """用单个检索词请求网易搜索并投影候选。"""

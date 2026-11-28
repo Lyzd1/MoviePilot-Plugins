@@ -31,6 +31,11 @@ _DURATION_WEAK = 5
 # 标题 / 艺人 / 专辑 / 时长权重
 _TITLE_EXACT = 45
 _TITLE_CONTAINS = 25
+# 同一首歌在不同站点可能登记为不同语言的标题（如 MusicBrainz 的英文曲名 vs
+# 网易云/酷狗的韩文原名）。标题对不上但「艺人全中 + 时长几乎相同 + 专辑一致」
+# 时按别名命中处理，分数低于真实标题命中，避免压过正常结果。
+_TITLE_ALIAS = 20
+_ALIAS_DURATION = 2
 _ARTIST_HIT = 30
 _ARTIST_ALL_BONUS = 5
 _ALBUM_HIT = 10
@@ -187,14 +192,34 @@ def score_candidate(query: LyricsQuery, candidate: Candidate) -> ScoredCandidate
 
     duration_score = 0
     duration_eliminated = False
+    duration_diff: Optional[int] = None
     if query.duration and candidate.duration:
         diff = abs(int(query.duration) - int(candidate.duration))
+        duration_diff = diff
         if diff > _DURATION_ELIMINATE:
             duration_eliminated = True
         elif diff <= _DURATION_STRONG:
             duration_score = _DURATION_STRONG_BONUS
         elif diff <= _DURATION_WEAK:
             duration_score = _DURATION_WEAK_BONUS
+
+    # 跨语言标题别名：曲名写成英文/译文时，CN 站点常只登记原文（韩文/中文）标题。
+    # 艺人全中 + 时长几乎相同 + 专辑一致（查询带专辑时）足以认定同一首歌。
+    # 换票类接口可能不返回专辑，此时要求时长差 ≤1 秒来抵消缺少专辑的风险。
+    alias_album_ok = album_score > 0
+    alias_album_missing = not normalize_text(candidate.album)
+    if (
+        title_score == 0
+        and expected_artists
+        and artist_score == _ARTIST_HIT + _ARTIST_ALL_BONUS
+        and duration_diff is not None
+        and (
+            (alias_album_ok and duration_diff <= _ALIAS_DURATION)
+            or (not expected_album and duration_diff <= _ALIAS_DURATION)
+            or (alias_album_missing and duration_diff <= 1)
+        )
+    ):
+        title_score = _TITLE_ALIAS
 
     eligible = True
     reason = ""
