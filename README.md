@@ -53,6 +53,12 @@ https://raw.githubusercontent.com/Lyzd1/MoviePilot-Plugins/main/package.v2.json
 - **标签**: `音乐` `歌词`
 - **说明**: 通过 `get_module()` 声明 `music_lyrics` / `music_lyrics_candidates`，由宿主刮削链择优落盘。
 
+#### 音乐整理优化 — MusicOrganizeOptimizer
+- **版本**: v1.0.0
+- **功能**: 音乐整理完成、云盘上传前修正已落盘的音频标签：把「有 YEAR 无 DATE」的文件改写为 `DATE=<值>` 并删除 `YEAR`，消除 Emby 音乐库的「年份未知」；走本地元数据路线（标签里没有任何 MusicBrainz 身份）时，把 title/album/albumartist/artist 的繁体标签转简体，避免同一艺人在 Emby 里分裂成简繁两条。
+- **标签**: `音乐`
+- **说明**: 监听 `AudioTransferComplete`，只处理 `local` 存储的音频文件；只改标签，不改文件名/目录名、不移动文件、不做网络请求；保存走「同目录临时副本 + `os.replace`」，失败时原文件保持不变。
+
 ### 分享率
 
 #### BonusExchangePlugin — 魔力兑换助手

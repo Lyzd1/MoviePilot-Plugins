@@ -195,5 +195,17 @@
             "v1.0.1": "新增「内嵌歌词」开关（默认关闭）：开启后对整理完成的本地 FLAC/OGG 音轨，把宿主刚生成的双语旁挂歌词写入内嵌标签（SYNCEDLYRICS 带时间轴、LYRICS 纯文本）并删除旁挂文件；原文件已有内嵌歌词则跳过，其它格式保持旁挂不变。同时监听 AudioTransferComplete（音频整理完成事件），修复此前只订阅 TransferComplete 导致音乐永不触发的问题",
             "v1.0.0": "首个版本：网易云 / QQ 音乐 / 酷狗三源歌词候选；严格匹配；双语按时间戳对齐；限速与缓存。"
         }
+    },
+    "MusicOrganizeOptimizer": {
+        "name": "音乐整理优化",
+        "description": "整理完成时修正音乐标签：补齐 Emby 可识别的 DATE（消除「年份未知」），并在本地元数据路线下把繁体标签转简体",
+        "labels": "音乐",
+        "version": "1.0.0",
+        "author": "Lyzd1",
+        "level": 1,
+        "release": true,
+        "history": {
+            "v1.0.0": "首个版本：监听音频整理完成事件，在云盘上传前把「有 YEAR 无 DATE」的标签改写为 DATE 并删除 YEAR；本地元数据路线（无 MusicBrainz 身份）下把 title/album/albumartist/artist 的繁体转简体；只改标签不改文件名，保存走临时副本 + os.replace"
+        }
     }
 }
