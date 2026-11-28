@@ -208,10 +208,15 @@ def score_candidate(query: LyricsQuery, candidate: Candidate) -> ScoredCandidate
     # 换票类接口可能不返回专辑，此时要求时长差 ≤1 秒来抵消缺少专辑的风险。
     alias_album_ok = album_score > 0
     alias_album_missing = not normalize_text(candidate.album)
+    # 只要有主艺人对上即可：曲目常带 feat. 嘉宾，站点侧嘉宾名可能是译名/汉字写法，
+    # 要求“艺人全中”会让这类曲目永远进不来。
+    primary_artist = normalize_text(query.primary_artist)
+    primary_matched = bool(primary_artist) and any(
+        _compatible_text(primary_artist, cand) for cand in cand_artists
+    )
     if (
         title_score == 0
-        and expected_artists
-        and artist_score == _ARTIST_HIT + _ARTIST_ALL_BONUS
+        and primary_matched
         and duration_diff is not None
         and (
             (alias_album_ok and duration_diff <= _ALIAS_DURATION)
