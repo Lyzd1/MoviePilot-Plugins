@@ -107,7 +107,7 @@ class MusicOrganizeOptimizer(_PluginBase):
         "并在本地元数据路线下把繁体标签转简体"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.0.1"
+    plugin_version = "1.0.2"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musicorganizeoptimizer_"
@@ -209,20 +209,22 @@ class MusicOrganizeOptimizer(_PluginBase):
             event_data = event.event_data or {}
             transfer = self._get(event_data, "transferinfo")
             if transfer is None:
+                logger.debug("【音乐整理优化】事件缺少 transferinfo，跳过")
                 return
             target_item = self._get(transfer, "target_item")
             storage = self._get(target_item, "storage")
             if storage and storage != "local":
-                logger.debug(f"【音乐整理优化】目标存储非 local（{storage}），跳过")
+                logger.info(f"【音乐整理优化】目标存储非 local（{storage}），跳过")
                 return
 
             paths = self._extract_paths(event_data)
             if not paths:
+                logger.info("【音乐整理优化】本次整理没有可处理的本地音频路径，跳过")
                 return
             fallback_year = self._extract_year(event_data)
             for path in paths:
                 self._queue.put((path, fallback_year))
-            logger.debug(
+            logger.info(
                 f"【音乐整理优化】收到整理完成事件，{len(paths)} 个音频文件待检查"
             )
         except Exception as error:  # 事件回调本身绝不抛出
