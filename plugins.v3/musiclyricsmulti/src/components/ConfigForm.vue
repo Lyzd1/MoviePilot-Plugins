@@ -1,5 +1,5 @@
 <script setup>
-import { reactive, watch } from 'vue'
+import { computed } from 'vue'
 import { normalizeConfig } from '../utils.js'
 
 const props = defineProps({
@@ -21,31 +21,16 @@ const translationOptions = [
   { title: '仅原文', value: 'original_only' },
 ]
 
-/** 本地表单：始终是规范化后的完整配置。 */
-const form = reactive(normalizeConfig(props.modelValue))
+/**
+ * 无本地副本的单向数据流：表单值直接由外部 modelValue 规范化得到，
+ * 任何字段变更都立即发出一个完整的新配置，不再有 watcher 回写本地 state。
+ */
+const form = computed(() => normalizeConfig(props.modelValue))
 
-/** 最近一次对外发出的对象，用于区分「自己的回写」和「外部的重新赋值」。 */
-let lastEmitted = null
-
-// 外部传入新配置（例如打开设置对话框时拉到的值）时同步到本地表单。
-watch(
-  () => props.modelValue,
-  value => {
-    if (value === lastEmitted) return
-    Object.assign(form, normalizeConfig(value))
-  },
-)
-
-// 任意字段变化都对外发出完整配置，父组件用 v-model 接收。
-watch(
-  form,
-  () => {
-    const payload = normalizeConfig(form)
-    lastEmitted = payload
-    emit('update:modelValue', payload)
-  },
-  { deep: true },
-)
+/** 修改单个字段：以当前规范值做底，发出完整配置。 */
+function patch(key, value) {
+  emit('update:modelValue', normalizeConfig({ ...form.value, [key]: value }))
+}
 </script>
 
 <template>
@@ -58,12 +43,13 @@ watch(
     <VRow>
       <VCol cols="12">
         <VSwitch
-          v-model="form.enabled"
+          :model-value="form.enabled"
           label="启用插件"
           hint="总开关"
           persistent-hint
           color="primary"
           :disabled="saving"
+          @update:model-value="patch('enabled', $event)"
         />
       </VCol>
     </VRow>
@@ -71,7 +57,7 @@ watch(
     <VRow>
       <VCol cols="12">
         <VSelect
-          v-model="form.enabled_sources"
+          :model-value="form.enabled_sources"
           :items="sourceOptions"
           label="启用的歌词源"
           multiple
@@ -79,6 +65,7 @@ watch(
           hint="三源逐首串行探测；单源失败不影响其它源"
           persistent-hint
           :disabled="saving"
+          @update:model-value="patch('enabled_sources', $event)"
         />
       </VCol>
     </VRow>
@@ -86,17 +73,18 @@ watch(
     <VRow>
       <VCol cols="12" md="6">
         <VSelect
-          v-model="form.translation_mode"
+          :model-value="form.translation_mode"
           :items="translationOptions"
           label="翻译模式"
           hint="仅网易云 tlyric / QQ trans 生效；酷狗无独立翻译轨"
           persistent-hint
           :disabled="saving"
+          @update:model-value="patch('translation_mode', $event)"
         />
       </VCol>
       <VCol cols="12" md="6">
         <VTextField
-          v-model="form.request_interval"
+          :model-value="form.request_interval"
           label="请求间隔（秒）"
           type="number"
           step="0.1"
@@ -105,6 +93,7 @@ watch(
           hint="同一域名相邻请求的最小间隔"
           persistent-hint
           :disabled="saving"
+          @update:model-value="patch('request_interval', $event)"
         />
       </VCol>
     </VRow>
@@ -112,7 +101,7 @@ watch(
     <VRow>
       <VCol cols="12" md="6">
         <VTextField
-          v-model="form.timeout"
+          :model-value="form.timeout"
           label="请求超时（秒）"
           type="number"
           placeholder="8"
@@ -120,11 +109,12 @@ watch(
           hint="单首总预算固定 25 秒"
           persistent-hint
           :disabled="saving"
+          @update:model-value="patch('timeout', $event)"
         />
       </VCol>
       <VCol cols="12" md="6">
         <VTextField
-          v-model="form.max_candidates"
+          :model-value="form.max_candidates"
           label="最多候选数"
           type="number"
           placeholder="4"
@@ -132,6 +122,7 @@ watch(
           hint="每个源最多一条，超出时按匹配分截断"
           persistent-hint
           :disabled="saving"
+          @update:model-value="patch('max_candidates', $event)"
         />
       </VCol>
     </VRow>
@@ -139,7 +130,7 @@ watch(
     <VRow>
       <VCol cols="12" md="6">
         <VTextField
-          v-model="form.mb_query_budget"
+          :model-value="form.mb_query_budget"
           label="MusicBrainz 每小时查询上限"
           type="number"
           placeholder="30"
@@ -147,6 +138,7 @@ watch(
           hint="进程级预算，0 表示关闭自动采集"
           persistent-hint
           :disabled="saving"
+          @update:model-value="patch('mb_query_budget', $event)"
         />
       </VCol>
     </VRow>

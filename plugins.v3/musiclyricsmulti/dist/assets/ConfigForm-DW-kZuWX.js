@@ -166,7 +166,7 @@ const {createTextVNode:_createTextVNode,resolveComponent:_resolveComponent,withC
 
 const _hoisted_1 = { class: "mlm-config-form" };
 
-const {reactive,watch} = await importShared('vue');
+const {computed} = await importShared('vue');
 
 
 const _sfc_main = {
@@ -194,31 +194,16 @@ const translationOptions = [
   { title: '仅原文', value: 'original_only' },
 ];
 
-/** 本地表单：始终是规范化后的完整配置。 */
-const form = reactive(normalizeConfig(props.modelValue));
+/**
+ * 无本地副本的单向数据流：表单值直接由外部 modelValue 规范化得到，
+ * 任何字段变更都立即发出一个完整的新配置，不再有 watcher 回写本地 state。
+ */
+const form = computed(() => normalizeConfig(props.modelValue));
 
-/** 最近一次对外发出的对象，用于区分「自己的回写」和「外部的重新赋值」。 */
-let lastEmitted = null;
-
-// 外部传入新配置（例如打开设置对话框时拉到的值）时同步到本地表单。
-watch(
-  () => props.modelValue,
-  value => {
-    if (value === lastEmitted) return
-    Object.assign(form, normalizeConfig(value));
-  },
-);
-
-// 任意字段变化都对外发出完整配置，父组件用 v-model 接收。
-watch(
-  form,
-  () => {
-    const payload = normalizeConfig(form);
-    lastEmitted = payload;
-    emit('update:modelValue', payload);
-  },
-  { deep: true },
-);
+/** 修改单个字段：以当前规范值做底，发出完整配置。 */
+function patch(key, value) {
+  emit('update:modelValue', normalizeConfig({ ...form.value, [key]: value }));
+}
 
 return (_ctx, _cache) => {
   const _component_VAlert = _resolveComponent("VAlert");
@@ -245,14 +230,14 @@ return (_ctx, _cache) => {
         _createVNode(_component_VCol, { cols: "12" }, {
           default: _withCtx(() => [
             _createVNode(_component_VSwitch, {
-              modelValue: form.enabled,
-              "onUpdate:modelValue": _cache[0] || (_cache[0] = $event => ((form.enabled) = $event)),
+              "model-value": form.value.enabled,
               label: "启用插件",
               hint: "总开关",
               "persistent-hint": "",
               color: "primary",
-              disabled: __props.saving
-            }, null, 8, ["modelValue", "disabled"])
+              disabled: __props.saving,
+              "onUpdate:modelValue": _cache[0] || (_cache[0] = $event => (patch('enabled', $event)))
+            }, null, 8, ["model-value", "disabled"])
           ]),
           _: 1
         })
@@ -264,16 +249,16 @@ return (_ctx, _cache) => {
         _createVNode(_component_VCol, { cols: "12" }, {
           default: _withCtx(() => [
             _createVNode(_component_VSelect, {
-              modelValue: form.enabled_sources,
-              "onUpdate:modelValue": _cache[1] || (_cache[1] = $event => ((form.enabled_sources) = $event)),
+              "model-value": form.value.enabled_sources,
               items: sourceOptions,
               label: "启用的歌词源",
               multiple: "",
               chips: "",
               hint: "三源逐首串行探测；单源失败不影响其它源",
               "persistent-hint": "",
-              disabled: __props.saving
-            }, null, 8, ["modelValue", "disabled"])
+              disabled: __props.saving,
+              "onUpdate:modelValue": _cache[1] || (_cache[1] = $event => (patch('enabled_sources', $event)))
+            }, null, 8, ["model-value", "disabled"])
           ]),
           _: 1
         })
@@ -288,14 +273,14 @@ return (_ctx, _cache) => {
         }, {
           default: _withCtx(() => [
             _createVNode(_component_VSelect, {
-              modelValue: form.translation_mode,
-              "onUpdate:modelValue": _cache[2] || (_cache[2] = $event => ((form.translation_mode) = $event)),
+              "model-value": form.value.translation_mode,
               items: translationOptions,
               label: "翻译模式",
               hint: "仅网易云 tlyric / QQ trans 生效；酷狗无独立翻译轨",
               "persistent-hint": "",
-              disabled: __props.saving
-            }, null, 8, ["modelValue", "disabled"])
+              disabled: __props.saving,
+              "onUpdate:modelValue": _cache[2] || (_cache[2] = $event => (patch('translation_mode', $event)))
+            }, null, 8, ["model-value", "disabled"])
           ]),
           _: 1
         }),
@@ -305,8 +290,7 @@ return (_ctx, _cache) => {
         }, {
           default: _withCtx(() => [
             _createVNode(_component_VTextField, {
-              modelValue: form.request_interval,
-              "onUpdate:modelValue": _cache[3] || (_cache[3] = $event => ((form.request_interval) = $event)),
+              "model-value": form.value.request_interval,
               label: "请求间隔（秒）",
               type: "number",
               step: "0.1",
@@ -314,8 +298,9 @@ return (_ctx, _cache) => {
               variant: "outlined",
               hint: "同一域名相邻请求的最小间隔",
               "persistent-hint": "",
-              disabled: __props.saving
-            }, null, 8, ["modelValue", "disabled"])
+              disabled: __props.saving,
+              "onUpdate:modelValue": _cache[3] || (_cache[3] = $event => (patch('request_interval', $event)))
+            }, null, 8, ["model-value", "disabled"])
           ]),
           _: 1
         })
@@ -330,16 +315,16 @@ return (_ctx, _cache) => {
         }, {
           default: _withCtx(() => [
             _createVNode(_component_VTextField, {
-              modelValue: form.timeout,
-              "onUpdate:modelValue": _cache[4] || (_cache[4] = $event => ((form.timeout) = $event)),
+              "model-value": form.value.timeout,
               label: "请求超时（秒）",
               type: "number",
               placeholder: "8",
               variant: "outlined",
               hint: "单首总预算固定 25 秒",
               "persistent-hint": "",
-              disabled: __props.saving
-            }, null, 8, ["modelValue", "disabled"])
+              disabled: __props.saving,
+              "onUpdate:modelValue": _cache[4] || (_cache[4] = $event => (patch('timeout', $event)))
+            }, null, 8, ["model-value", "disabled"])
           ]),
           _: 1
         }),
@@ -349,16 +334,16 @@ return (_ctx, _cache) => {
         }, {
           default: _withCtx(() => [
             _createVNode(_component_VTextField, {
-              modelValue: form.max_candidates,
-              "onUpdate:modelValue": _cache[5] || (_cache[5] = $event => ((form.max_candidates) = $event)),
+              "model-value": form.value.max_candidates,
               label: "最多候选数",
               type: "number",
               placeholder: "4",
               variant: "outlined",
               hint: "每个源最多一条，超出时按匹配分截断",
               "persistent-hint": "",
-              disabled: __props.saving
-            }, null, 8, ["modelValue", "disabled"])
+              disabled: __props.saving,
+              "onUpdate:modelValue": _cache[5] || (_cache[5] = $event => (patch('max_candidates', $event)))
+            }, null, 8, ["model-value", "disabled"])
           ]),
           _: 1
         })
@@ -373,16 +358,16 @@ return (_ctx, _cache) => {
         }, {
           default: _withCtx(() => [
             _createVNode(_component_VTextField, {
-              modelValue: form.mb_query_budget,
-              "onUpdate:modelValue": _cache[6] || (_cache[6] = $event => ((form.mb_query_budget) = $event)),
+              "model-value": form.value.mb_query_budget,
               label: "MusicBrainz 每小时查询上限",
               type: "number",
               placeholder: "30",
               variant: "outlined",
               hint: "进程级预算，0 表示关闭自动采集",
               "persistent-hint": "",
-              disabled: __props.saving
-            }, null, 8, ["modelValue", "disabled"])
+              disabled: __props.saving,
+              "onUpdate:modelValue": _cache[6] || (_cache[6] = $event => (patch('mb_query_budget', $event)))
+            }, null, 8, ["model-value", "disabled"])
           ]),
           _: 1
         })
@@ -394,6 +379,6 @@ return (_ctx, _cache) => {
 }
 
 };
-const ConfigForm = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-f3210fe1"]]);
+const ConfigForm = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-ecb79aea"]]);
 
 export { ConfigForm as C, _export_sfc as _, aliasEntries as a, normalizeStats as b, countAliasSources as c, aliasPreview as d, formatTimestamp as f, normalizeConfig as n, sourceMeta as s, unwrapResponse as u };

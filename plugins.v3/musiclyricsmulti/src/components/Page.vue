@@ -64,14 +64,25 @@ async function openSettings() {
 
 /** 保存配置：PUT 完整配置对象，数字字段已由 normalizeConfig 转为 Number。 */
 async function saveSettings() {
+  if (settingsSaving.value) return
+  // 先在提交前定格 payload，避免等待响应期间表单再次参与渲染计算。
   const payload = normalizeConfig(settingsModel.value)
+  const disabling = payload.enabled === false
   settingsSaving.value = true
   try {
-    const result = unwrapResponse(await props.api.put(base.value, payload))
-    notify(result?.message || '配置已保存，下一首歌生效')
-    settingsOpen.value = false
+    // 停用插件时先关弹窗：宿主可能在 PUT 期间卸载/重载组件。
+    if (disabling) settingsOpen.value = false
+    // unwrapResponse 会把 { success: false } 的响应转成异常，走统一错误提示。
+    unwrapResponse(await props.api.put(base.value, payload))
+    if (disabling) {
+      notify('配置已保存，插件已停用；需要重新启用请回插件卡片开关')
+    } else {
+      settingsOpen.value = false
+      notify('配置已保存，下一首歌生效')
+    }
     emit('action')
   } catch (error) {
+    // 对话框可能已关（停用场景），错误统一走全局 snackbar。
     notify(error?.message || '保存配置失败', 'error')
   } finally {
     settingsSaving.value = false
