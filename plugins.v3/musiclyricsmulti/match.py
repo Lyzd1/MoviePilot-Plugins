@@ -232,18 +232,8 @@ def score_candidate(query: LyricsQuery, candidate: Candidate) -> ScoredCandidate
         eligible = False
         reason = "标题未命中"
     elif expected_artists and artist_score == 0:
-        # 同一艺人在不同站点可能是不同语言的名字（우기 vs 宋雨琦、아이유 vs IU）。
-        # 标题精确命中 + 专辑一致 + 时长几乎相同，足以认定同一首歌，不因艺名写法淘汰。
-        artist_alias_ok = (
-            title_score >= _TITLE_CONTAINS
-            and album_score > 0
-            and duration_diff is not None
-            and duration_diff <= _ALIAS_DURATION
-            and bool(cand_artists)
-        )
-        if not artist_alias_ok:
-            eligible = False
-            reason = "艺人未命中"
+        eligible = False
+        reason = "艺人未命中"
     elif duration_eliminated:
         eligible = False
         reason = "时长相差超过 10 秒"
