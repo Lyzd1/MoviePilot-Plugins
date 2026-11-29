@@ -54,6 +54,9 @@ class DeletionTask:
     folder_path: Optional[Path] = None
     # 仅音乐目录清理合成的 folder 任务为 True：云盘目录删除后连同本地目录一并删除
     delete_local: bool = False
+    # 合成 folder 任务时本轮被删事件涉及的曲目 stem；延迟期间若目录重新出现 STRM，
+    # 取消整目录删除，只清理这些 stem 中仍未重新生成的部分
+    music_stems: List[str] = field(default_factory=list)
     storage_type: str = ""
     storage_path: str = ""
     local_storage_type: Optional[str] = None
@@ -126,7 +129,7 @@ class StrmCleaner(_PluginBase):
     plugin_name = "StrmCleaner"
     plugin_desc = "监控STRM文件及文件夹删除，联动清理openlist/local云盘文件及元数据"
     plugin_icon = "Ombi_A.png"
-    plugin_version = "3.0.1"
+    plugin_version = "3.0.2"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "strmcleaner_"
@@ -691,6 +694,10 @@ class StrmCleaner(_PluginBase):
                                     is_music=True,
                                     folder_path=Path(parent_dir),
                                     delete_local=True,
+                                    music_stems=[
+                                        e.path.stem for e in music_entries
+                                        if not e.is_directory
+                                    ],
                                     storage_type=storage_type,
                                     storage_path=storage_path,
                                     local_storage_type=local_type,
@@ -879,10 +886,43 @@ class StrmCleaner(_PluginBase):
 
         if task.delete_local:
             # 音乐目录清理：本地目录此刻仍然存在（只是 .strm 已被删除），
-            # 不能用“目录存在”作为跳过条件；仅当目录重新出现 STRM 时才跳过。
-            if task.folder_path and self._count_local_strm(Path(task.folder_path)) != 0:
-                logger.info(f"[StrmCleaner] 目录重新出现 STRM，跳过: {task.folder_path}")
+            # 不能用“目录存在”作为跳过条件；改为看目录内 STRM 的变化：
+            #   - 仍有 STRM：说明延迟期间已重新生成，取消整目录删除，
+            #     只清理本轮事件中「未重新生成」的曲目对应云盘文件（避免误删刚入库的新曲）
+            #   - 无 STRM：维持原逻辑，整目录删除
+            current_stems = (
+                self._local_strm_stems(Path(task.folder_path))
+                if task.folder_path else set()
+            )
+            if current_stems is None:
+                logger.warning(
+                    f"[StrmCleaner] 无法确认本地目录 STRM 状态，取消目录删除: {task.folder_path}"
+                )
                 return None
+            if current_stems:
+                pending = [s for s in task.music_stems if s not in current_stems]
+                if not pending:
+                    logger.info(
+                        f"[StrmCleaner] 目录已重新出现 {len(current_stems)} 个 STRM，"
+                        f"取消整目录删除（无可清理项）: {task.folder_path}"
+                    )
+                    return None
+                logger.info(
+                    f"[StrmCleaner] 目录已重新出现 {len(current_stems)} 个 STRM，"
+                    f"取消整目录删除，改为逐文件清理未重新生成的 {len(pending)} 个曲目: {task.folder_path}"
+                )
+                for stem in pending:
+                    cloud_strm_path = Path(task.storage_path) / f"{stem}.strm"
+                    try:
+                        self._delete_music_files_by_stem(
+                            task.storage_type, cloud_strm_path, result
+                        )
+                    except Exception as e:
+                        logger.error(
+                            f"[StrmCleaner] 逐文件清理异常({stem}): {e} - {traceback.format_exc()}"
+                        )
+                result.success = result.files_deleted > 0
+                return result
         elif task.folder_path and os.path.exists(task.folder_path):
             logger.info(f"[StrmCleaner] 文件夹已重新创建，跳过: {task.folder_path}")
             return None
@@ -1086,6 +1126,20 @@ class StrmCleaner(_PluginBase):
         except Exception as e:
             logger.error(f"[StrmCleaner] 统计本地 STRM 数量失败: {e}")
             return -1
+
+    @staticmethod
+    def _local_strm_stems(dir_path: Path) -> Optional[set]:
+        """递归收集本地目录下 .strm 的 stem 集合；目录不存在返回空集，统计失败返回 None（保守放弃删除）"""
+        try:
+            if not dir_path.exists() or not dir_path.is_dir():
+                return set()
+            return {
+                p.stem for p in dir_path.rglob("*")
+                if p.is_file() and p.suffix.lower() == ".strm"
+            }
+        except Exception as e:
+            logger.error(f"[StrmCleaner] 收集本地 STRM 文件列表失败: {e}")
+            return None
 
     @staticmethod
     def _is_safe_dir_path(path: Path) -> bool:
