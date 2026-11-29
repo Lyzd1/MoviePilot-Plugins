@@ -157,7 +157,7 @@ class AliasStore:
             logger.debug(f"【多源歌词】旧别名迁移失败：{error}")
             return
         if imported:
-            logger.info(
+            logger.debug(
                 f"【多源歌词】已把 {imported} 条旧别名导入共享库：{shared.db_path()}"
             )
 

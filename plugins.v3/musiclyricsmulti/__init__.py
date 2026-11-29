@@ -73,7 +73,7 @@ class MusicLyricsMulti(_PluginBase):
     plugin_name = "多源歌词"
     plugin_desc = "聚合网易云、QQ 音乐、酷狗歌词，严格匹配并支持双语合并"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.4.0"
+    plugin_version = "1.4.1"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musiclyricsmulti_"
@@ -96,6 +96,8 @@ class MusicLyricsMulti(_PluginBase):
         self._http: Optional[HttpClient] = None
         self._providers: List[BaseProvider] = []
         self._alias_store: Optional[AliasStore] = None
+        # 已经报告过「新艺人别名入库」的艺人（同一艺人只报一次）
+        self._reported_alias_artists: set = set()
         self._lyric_cache = TTLCache(_LYRIC_CACHE_SIZE, _LYRIC_CACHE_TTL)
         self._query_cache = TTLCache(_QUERY_CACHE_SIZE, _QUERY_CACHE_TTL)
 
@@ -260,13 +262,13 @@ class MusicLyricsMulti(_PluginBase):
         # 查询开始前：首次遇到新艺人（不在别名库且 7 天内未查过）时先采集别名。
         query = self._prefetch_artist_aliases(music, query)
 
-        results, diagnostics = self._run_providers(query)
+        results, diagnostics, translations = self._run_providers(query)
         artist_miss = diagnostics.artist_miss
 
         # 三源全空且搜索中出现过「标题对上但艺人未命中」时，采集一次别名后重试一次。
         if not results and artist_miss:
             try:
-                results, query, retry_diagnostics = self._retry_with_mb_aliases(
+                results, query, retry_diagnostics, translations = self._retry_with_mb_aliases(
                     music, query
                 )
                 if retry_diagnostics is not None:
@@ -283,19 +285,20 @@ class MusicLyricsMulti(_PluginBase):
         self._query_cache.set(self._query_cache_key(query), results)
         self._update_artist_stats(query, results, artist_miss)
         if results:
+            best = results[0]
+            bilingual = translations.get(
+                (best.provider, str(best.provider_id or "")), False
+            )
             logger.info(
-                "【多源歌词】"
-                + query.title
-                + " 候选："
-                + "；".join(
-                    f"{item.provider}({item.match_score})" for item in results
-                )
+                f"【多源歌词】{query.title} → {best.provider} "
+                f"{int(best.match_score)} 分" + (" · 双语" if bilingual else "")
             )
         else:
-            logger.info(
+            logger.debug(
                 f"【多源歌词】{query.title} 未命中明细："
                 f"{self._format_diagnostics(diagnostics)}"
             )
+            logger.info(f"【多源歌词】{query.title} → 未命中")
         return list(results)
 
     # ------------------------------------------------------------------ #
@@ -406,7 +409,7 @@ class MusicLyricsMulti(_PluginBase):
             )
             if not needs_collect:
                 return query
-            store.collect_for_music(music)
+            self._collect_with_report(music, query.artists)
         except Exception as error:  # 别名采集绝不能阻断歌词流程
             logger.debug(
                 f"【多源歌词】首次别名采集失败（{error.__class__.__name__}）：{error}"
@@ -414,12 +417,44 @@ class MusicLyricsMulti(_PluginBase):
             return query
         return self._build_query(music)
 
+    def _collect_with_report(self, music: Any, artists: Any) -> None:
+        """采集艺人别名；首次入库且拿到新别名时为每个艺人报一条 INFO（只报一次）。"""
+        store = self._get_alias_store()
+        before: Dict[str, Optional[set]] = {}
+        for artist in artists:
+            if artist in self._reported_alias_artists:
+                before[artist] = set()
+                continue
+            record = store.get_record(artist)
+            before[artist] = (
+                None
+                if record is None
+                else {str(alias) for alias in record.get("aliases") or []}
+            )
+        store.collect_for_music(music)
+        for artist in artists:
+            if before.get(artist) is not None or artist in self._reported_alias_artists:
+                continue
+            own = normalize_artist(artist)
+            new_names = [
+                name
+                for name in store.artist_alias_names(artist)
+                if name and normalize_artist(name) != own
+            ]
+            if not new_names:
+                continue
+            self._reported_alias_artists.add(artist)
+            logger.info(
+                f"【多源歌词】新艺人别名入库：{artist} → " + "、".join(new_names)
+            )
+
     def _run_providers(
         self, query: LyricsQuery
-    ) -> Tuple[List[MusicLyrics], MatchDiagnostics]:
-        """串行探测全部源，同时收集别名命中与淘汰原因诊断。"""
+    ) -> Tuple[List[MusicLyrics], MatchDiagnostics, Dict[Tuple[str, str], bool]]:
+        """串行探测全部源，返回候选、诊断与各候选是否带翻译的映射。"""
         deadline = time.monotonic() + _TOTAL_BUDGET_SECONDS
         results: List[MusicLyrics] = []
+        translations: Dict[Tuple[str, str], bool] = {}
         diagnostics = MatchDiagnostics()
         with diagnostics:
             for provider in self._providers:
@@ -449,7 +484,10 @@ class MusicLyricsMulti(_PluginBase):
                 lyrics = self._to_music_lyrics(provider_result)
                 if lyrics is not None:
                     results.append(lyrics)
-        return results, diagnostics
+                    translations[(lyrics.provider, str(lyrics.provider_id or ""))] = bool(
+                        provider_result.payload.translation_lrc
+                    )
+        return results, diagnostics, translations
 
     @staticmethod
     def _format_diagnostics(diagnostics: MatchDiagnostics) -> str:
@@ -478,25 +516,26 @@ class MusicLyricsMulti(_PluginBase):
         self,
         music: Any,
         query: LyricsQuery,
-    ) -> Tuple[List[MusicLyrics], LyricsQuery, Optional[MatchDiagnostics]]:
+    ) -> Tuple[
+        List[MusicLyrics],
+        LyricsQuery,
+        Optional[MatchDiagnostics],
+        Dict[Tuple[str, str], bool],
+    ]:
         """艺人未命中时采集一次 MB 别名，若有新别名则重试一次匹配。
 
-        :return: ``(候选, 查询, 重试诊断)``；未真正重试时诊断为 None。
+        :return: ``(候选, 查询, 重试诊断, 翻译映射)``；未真正重试时诊断为 None。
         """
         if not query.artists:
-            return [], query, None
-        store = self._get_alias_store()
-        try:
-            store.collect_for_music(music)
-        except Exception as error:  # 别名采集失败时按原查询收尾
-            logger.debug(f"【多源歌词】MusicBrainz 采集失败：{error}")
+            return [], query, None, {}
+        self._collect_with_report(music, query.artists)
         updated = self._build_query(music)
         if tuple(updated.artist_aliases) == tuple(query.artist_aliases):
             logger.debug(f"【多源歌词】未获得新别名，跳过重试：{query.title}")
-            return [], updated, None
-        logger.info(f"【多源歌词】别名更新，重试一次匹配：{query.title}")
-        results, diagnostics = self._run_providers(updated)
-        return results, updated, diagnostics
+            return [], updated, None, {}
+        logger.debug(f"【多源歌词】别名更新，重试一次匹配：{query.title}")
+        results, diagnostics, translations = self._run_providers(updated)
+        return results, updated, diagnostics, translations
 
     def _update_artist_stats(
         self,

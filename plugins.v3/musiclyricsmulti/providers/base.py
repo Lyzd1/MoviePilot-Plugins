@@ -95,7 +95,7 @@ class BaseProvider:
         )
         if candidate.provider_id:
             self.cache.set((self.name, candidate.provider_id), payload)
-        logger.info(
+        logger.debug(
             f"【多源歌词】{self.name} 命中：{candidate.title}"
             f"（{candidate.provider_id}，匹配分 {scored.score}，"
             f"翻译={'有' if payload.translation_lrc else '无'}）"
