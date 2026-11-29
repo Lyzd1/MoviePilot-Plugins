@@ -1,5 +1,5 @@
 <script setup>
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import ConfigForm from './ConfigForm.vue'
 import { normalizeConfig } from '../utils.js'
 
@@ -11,8 +11,17 @@ const props = defineProps({
 
 const emit = defineEmits(['layout', 'close', 'save'])
 
-const formModel = ref(normalizeConfig(props.initialConfig))
+const configFormRef = ref(null)
 const saving = ref(false)
+
+/** 宿主传入的初始配置指纹：变化时重建表单实例，确保草稿从新配置开始。 */
+const configKey = computed(() => {
+  try {
+    return JSON.stringify(normalizeConfig(props.initialConfig))
+  } catch (error) {
+    return '1'
+  }
+})
 
 onMounted(() => {
   emit('layout', { maxWidth: '56rem' })
@@ -21,7 +30,8 @@ onMounted(() => {
 /** 宿主配置弹窗走标准 save 事件，由宿主写配置并重新加载插件。 */
 function submit() {
   saving.value = true
-  emit('save', { ...(props.initialConfig || {}), ...normalizeConfig(formModel.value) })
+  const snapshot = normalizeConfig(configFormRef.value?.snapshot() || props.initialConfig)
+  emit('save', { ...(props.initialConfig || {}), ...snapshot })
   saving.value = false
 }
 </script>
@@ -44,7 +54,12 @@ function submit() {
     </div>
 
     <VForm @submit.prevent="submit">
-      <ConfigForm v-model="formModel" :saving="saving" />
+      <ConfigForm
+        :key="configKey"
+        ref="configFormRef"
+        :initial-config="initialConfig"
+        :saving="saving"
+      />
 
       <div class="d-flex justify-end mt-2">
         <VBtn variant="text" class="mr-2" @click="emit('close')">取消</VBtn>

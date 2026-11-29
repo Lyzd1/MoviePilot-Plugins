@@ -1,13 +1,12 @@
 <script setup>
-import { computed } from 'vue'
+import { reactive } from 'vue'
 import { normalizeConfig } from '../utils.js'
 
 const props = defineProps({
-  modelValue: { type: Object, default: () => ({}) },
+  /** 外部初始配置：只在组件创建时读取一次，之后完全由本地草稿接管。 */
+  initialConfig: { type: Object, default: () => ({}) },
   saving: { type: Boolean, default: false },
 })
-
-const emit = defineEmits(['update:modelValue'])
 
 const sourceOptions = [
   { title: '网易云音乐', value: 'netease' },
@@ -22,15 +21,16 @@ const translationOptions = [
 ]
 
 /**
- * 无本地副本的单向数据流：表单值直接由外部 modelValue 规范化得到，
- * 任何字段变更都立即发出一个完整的新配置，不再有 watcher 回写本地 state。
+ * 本地草稿表单：创建时从 initialConfig 规范化一份快照，之后字段变更只改本地
+ * reactive 对象，Vuetify 仅重渲染被改动的那一个字段，不向父组件发任何事件。
+ * 取值统一走 defineExpose 的 snapshot()，避免双向 watch / emit 造成的整表重算。
  */
-const form = computed(() => normalizeConfig(props.modelValue))
+const form = reactive(normalizeConfig(props.initialConfig))
 
-/** 修改单个字段：以当前规范值做底，发出完整配置。 */
-function patch(key, value) {
-  emit('update:modelValue', normalizeConfig({ ...form.value, [key]: value }))
-}
+defineExpose({
+  /** 返回一份规范化后的完整配置快照，供父组件保存时使用。 */
+  snapshot: () => normalizeConfig(form),
+})
 </script>
 
 <template>
@@ -43,13 +43,12 @@ function patch(key, value) {
     <VRow>
       <VCol cols="12">
         <VSwitch
-          :model-value="form.enabled"
+          v-model="form.enabled"
           label="启用插件"
           hint="总开关"
           persistent-hint
           color="primary"
           :disabled="saving"
-          @update:model-value="patch('enabled', $event)"
         />
       </VCol>
     </VRow>
@@ -57,7 +56,7 @@ function patch(key, value) {
     <VRow>
       <VCol cols="12">
         <VSelect
-          :model-value="form.enabled_sources"
+          v-model="form.enabled_sources"
           :items="sourceOptions"
           label="启用的歌词源"
           multiple
@@ -65,7 +64,6 @@ function patch(key, value) {
           hint="三源逐首串行探测；单源失败不影响其它源"
           persistent-hint
           :disabled="saving"
-          @update:model-value="patch('enabled_sources', $event)"
         />
       </VCol>
     </VRow>
@@ -73,18 +71,17 @@ function patch(key, value) {
     <VRow>
       <VCol cols="12" md="6">
         <VSelect
-          :model-value="form.translation_mode"
+          v-model="form.translation_mode"
           :items="translationOptions"
           label="翻译模式"
           hint="仅网易云 tlyric / QQ trans 生效；酷狗无独立翻译轨"
           persistent-hint
           :disabled="saving"
-          @update:model-value="patch('translation_mode', $event)"
         />
       </VCol>
       <VCol cols="12" md="6">
         <VTextField
-          :model-value="form.request_interval"
+          v-model="form.request_interval"
           label="请求间隔（秒）"
           type="number"
           step="0.1"
@@ -93,7 +90,6 @@ function patch(key, value) {
           hint="同一域名相邻请求的最小间隔"
           persistent-hint
           :disabled="saving"
-          @update:model-value="patch('request_interval', $event)"
         />
       </VCol>
     </VRow>
@@ -101,7 +97,7 @@ function patch(key, value) {
     <VRow>
       <VCol cols="12" md="6">
         <VTextField
-          :model-value="form.timeout"
+          v-model="form.timeout"
           label="请求超时（秒）"
           type="number"
           placeholder="8"
@@ -109,12 +105,11 @@ function patch(key, value) {
           hint="单首总预算固定 25 秒"
           persistent-hint
           :disabled="saving"
-          @update:model-value="patch('timeout', $event)"
         />
       </VCol>
       <VCol cols="12" md="6">
         <VTextField
-          :model-value="form.max_candidates"
+          v-model="form.max_candidates"
           label="最多候选数"
           type="number"
           placeholder="4"
@@ -122,7 +117,6 @@ function patch(key, value) {
           hint="每个源最多一条，超出时按匹配分截断"
           persistent-hint
           :disabled="saving"
-          @update:model-value="patch('max_candidates', $event)"
         />
       </VCol>
     </VRow>
@@ -130,7 +124,7 @@ function patch(key, value) {
     <VRow>
       <VCol cols="12" md="6">
         <VTextField
-          :model-value="form.mb_query_budget"
+          v-model="form.mb_query_budget"
           label="MusicBrainz 每小时查询上限"
           type="number"
           placeholder="30"
@@ -138,7 +132,6 @@ function patch(key, value) {
           hint="进程级预算，0 表示关闭自动采集"
           persistent-hint
           :disabled="saving"
-          @update:model-value="patch('mb_query_budget', $event)"
         />
       </VCol>
     </VRow>

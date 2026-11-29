@@ -44,20 +44,27 @@ function notify(text, color = 'success') {
 const settingsOpen = ref(false)
 const settingsLoading = ref(false)
 const settingsSaving = ref(false)
-const settingsModel = ref(normalizeConfig({}))
+/** ConfigForm 实例：保存时从中取本地草稿快照。 */
+const configFormRef = ref(null)
+/** 本次打开弹窗的初始配置（只在创建表单实例时读取一次）。 */
+const configInitial = ref(normalizeConfig({}))
+/** 每次打开递增，强制重建表单实例，实现「打开即初始化」且无 watcher。 */
+const configKey = ref(0)
 
 /** 打开设置：先拉取宿主中已保存的配置，失败则回落到默认值。 */
 async function openSettings() {
   settingsLoading.value = true
   try {
     const data = unwrapResponse(await props.api.get(base.value))
-    settingsModel.value = normalizeConfig(data || {})
+    configInitial.value = normalizeConfig(data || {})
   } catch (error) {
-    settingsModel.value = normalizeConfig({})
+    configInitial.value = normalizeConfig({})
     const reason = error?.message ? `${error.message}，` : ''
     notify(`${reason}已填入默认配置`, 'warning')
   } finally {
     settingsLoading.value = false
+    // 重建表单实例：新实例用上面的 configInitial 作为本地草稿的起点。
+    configKey.value += 1
     settingsOpen.value = true
   }
 }
@@ -65,8 +72,8 @@ async function openSettings() {
 /** 保存配置：PUT 完整配置对象，数字字段已由 normalizeConfig 转为 Number。 */
 async function saveSettings() {
   if (settingsSaving.value) return
-  // 先在提交前定格 payload，避免等待响应期间表单再次参与渲染计算。
-  const payload = normalizeConfig(settingsModel.value)
+  // 从表单实例取本地草稿快照；实例不可用时回落到打开时的初始配置。
+  const payload = normalizeConfig(configFormRef.value?.snapshot() || configInitial.value)
   const disabling = payload.enabled === false
   settingsSaving.value = true
   try {
@@ -975,7 +982,12 @@ onUnmounted(() => {
           多源歌词设置
         </VCardTitle>
         <VCardText>
-          <ConfigForm v-model="settingsModel" :saving="settingsSaving" />
+          <ConfigForm
+            :key="configKey"
+            ref="configFormRef"
+            :initial-config="configInitial"
+            :saving="settingsSaving"
+          />
         </VCardText>
         <VCardActions>
           <VSpacer />

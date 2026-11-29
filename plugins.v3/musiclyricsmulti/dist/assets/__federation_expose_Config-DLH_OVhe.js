@@ -1,14 +1,14 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { _ as _export_sfc, n as normalizeConfig, C as ConfigForm } from './ConfigForm-DW-kZuWX.js';
+import { _ as _export_sfc, n as normalizeConfig, C as ConfigForm } from './ConfigForm-DrO9OW8N.js';
 
-const {createElementVNode:_createElementVNode,createTextVNode:_createTextVNode,resolveComponent:_resolveComponent,createVNode:_createVNode,withCtx:_withCtx,withModifiers:_withModifiers,openBlock:_openBlock,createElementBlock:_createElementBlock} = await importShared('vue');
+const {createElementVNode:_createElementVNode,createTextVNode:_createTextVNode,resolveComponent:_resolveComponent,createVNode:_createVNode,openBlock:_openBlock,createBlock:_createBlock,withCtx:_withCtx,withModifiers:_withModifiers,createElementBlock:_createElementBlock} = await importShared('vue');
 
 
 const _hoisted_1 = { class: "mlm-config" };
 const _hoisted_2 = { class: "d-flex align-center justify-space-between mb-2" };
 const _hoisted_3 = { class: "d-flex justify-end mt-2" };
 
-const {onMounted,ref} = await importShared('vue');
+const {computed,onMounted,ref} = await importShared('vue');
 
 
 const _sfc_main = {
@@ -25,8 +25,17 @@ const props = __props;
 
 const emit = __emit;
 
-const formModel = ref(normalizeConfig(props.initialConfig));
+const configFormRef = ref(null);
 const saving = ref(false);
+
+/** 宿主传入的初始配置指纹：变化时重建表单实例，确保草稿从新配置开始。 */
+const configKey = computed(() => {
+  try {
+    return JSON.stringify(normalizeConfig(props.initialConfig))
+  } catch (error) {
+    return '1'
+  }
+});
 
 onMounted(() => {
   emit('layout', { maxWidth: '56rem' });
@@ -35,7 +44,8 @@ onMounted(() => {
 /** 宿主配置弹窗走标准 save 事件，由宿主写配置并重新加载插件。 */
 function submit() {
   saving.value = true;
-  emit('save', { ...(props.initialConfig || {}), ...normalizeConfig(formModel.value) });
+  const snapshot = normalizeConfig(configFormRef.value?.snapshot() || props.initialConfig);
+  emit('save', { ...(props.initialConfig || {}), ...snapshot });
   saving.value = false;
 }
 
@@ -45,7 +55,7 @@ return (_ctx, _cache) => {
 
   return (_openBlock(), _createElementBlock("div", _hoisted_1, [
     _createElementVNode("div", _hoisted_2, [
-      _cache[3] || (_cache[3] = _createElementVNode("div", { class: "text-subtitle-1" }, [
+      _cache[2] || (_cache[2] = _createElementVNode("div", { class: "text-subtitle-1" }, [
         _createTextVNode(" 多源歌词设置 "),
         _createElementVNode("span", { class: "text-caption mlm-muted ml-2" }, "保存后由系统写入配置并重新加载插件")
       ], -1)),
@@ -62,18 +72,20 @@ return (_ctx, _cache) => {
       onSubmit: _withModifiers(submit, ["prevent"])
     }, {
       default: _withCtx(() => [
-        _createVNode(ConfigForm, {
-          modelValue: formModel.value,
-          "onUpdate:modelValue": _cache[1] || (_cache[1] = $event => ((formModel).value = $event)),
+        (_openBlock(), _createBlock(ConfigForm, {
+          key: configKey.value,
+          ref_key: "configFormRef",
+          ref: configFormRef,
+          "initial-config": __props.initialConfig,
           saving: saving.value
-        }, null, 8, ["modelValue", "saving"]),
+        }, null, 8, ["initial-config", "saving"])),
         _createElementVNode("div", _hoisted_3, [
           _createVNode(_component_VBtn, {
             variant: "text",
             class: "mr-2",
-            onClick: _cache[2] || (_cache[2] = $event => (emit('close')))
+            onClick: _cache[1] || (_cache[1] = $event => (emit('close')))
           }, {
-            default: _withCtx(() => [...(_cache[4] || (_cache[4] = [
+            default: _withCtx(() => [...(_cache[3] || (_cache[3] = [
               _createTextVNode("取消", -1)
             ]))]),
             _: 1
@@ -83,7 +95,7 @@ return (_ctx, _cache) => {
             type: "submit",
             loading: saving.value
           }, {
-            default: _withCtx(() => [...(_cache[5] || (_cache[5] = [
+            default: _withCtx(() => [...(_cache[4] || (_cache[4] = [
               _createTextVNode("保存", -1)
             ]))]),
             _: 1
@@ -97,6 +109,6 @@ return (_ctx, _cache) => {
 }
 
 };
-const Config = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-b5288f03"]]);
+const Config = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-af18dc86"]]);
 
 export { Config as default };
