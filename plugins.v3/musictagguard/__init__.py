@@ -81,7 +81,7 @@ class MusicTagGuard(_PluginBase):
         "不合规时调用已配置的 LLM 从 MusicBrainz 候选补齐身份；只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.2.3"
+    plugin_version = "0.2.4"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -102,7 +102,7 @@ class MusicTagGuard(_PluginBase):
         self._alias_mb_budget = shared_aliases.DEFAULT_MB_BUDGET
 
         self._patch_active = False
-        self._entry_logs = 0
+        self._entry_dirs: set = set()
         self._watchdog_stop = threading.Event()
         self._fingerprint_state = "unknown"
         self._fingerprint_detail = ""
@@ -144,7 +144,7 @@ class MusicTagGuard(_PluginBase):
         self._pending.clear()
         self._notified.clear()
         self._patch_active = False
-        self._entry_logs = 0
+        self._entry_dirs: set = set()
         self._watchdog_stop = threading.Event()
 
         global _ACTIVE
@@ -387,12 +387,14 @@ class MusicTagGuard(_PluginBase):
         """先执行原生逻辑，仅在即将返回 local_tags 时做目录判定。"""
         local_ctx = orig(*args, **kwargs)  # 原生异常照常抛出，保持宿主语义
         try:
-            # 诊断入口：确认该整理是否真的经过标签分支（每进程限量，避免刷屏）。
-            if self._entry_logs < 200:
-                self._entry_logs += 1
-                _fi, _fp, _fm = self._unpack_local_args(args, kwargs)
+            # 诊断入口：每个目录只打一行，避免整张专辑刷 N 行。
+            _fi, _fp, _fm = self._unpack_local_args(args, kwargs)
+            _dir = str(Path(str(_fp or getattr(_fi, "path", ""))).parent)
+            if _dir not in self._entry_dirs and len(self._entry_dirs) < 500:
+                self._entry_dirs.add(_dir)
                 logger.info(
-                    "【音乐标签闸门】local 入口：%s media_id=%s status=%s",
+                    "【音乐标签闸门】目录入口：%s（首个文件 %s，media_id=%s，status=%s）",
+                    _dir,
                     Path(str(_fp or getattr(_fi, "path", ""))).name,
                     getattr(_fm, "media_id", None),
                     ((getattr(local_ctx[1], "raw_data", None) or {}).get("recognition") or {}).get("status")
@@ -681,7 +683,8 @@ class MusicTagGuard(_PluginBase):
         放行/拦截记录，避免 UI 上出现两条“同目录”记录。
         """
         with self._lock:
-            if (str(directory), "alias") in self._notified:
+            first_hit = (str(directory), "alias") not in self._notified
+            if not first_hit:
                 return ""
         mapping = "，".join(
             f"{source} → {primary}（{gate.normalization_sources.get(source) or 'shared'}）"
@@ -699,7 +702,7 @@ class MusicTagGuard(_PluginBase):
                 or getattr(info, "album_artist", None),
             }
             updates = apply_artist_normalization(fields, gate.normalized_artists)
-            if updates:
+            if updates and first_hit:
                 ai_stage.apply_updates(meta, info, updates)
                 logger.info(
                     f"【音乐标签闸门】已改写内存艺人字段：{updates}；目录 {directory}"
@@ -1080,13 +1083,36 @@ class MusicTagGuard(_PluginBase):
             recent = self._state.get("recent")
             if not isinstance(recent, list):
                 recent = []
-            recent.insert(0, {
-                "time": now_text(),
-                "dir": str(directory),
-                "action": action,
-                "detail": detail,
-            })
+            now_ts = time.time()
+            merged = None
+            for entry in recent:
+                if not isinstance(entry, dict):
+                    continue
+                if (
+                    entry.get("dir") == str(directory)
+                    and entry.get("action") == action
+                    and now_ts - float(entry.get("_ts") or 0) <= 300
+                ):
+                    merged = entry
+                    break
+            if merged is not None:
+                merged["_ts"] = now_ts
+                merged["time"] = now_text()
+                merged["count"] = int(merged.get("count") or 1) + 1
+                merged["detail"] = f"{detail}（本目录 {merged['count']} 个文件）"
+                recent.remove(merged)
+                recent.insert(0, merged)
+            else:
+                recent.insert(0, {
+                    "time": now_text(),
+                    "_ts": now_ts,
+                    "dir": str(directory),
+                    "action": action,
+                    "detail": f"{detail}（本目录 1 个文件）",
+                    "count": 1,
+                })
             self._state["recent"] = recent[:_RECENT_LIMIT]
+
             self._state["checked_at"] = now_text()
             self._state["fingerprint_state"] = self._fingerprint_state
             self._persist_state()
