@@ -58,7 +58,8 @@ class BaseProvider:
             f"【多源歌词】{self.name} 缓存命中：{payload.title}（{provider_id}）"
         )
         return ProviderLyrics(payload=payload, match_score=scored.score,
-                              provider_priority=self.priority)
+                              provider_priority=self.priority,
+                              match_reason=scored.reason)
 
     def _finish(
         self,
@@ -98,7 +99,9 @@ class BaseProvider:
         logger.debug(
             f"【多源歌词】{self.name} 命中：{candidate.title}"
             f"（{candidate.provider_id}，匹配分 {scored.score}，"
+            f"依据={scored.reason or '标题命中'}，"
             f"翻译={'有' if payload.translation_lrc else '无'}）"
         )
         return ProviderLyrics(payload=payload, match_score=scored.score,
-                              provider_priority=self.priority)
+                              provider_priority=self.priority,
+                              match_reason=scored.reason)

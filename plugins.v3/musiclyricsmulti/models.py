@@ -137,8 +137,10 @@ class ProviderLyrics:
     :param payload: 歌词内容
     :param match_score: 0-100 的整数匹配分
     :param provider_priority: 源优先级，数值越大越优先（宿主取最大值）
+    :param match_reason: 命中依据（如「时长兜底」），正常标题命中时为空
     """
 
     payload: LyricPayload
     match_score: int
     provider_priority: int
+    match_reason: str = ""

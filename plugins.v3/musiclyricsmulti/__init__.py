@@ -24,6 +24,7 @@ from .cache import TTLCache
 from .httpclient import DeadlineExceeded, HttpClient
 from .lrc import TRANSLATION_MODES, build_lyrics
 from .match import (
+    DURATION_FALLBACK_REASON,
     MatchDiagnostics,
     iter_artist_ids,
     iter_artist_names,
@@ -73,7 +74,7 @@ class MusicLyricsMulti(_PluginBase):
     plugin_name = "多源歌词"
     plugin_desc = "聚合网易云、QQ 音乐、酷狗歌词，严格匹配并支持双语合并"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.4.2"
+    plugin_version = "1.4.3"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musiclyricsmulti_"
@@ -98,6 +99,8 @@ class MusicLyricsMulti(_PluginBase):
         self._alias_store: Optional[AliasStore] = None
         # 已经报告过「新艺人别名入库」的艺人（同一艺人只报一次）
         self._reported_alias_artists: set = set()
+        # 宿主未提供时长只提示一次（每个插件实例）
+        self._warned_missing_duration = False
         self._lyric_cache = TTLCache(_LYRIC_CACHE_SIZE, _LYRIC_CACHE_TTL)
         self._query_cache = TTLCache(_QUERY_CACHE_SIZE, _QUERY_CACHE_TTL)
 
@@ -256,20 +259,23 @@ class MusicLyricsMulti(_PluginBase):
         cache_key = self._query_cache_key(query)
         cached = self._query_cache.get(cache_key)
         if cached is not None:
-            logger.debug(f"【多源歌词】查询缓存命中：{query.title}（{len(cached)} 条）")
-            return list(cached)
+            cached_results, cached_reasons = cached
+            logger.debug(
+                f"【多源歌词】查询缓存命中：{query.title}（{len(cached_results)} 条）"
+            )
+            return list(cached_results)
 
         # 查询开始前：首次遇到新艺人（不在别名库且 7 天内未查过）时先采集别名。
         query = self._prefetch_artist_aliases(music, query)
 
-        results, diagnostics, translations = self._run_providers(query)
+        results, diagnostics, translations, reasons = self._run_providers(query)
         artist_miss = diagnostics.artist_miss
 
         # 三源全空且搜索中出现过「标题对上但艺人未命中」时，采集一次别名后重试一次。
         if not results and artist_miss:
             try:
-                results, query, retry_diagnostics, translations = self._retry_with_mb_aliases(
-                    music, query
+                results, query, retry_diagnostics, translations, reasons = (
+                    self._retry_with_mb_aliases(music, query)
                 )
                 if retry_diagnostics is not None:
                     diagnostics = retry_diagnostics
@@ -282,16 +288,18 @@ class MusicLyricsMulti(_PluginBase):
         results.sort(key=lambda item: (item.match_score, item.provider_priority), reverse=True)
         results = results[: self._max_candidates]
         # 重试后 query 可能新增别名，按最终 query 记录缓存
-        self._query_cache.set(self._query_cache_key(query), results)
+        self._query_cache.set(self._query_cache_key(query), (results, reasons))
         self._update_artist_stats(query, results, artist_miss)
         if results:
             best = results[0]
-            bilingual = translations.get(
-                (best.provider, str(best.provider_id or "")), False
-            )
+            best_key = (best.provider, str(best.provider_id or ""))
+            bilingual = translations.get(best_key, False)
+            fallback = reasons.get(best_key, "") == DURATION_FALLBACK_REASON
             logger.info(
                 f"【多源歌词】{query.title} → {best.provider} "
-                f"{int(best.match_score)} 分" + (" · 双语" if bilingual else "")
+                f"{int(best.match_score)} 分"
+                + (" · 时长兜底" if fallback else "")
+                + (" · 双语" if bilingual else "")
             )
         else:
             logger.debug(
@@ -359,9 +367,7 @@ class MusicLyricsMulti(_PluginBase):
         artists = iter_artist_names(getattr(music, "artists", None))
         if not artists and album_artist:
             artists = (album_artist,)
-        duration = to_optional_int(getattr(music, "duration", None))
-        if duration is not None and duration <= 0:
-            duration = None
+        duration = self._resolve_duration(music)
         aliases = self._query_aliases(music, artists)
         return LyricsQuery(
             title=title,
@@ -372,6 +378,52 @@ class MusicLyricsMulti(_PluginBase):
             artist_aliases=aliases,
             artist_ids=iter_artist_ids(getattr(music, "artist_ids", None)),
         )
+
+    def _resolve_duration(self, music: Any) -> Optional[int]:
+        """解析歌曲时长（整数秒）；宿主未提供时只记录一次 WARNING。
+
+        时长兜底匹配依赖它。``MetaMusic`` / ``MusicInfo`` 的 ``duration`` 约定为
+        秒，缺失时再尝试明确以秒为单位的扩展字段；文件大小、码率等无法直接换算
+        成时长的字段一律不猜。
+
+        :param music: MetaMusic / MusicInfo
+        :return: 时长（秒）；无法确定时返回 None
+        """
+        host_duration = to_optional_int(getattr(music, "duration", None))
+        duration = host_duration
+        if duration is None:
+            for container_name, keys in (
+                ("classification_facts", ("duration", "duration_seconds")),
+                # raw_data 里单位不可靠（MB length 为毫秒），只认显式秒级键
+                ("raw_data", ("duration_seconds",)),
+            ):
+                container = getattr(music, container_name, None)
+                if not isinstance(container, dict):
+                    continue
+                for key in keys:
+                    value = to_optional_int(container.get(key))
+                    # 扩展字段只接受明确的秒级值（<1 天），毫秒等不做换算
+                    if value is not None and 0 < value < 86400:
+                        duration = value
+                        break
+                if duration is not None:
+                    break
+        if duration is not None and duration <= 0:
+            duration = None
+        if host_duration is None and not self._warned_missing_duration:
+            self._warned_missing_duration = True
+            title = str(getattr(music, "title", None) or "") or "未知歌曲"
+            if duration is None:
+                logger.warning(
+                    "【多源歌词】宿主未提供歌曲时长，时长兜底匹配不可用"
+                    f"（后续不再提示）：{title}"
+                )
+            else:
+                logger.warning(
+                    "【多源歌词】宿主 duration 为空，已从扩展字段兜底为 "
+                    f"{duration}s（后续不再提示）：{title}"
+                )
+        return duration
 
     def _query_cache_key(self, query: LyricsQuery) -> Tuple[Any, ...]:
         """构造查询缓存 key，别名集合指纹参与去重。"""
@@ -450,11 +502,17 @@ class MusicLyricsMulti(_PluginBase):
 
     def _run_providers(
         self, query: LyricsQuery
-    ) -> Tuple[List[MusicLyrics], MatchDiagnostics, Dict[Tuple[str, str], bool]]:
-        """串行探测全部源，返回候选、诊断与各候选是否带翻译的映射。"""
+    ) -> Tuple[
+        List[MusicLyrics],
+        MatchDiagnostics,
+        Dict[Tuple[str, str], bool],
+        Dict[Tuple[str, str], str],
+    ]:
+        """串行探测全部源，返回候选、诊断、翻译映射与命中依据映射。"""
         deadline = time.monotonic() + _TOTAL_BUDGET_SECONDS
         results: List[MusicLyrics] = []
         translations: Dict[Tuple[str, str], bool] = {}
+        reasons: Dict[Tuple[str, str], str] = {}
         diagnostics = MatchDiagnostics()
         with diagnostics:
             for provider in self._providers:
@@ -484,10 +542,10 @@ class MusicLyricsMulti(_PluginBase):
                 lyrics = self._to_music_lyrics(provider_result)
                 if lyrics is not None:
                     results.append(lyrics)
-                    translations[(lyrics.provider, str(lyrics.provider_id or ""))] = bool(
-                        provider_result.payload.translation_lrc
-                    )
-        return results, diagnostics, translations
+                    key = (lyrics.provider, str(lyrics.provider_id or ""))
+                    translations[key] = bool(provider_result.payload.translation_lrc)
+                    reasons[key] = provider_result.match_reason
+        return results, diagnostics, translations, reasons
 
     @staticmethod
     def _format_diagnostics(diagnostics: MatchDiagnostics) -> str:
@@ -521,21 +579,23 @@ class MusicLyricsMulti(_PluginBase):
         LyricsQuery,
         Optional[MatchDiagnostics],
         Dict[Tuple[str, str], bool],
+        Dict[Tuple[str, str], str],
     ]:
         """艺人未命中时采集一次 MB 别名，若有新别名则重试一次匹配。
 
-        :return: ``(候选, 查询, 重试诊断, 翻译映射)``；未真正重试时诊断为 None。
+        :return: ``(候选, 查询, 重试诊断, 翻译映射, 命中依据映射)``；
+            未真正重试时诊断为 None。
         """
         if not query.artists:
-            return [], query, None, {}
+            return [], query, None, {}, {}
         self._collect_with_report(music, query.artists)
         updated = self._build_query(music)
         if tuple(updated.artist_aliases) == tuple(query.artist_aliases):
             logger.debug(f"【多源歌词】未获得新别名，跳过重试：{query.title}")
-            return [], updated, None, {}
+            return [], updated, None, {}, {}
         logger.debug(f"【多源歌词】别名更新，重试一次匹配：{query.title}")
-        results, diagnostics, translations = self._run_providers(updated)
-        return results, updated, diagnostics, translations
+        results, diagnostics, translations, reasons = self._run_providers(updated)
+        return results, updated, diagnostics, translations, reasons
 
     def _update_artist_stats(
         self,

@@ -5,6 +5,8 @@
 - 归一化只用于生成匹配键，绝不回写歌词正文或源返回的展示文本。
 - 标题必须命中（完全相等或互相包含）；艺人存在时必须至少有一人命中，
   避免同名翻唱 / DJ 版仅靠“包含歌名”蒙混过关。
+- 标题对不上时，主艺人命中 + 时长几乎相同 + 专辑一致可按「时长兜底」接受，
+  分数低于正常标题命中与跨语言别名命中。
 - 时长缺失只降分不淘汰；时长差超过 10 秒直接淘汰。
 """
 
@@ -15,6 +17,7 @@ import threading
 from dataclasses import dataclass
 from typing import Iterable, Optional, Sequence
 
+from .log import logger
 from .models import Candidate, LyricsQuery
 
 # 方括号 / 圆括号 / 中文书名号内的版本注释，如 (Live)、(原唱 周杰伦)、【伴奏】
@@ -37,6 +40,14 @@ _TITLE_CONTAINS = 25
 # 时按别名命中处理，分数低于真实标题命中，避免压过正常结果。
 _TITLE_ALIAS = 20
 _ALIAS_DURATION = 2
+# 时长兜底：标题、艺人、专辑任一环节对不上时的最后保障。分数必须低于
+# ``_TITLE_ALIAS``，确保它永远压不过正常标题命中与既有跨语言别名命中。
+_DURATION_FALLBACK_SCORE = 15
+_DURATION_FALLBACK_DIFF = 2
+# 候选没有专辑信息时，只能用更严格的时长差抵消缺失的专辑证据
+_DURATION_FALLBACK_NO_ALBUM_DIFF = 1
+# 接受原因：插件层据此在日志里单独标记
+DURATION_FALLBACK_REASON = "时长兜底"
 _ARTIST_HIT = 30
 _ARTIST_ALL_BONUS = 5
 _ALBUM_HIT = 10
@@ -316,7 +327,9 @@ def score_candidate(query: LyricsQuery, candidate: Candidate) -> ScoredCandidate
     - 艺人命中（主名或别名，任一即可）30；主名列表全部命中再 +5；
     - 专辑命中 10；
     - 时长差 ≤2s +15、≤5s +5、>10s 淘汰；时长缺失不淘汰。
-    - 标题未命中，或查询有艺人但艺人未命中 → 直接不合适。
+    - 标题未命中，或查询有艺人但艺人未命中 → 直接不合适；
+      标题未命中但主艺人命中、时长差 ≤2s、专辑一致（候选无专辑时差 ≤1s）
+      时按「时长兜底」接受，分数低于正常标题命中。
 
     :param query: 标准化查询条件
     :param candidate: 源返回的候选
@@ -404,7 +417,36 @@ def score_candidate(query: LyricsQuery, candidate: Candidate) -> ScoredCandidate
     primary_matched = bool(primary_artist) and any(
         _compatible_text(primary_artist, cand) for cand in cand_artists
     )
-    if (
+
+    # 标题未命中时打印完整证据，便于确认宿主的 duration 是否真的传到了插件。
+    if title_score == 0:
+        logger.debug(
+            "【多源歌词】标题未命中诊断："
+            f"expected={query.title!r} album={query.album!r} duration={query.duration}；"
+            f"candidate={candidate.title!r} album={candidate.album!r} "
+            f"duration={candidate.duration}；"
+            f"diff={duration_diff} primary_matched={primary_matched}"
+        )
+
+    # 时长兜底（最后保障）：标题对不上、且带专辑证据时优先按它接受，日志可单独
+    # 标记；此时分数低于 _TITLE_ALIAS，不会压过真实标题命中。
+    # 候选缺专辑时要求更严（≤1 秒），用时长证据替代专辑证据。
+    duration_fallback = (
+        title_score == 0
+        and primary_matched
+        and duration_diff is not None
+        and duration_diff <= _DURATION_FALLBACK_DIFF
+        and (
+            album_score > 0
+            or (
+                alias_album_missing
+                and duration_diff <= _DURATION_FALLBACK_NO_ALBUM_DIFF
+            )
+        )
+    )
+    if duration_fallback:
+        title_score = _DURATION_FALLBACK_SCORE
+    elif (
         title_score == 0
         and primary_matched
         and duration_diff is not None
@@ -414,10 +456,11 @@ def score_candidate(query: LyricsQuery, candidate: Candidate) -> ScoredCandidate
             or (alias_album_missing and duration_diff <= 1)
         )
     ):
+        # 既有跨语言别名规则保留给查询不带专辑的场景（无法取得专辑证据）。
         title_score = _TITLE_ALIAS
 
     eligible = True
-    reason = ""
+    reason = DURATION_FALLBACK_REASON if duration_fallback else ""
     if title_score == 0:
         eligible = False
         reason = "标题未命中"
