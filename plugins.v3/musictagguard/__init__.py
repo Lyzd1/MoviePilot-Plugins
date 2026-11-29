@@ -81,7 +81,7 @@ class MusicTagGuard(_PluginBase):
         "不合规时调用已配置的 LLM 从 MusicBrainz 候选补齐身份；只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.2.2"
+    plugin_version = "0.2.3"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -691,7 +691,7 @@ class MusicTagGuard(_PluginBase):
         with self._lock:
             self._state["alias_hits"] = int(self._state.get("alias_hits", 0)) + 1
             self._notified.add((str(directory), "alias"))
-            self._save_state()
+            self._persist_state()
         if self._normalize_artist and not self._dry_run:
             fields = {
                 "artist": getattr(meta, "artist", None) or getattr(info, "artist", None),
