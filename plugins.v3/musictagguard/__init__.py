@@ -81,7 +81,7 @@ class MusicTagGuard(_PluginBase):
         "不合规时调用已配置的 LLM 从 MusicBrainz 候选补齐身份；只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.2.1"
+    plugin_version = "0.2.2"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -416,14 +416,18 @@ class MusicTagGuard(_PluginBase):
                 else Path(str(getattr(file_item, "path", ""))).parent
             )
             gate = self._judge_cached(directory)
+            alias_note = ""
             if gate.normalized_artists:
-                self._handle_artist_normalization(directory, gate, meta, info)
+                alias_note = self._handle_artist_normalization(directory, gate, meta, info)
             action = decision_for_gate(gate, self._dry_run)
             if action == "pass":
+                detail = gate.summary()
+                if alias_note:
+                    detail += f"；别名归一化：{alias_note}"
                 if gate.passed:
-                    self._record(directory, "放行", gate.summary())
+                    self._record(directory, "放行", detail)
                 else:
-                    self._record(directory, "拦截", "dry-run，仅记录：" + gate.summary())
+                    self._record(directory, "拦截", "dry-run，仅记录：" + detail)
                     self._notify_dir_once(
                         directory,
                         "dryrun",
@@ -432,7 +436,7 @@ class MusicTagGuard(_PluginBase):
                     )
                 return local_ctx
 
-            self._record(directory, "拦截", gate.summary())
+            self._record(directory, "拦截", gate.summary() + (f"；别名归一化：{alias_note}" if alias_note else ""))
             self._notify_dir_once(
                 directory,
                 "blocked",
@@ -670,31 +674,24 @@ class MusicTagGuard(_PluginBase):
         gate: GateResult,
         meta: Any,
         info: Any,
-    ) -> None:
-        """记录别名命中，并在非 dry-run 时把内存 artist/album_artist 改为主名。"""
+    ) -> str:
+        """记录别名命中，并在非 dry-run 时把内存 artist/album_artist 改为主名。
+
+        返回首次命中的映射文本（同一目录重复调用返回空串），由调用方并入同一条
+        放行/拦截记录，避免 UI 上出现两条“同目录”记录。
+        """
         with self._lock:
             if (str(directory), "alias") in self._notified:
-                return
+                return ""
         mapping = "，".join(
             f"{source} → {primary}（{gate.normalization_sources.get(source) or 'shared'}）"
             for source, primary in gate.normalized_artists.items()
         )
         logger.info(f"【音乐标签闸门】别名归一化：{mapping}；目录 {directory}")
-        self._record(directory, "别名", "别名归一化：" + mapping)
-        self._notify_dir_once(
-            directory,
-            "alias",
-            f"MusicTagGuard：别名归一化\n{directory}",
-            (
-                f"别名归一化：{mapping}\n"
-                + (
-                    "已把内存 artist/album_artist 改为主名（normalize_artist=true）。\n"
-                    if self._normalize_artist and not self._dry_run
-                    else "dry-run 或 normalize_artist 关闭，仅记录不改字段。\n"
-                )
-                + "仅写入内存 meta/info，未写任何音频文件。"
-            ),
-        )
+        with self._lock:
+            self._state["alias_hits"] = int(self._state.get("alias_hits", 0)) + 1
+            self._notified.add((str(directory), "alias"))
+            self._save_state()
         if self._normalize_artist and not self._dry_run:
             fields = {
                 "artist": getattr(meta, "artist", None) or getattr(info, "artist", None),
@@ -707,6 +704,7 @@ class MusicTagGuard(_PluginBase):
                 logger.info(
                     f"【音乐标签闸门】已改写内存艺人字段：{updates}；目录 {directory}"
                 )
+        return mapping
 
     # ------------------------------------------------------------------ #
     # AI 阶段

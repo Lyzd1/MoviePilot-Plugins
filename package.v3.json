@@ -225,7 +225,7 @@
     "name": "音乐标签闸门",
     "description": "音乐整理走本地标签前加一道准入闸门：封面/元数据/艺人合规校验，不合规时调用已配置的 LLM 从 MusicBrainz 候选补齐身份；只改内存，不写源文件",
     "labels": "音乐",
-    "version": "0.2.1",
+    "version": "0.2.2",
     "author": "Lyzd1",
     "level": 1,
     "release": true,
