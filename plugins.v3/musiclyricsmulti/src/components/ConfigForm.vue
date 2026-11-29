@@ -56,7 +56,7 @@ watch(
     </VAlert>
 
     <VRow>
-      <VCol cols="12" md="3">
+      <VCol cols="12">
         <VSwitch
           v-model="form.enabled"
           label="启用插件"
@@ -66,7 +66,10 @@ watch(
           :disabled="saving"
         />
       </VCol>
-      <VCol cols="12" md="9">
+    </VRow>
+
+    <VRow>
+      <VCol cols="12">
         <VSelect
           v-model="form.enabled_sources"
           :items="sourceOptions"
@@ -81,7 +84,7 @@ watch(
     </VRow>
 
     <VRow>
-      <VCol cols="12" md="4">
+      <VCol cols="12" md="6">
         <VSelect
           v-model="form.translation_mode"
           :items="translationOptions"
@@ -91,25 +94,15 @@ watch(
           :disabled="saving"
         />
       </VCol>
-      <VCol cols="12" md="4">
+      <VCol cols="12" md="6">
         <VTextField
           v-model="form.request_interval"
           label="请求间隔（秒）"
           type="number"
           step="0.1"
           placeholder="0.3"
+          variant="outlined"
           hint="同一域名相邻请求的最小间隔"
-          persistent-hint
-          :disabled="saving"
-        />
-      </VCol>
-      <VCol cols="12" md="4">
-        <VTextField
-          v-model="form.timeout"
-          label="请求超时（秒）"
-          type="number"
-          placeholder="8"
-          hint="单首总预算固定 25 秒"
           persistent-hint
           :disabled="saving"
         />
@@ -117,23 +110,40 @@ watch(
     </VRow>
 
     <VRow>
-      <VCol cols="12" md="4">
+      <VCol cols="12" md="6">
+        <VTextField
+          v-model="form.timeout"
+          label="请求超时（秒）"
+          type="number"
+          placeholder="8"
+          variant="outlined"
+          hint="单首总预算固定 25 秒"
+          persistent-hint
+          :disabled="saving"
+        />
+      </VCol>
+      <VCol cols="12" md="6">
         <VTextField
           v-model="form.max_candidates"
           label="最多候选数"
           type="number"
           placeholder="4"
+          variant="outlined"
           hint="每个源最多一条，超出时按匹配分截断"
           persistent-hint
           :disabled="saving"
         />
       </VCol>
-      <VCol cols="12" md="4">
+    </VRow>
+
+    <VRow>
+      <VCol cols="12" md="6">
         <VTextField
           v-model="form.mb_query_budget"
           label="MusicBrainz 每小时查询上限"
           type="number"
           placeholder="30"
+          variant="outlined"
           hint="进程级预算，0 表示关闭自动采集"
           persistent-hint
           :disabled="saving"

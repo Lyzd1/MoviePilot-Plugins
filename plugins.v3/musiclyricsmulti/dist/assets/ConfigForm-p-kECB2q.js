@@ -224,8 +224,8 @@ return (_ctx, _cache) => {
   const _component_VAlert = _resolveComponent("VAlert");
   const _component_VSwitch = _resolveComponent("VSwitch");
   const _component_VCol = _resolveComponent("VCol");
-  const _component_VSelect = _resolveComponent("VSelect");
   const _component_VRow = _resolveComponent("VRow");
+  const _component_VSelect = _resolveComponent("VSelect");
   const _component_VTextField = _resolveComponent("VTextField");
 
   return (_openBlock(), _createElementBlock("div", _hoisted_1, [
@@ -242,10 +242,7 @@ return (_ctx, _cache) => {
     }),
     _createVNode(_component_VRow, null, {
       default: _withCtx(() => [
-        _createVNode(_component_VCol, {
-          cols: "12",
-          md: "3"
-        }, {
+        _createVNode(_component_VCol, { cols: "12" }, {
           default: _withCtx(() => [
             _createVNode(_component_VSwitch, {
               modelValue: form.enabled,
@@ -258,11 +255,13 @@ return (_ctx, _cache) => {
             }, null, 8, ["modelValue", "disabled"])
           ]),
           _: 1
-        }),
-        _createVNode(_component_VCol, {
-          cols: "12",
-          md: "9"
-        }, {
+        })
+      ]),
+      _: 1
+    }),
+    _createVNode(_component_VRow, null, {
+      default: _withCtx(() => [
+        _createVNode(_component_VCol, { cols: "12" }, {
           default: _withCtx(() => [
             _createVNode(_component_VSelect, {
               modelValue: form.enabled_sources,
@@ -285,7 +284,7 @@ return (_ctx, _cache) => {
       default: _withCtx(() => [
         _createVNode(_component_VCol, {
           cols: "12",
-          md: "4"
+          md: "6"
         }, {
           default: _withCtx(() => [
             _createVNode(_component_VSelect, {
@@ -302,7 +301,7 @@ return (_ctx, _cache) => {
         }),
         _createVNode(_component_VCol, {
           cols: "12",
-          md: "4"
+          md: "6"
         }, {
           default: _withCtx(() => [
             _createVNode(_component_VTextField, {
@@ -312,25 +311,8 @@ return (_ctx, _cache) => {
               type: "number",
               step: "0.1",
               placeholder: "0.3",
+              variant: "outlined",
               hint: "同一域名相邻请求的最小间隔",
-              "persistent-hint": "",
-              disabled: __props.saving
-            }, null, 8, ["modelValue", "disabled"])
-          ]),
-          _: 1
-        }),
-        _createVNode(_component_VCol, {
-          cols: "12",
-          md: "4"
-        }, {
-          default: _withCtx(() => [
-            _createVNode(_component_VTextField, {
-              modelValue: form.timeout,
-              "onUpdate:modelValue": _cache[4] || (_cache[4] = $event => ((form.timeout) = $event)),
-              label: "请求超时（秒）",
-              type: "number",
-              placeholder: "8",
-              hint: "单首总预算固定 25 秒",
               "persistent-hint": "",
               disabled: __props.saving
             }, null, 8, ["modelValue", "disabled"])
@@ -344,16 +326,17 @@ return (_ctx, _cache) => {
       default: _withCtx(() => [
         _createVNode(_component_VCol, {
           cols: "12",
-          md: "4"
+          md: "6"
         }, {
           default: _withCtx(() => [
             _createVNode(_component_VTextField, {
-              modelValue: form.max_candidates,
-              "onUpdate:modelValue": _cache[5] || (_cache[5] = $event => ((form.max_candidates) = $event)),
-              label: "最多候选数",
+              modelValue: form.timeout,
+              "onUpdate:modelValue": _cache[4] || (_cache[4] = $event => ((form.timeout) = $event)),
+              label: "请求超时（秒）",
               type: "number",
-              placeholder: "4",
-              hint: "每个源最多一条，超出时按匹配分截断",
+              placeholder: "8",
+              variant: "outlined",
+              hint: "单首总预算固定 25 秒",
               "persistent-hint": "",
               disabled: __props.saving
             }, null, 8, ["modelValue", "disabled"])
@@ -362,7 +345,31 @@ return (_ctx, _cache) => {
         }),
         _createVNode(_component_VCol, {
           cols: "12",
-          md: "4"
+          md: "6"
+        }, {
+          default: _withCtx(() => [
+            _createVNode(_component_VTextField, {
+              modelValue: form.max_candidates,
+              "onUpdate:modelValue": _cache[5] || (_cache[5] = $event => ((form.max_candidates) = $event)),
+              label: "最多候选数",
+              type: "number",
+              placeholder: "4",
+              variant: "outlined",
+              hint: "每个源最多一条，超出时按匹配分截断",
+              "persistent-hint": "",
+              disabled: __props.saving
+            }, null, 8, ["modelValue", "disabled"])
+          ]),
+          _: 1
+        })
+      ]),
+      _: 1
+    }),
+    _createVNode(_component_VRow, null, {
+      default: _withCtx(() => [
+        _createVNode(_component_VCol, {
+          cols: "12",
+          md: "6"
         }, {
           default: _withCtx(() => [
             _createVNode(_component_VTextField, {
@@ -371,6 +378,7 @@ return (_ctx, _cache) => {
               label: "MusicBrainz 每小时查询上限",
               type: "number",
               placeholder: "30",
+              variant: "outlined",
               hint: "进程级预算，0 表示关闭自动采集",
               "persistent-hint": "",
               disabled: __props.saving
@@ -386,6 +394,6 @@ return (_ctx, _cache) => {
 }
 
 };
-const ConfigForm = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-841fa340"]]);
+const ConfigForm = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-f3210fe1"]]);
 
 export { ConfigForm as C, _export_sfc as _, aliasEntries as a, normalizeStats as b, countAliasSources as c, aliasPreview as d, formatTimestamp as f, normalizeConfig as n, sourceMeta as s, unwrapResponse as u };

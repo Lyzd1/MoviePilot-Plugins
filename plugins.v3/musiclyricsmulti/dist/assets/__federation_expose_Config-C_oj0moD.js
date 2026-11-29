@@ -1,5 +1,5 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { _ as _export_sfc, n as normalizeConfig, C as ConfigForm } from './ConfigForm-z9iu9ZhW.js';
+import { _ as _export_sfc, n as normalizeConfig, C as ConfigForm } from './ConfigForm-p-kECB2q.js';
 
 const {createElementVNode:_createElementVNode,createTextVNode:_createTextVNode,resolveComponent:_resolveComponent,createVNode:_createVNode,withCtx:_withCtx,withModifiers:_withModifiers,openBlock:_openBlock,createElementBlock:_createElementBlock} = await importShared('vue');
 

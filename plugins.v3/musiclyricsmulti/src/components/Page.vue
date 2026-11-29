@@ -509,6 +509,7 @@ onUnmounted(() => {
         >
           设置
         </VBtn>
+
         <VBtn
           v-if="view === 'list'"
           prepend-icon="mdi-cloud-sync-outline"
@@ -696,6 +697,16 @@ onUnmounted(() => {
             复制
           </VBtn>
         </div>
+        <!-- 详情视图顶部工具条（返回行右侧）的设置入口，与列表共用 openSettings() 和页面根部的同一个弹窗 -->
+        <VBtn
+          prepend-icon="mdi-cog"
+          variant="tonal"
+          color="primary"
+          :loading="settingsLoading"
+          @click="openSettings"
+        >
+          设置
+        </VBtn>
       </div>
 
       <VProgressLinear v-if="detailLoading" indeterminate color="primary" class="mb-2" />
@@ -945,8 +956,9 @@ onUnmounted(() => {
     </VDialog>
 
     <!-- 页面内配置 -->
-    <VDialog v-model="settingsOpen" max-width="900" scrollable>
-      <VCard>
+    <!-- max-width 作用于弹窗内容层；:style 用 min() 保证小于 1100px 的屏幕不溢出 -->
+    <VDialog v-model="settingsOpen" max-width="1100" scrollable>
+      <VCard :style="{ width: 'min(1100px, 94vw)' }">
         <VCardTitle class="d-flex align-center">
           <VIcon icon="mdi-cog" color="primary" class="mr-2" />
           多源歌词设置
