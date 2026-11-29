@@ -5,10 +5,12 @@ import {
   aliasPreview,
   countAliasSources,
   formatTimestamp,
+  normalizeConfig,
   normalizeStats,
   sourceMeta,
   unwrapResponse,
 } from '../utils.js'
+import ConfigForm from './ConfigForm.vue'
 
 const props = defineProps({
   api: { type: Object, default: () => ({}) },
@@ -36,6 +38,44 @@ function notify(text, color = 'success') {
   snackbar.text = text
   snackbar.color = color
   snackbar.show = true
+}
+
+/* ------------------------------ 页面内配置 ------------------------------ */
+const settingsOpen = ref(false)
+const settingsLoading = ref(false)
+const settingsSaving = ref(false)
+const settingsModel = ref(normalizeConfig({}))
+
+/** 打开设置：先拉取宿主中已保存的配置，失败则回落到默认值。 */
+async function openSettings() {
+  settingsLoading.value = true
+  try {
+    const data = unwrapResponse(await props.api.get(base.value))
+    settingsModel.value = normalizeConfig(data || {})
+  } catch (error) {
+    settingsModel.value = normalizeConfig({})
+    const reason = error?.message ? `${error.message}，` : ''
+    notify(`${reason}已填入默认配置`, 'warning')
+  } finally {
+    settingsLoading.value = false
+    settingsOpen.value = true
+  }
+}
+
+/** 保存配置：PUT 完整配置对象，数字字段已由 normalizeConfig 转为 Number。 */
+async function saveSettings() {
+  const payload = normalizeConfig(settingsModel.value)
+  settingsSaving.value = true
+  try {
+    const result = unwrapResponse(await props.api.put(base.value, payload))
+    notify(result?.message || '配置已保存，下一首歌生效')
+    settingsOpen.value = false
+    emit('action')
+  } catch (error) {
+    notify(error?.message || '保存配置失败', 'error')
+  } finally {
+    settingsSaving.value = false
+  }
 }
 
 /** 全量刷新的进度与结果。 */
@@ -458,6 +498,16 @@ onUnmounted(() => {
           @click="openCreate"
         >
           新增艺人
+        </VBtn>
+        <VBtn
+          v-if="view === 'list'"
+          prepend-icon="mdi-cog"
+          variant="tonal"
+          color="primary"
+          :loading="settingsLoading"
+          @click="openSettings"
+        >
+          设置
         </VBtn>
         <VBtn
           v-if="view === 'list'"
@@ -890,6 +940,26 @@ onUnmounted(() => {
         <VCardActions>
           <VSpacer />
           <VBtn color="primary" variant="tonal" @click="refreshResultOpen = false">知道了</VBtn>
+        </VCardActions>
+      </VCard>
+    </VDialog>
+
+    <!-- 页面内配置 -->
+    <VDialog v-model="settingsOpen" max-width="900" scrollable>
+      <VCard>
+        <VCardTitle class="d-flex align-center">
+          <VIcon icon="mdi-cog" color="primary" class="mr-2" />
+          多源歌词设置
+        </VCardTitle>
+        <VCardText>
+          <ConfigForm v-model="settingsModel" :saving="settingsSaving" />
+        </VCardText>
+        <VCardActions>
+          <VSpacer />
+          <VBtn variant="text" :disabled="settingsSaving" @click="settingsOpen = false">取消</VBtn>
+          <VBtn color="primary" variant="tonal" :loading="settingsSaving" @click="saveSettings">
+            保存
+          </VBtn>
         </VCardActions>
       </VCard>
     </VDialog>

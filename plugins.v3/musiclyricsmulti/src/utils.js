@@ -9,6 +9,59 @@ export function unwrapResponse(response) {
   return response?.data ?? response
 }
 
+/** 插件配置默认值（与后端 __init__.py 的默认配置保持一致）。 */
+export const CONFIG_DEFAULTS = Object.freeze({
+  enabled: true,
+  enabled_sources: ['netease', 'qqmusic', 'kugou'],
+  translation_mode: 'merge',
+  request_interval: 0.3,
+  timeout: 8,
+  max_candidates: 4,
+  mb_query_budget: 30,
+})
+
+/** 可选的歌词源与翻译模式，用于校验历史配置。 */
+export const SOURCE_VALUES = ['netease', 'qqmusic', 'kugou']
+export const TRANSLATION_VALUES = ['merge', 'two_lines', 'original_only']
+
+/** 数字字段：空值回落默认值，其余转 Number，非法值同样回落。 */
+export function toNumber(value, fallback) {
+  if (value === '' || value === null || value === undefined) return fallback
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : fallback
+}
+
+/** 布尔字段兼容字符串形式的历史配置。 */
+export function toBoolean(value, fallback) {
+  if (typeof value === 'string') {
+    return !['', 'false', '0', 'no'].includes(value.trim().toLowerCase())
+  }
+  if (value === undefined || value === null) return fallback
+  return value !== false
+}
+
+/**
+ * 把任意历史配置规范化为完整配置对象：
+ * 缺失/非法字段回落默认值，数字字段统一转 Number，enabled_sources 过滤未知源。
+ */
+export function normalizeConfig(config = {}) {
+  const source = config && typeof config === 'object' ? config : {}
+  const sources = Array.isArray(source.enabled_sources)
+    ? source.enabled_sources.filter(item => SOURCE_VALUES.includes(item))
+    : []
+  return {
+    enabled: toBoolean(source.enabled, CONFIG_DEFAULTS.enabled),
+    enabled_sources: sources.length ? sources : [...CONFIG_DEFAULTS.enabled_sources],
+    translation_mode: TRANSLATION_VALUES.includes(source.translation_mode)
+      ? source.translation_mode
+      : CONFIG_DEFAULTS.translation_mode,
+    request_interval: toNumber(source.request_interval, CONFIG_DEFAULTS.request_interval),
+    timeout: toNumber(source.timeout, CONFIG_DEFAULTS.timeout),
+    max_candidates: toNumber(source.max_candidates, CONFIG_DEFAULTS.max_candidates),
+    mb_query_budget: toNumber(source.mb_query_budget, CONFIG_DEFAULTS.mb_query_budget),
+  }
+}
+
 /** 别名来源的展示文案与主题色。 */
 export const SOURCE_META = {
   manual: { label: '手工', color: 'primary' },
