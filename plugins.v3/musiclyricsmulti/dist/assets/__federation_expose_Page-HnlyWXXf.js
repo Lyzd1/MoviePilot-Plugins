@@ -1,5 +1,5 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { _ as _export_sfc, n as normalizeConfig, c as countAliasSources, a as aliasEntries, b as normalizeStats, d as aliasPreview, s as sourceMeta, f as formatTimestamp, C as ConfigForm, u as unwrapResponse } from './ConfigForm-DrO9OW8N.js';
+import { _ as _export_sfc, c as countAliasSources, a as aliasEntries, b as normalizeStats, d as aliasPreview, s as sourceMeta, f as formatTimestamp, u as unwrapResponse } from './_plugin-vue_export-helper-CAETV2nn.js';
 
 const {resolveComponent:_resolveComponent,createVNode:_createVNode,createElementVNode:_createElementVNode,createTextVNode:_createTextVNode,withCtx:_withCtx,openBlock:_openBlock,createBlock:_createBlock,createCommentVNode:_createCommentVNode,toDisplayString:_toDisplayString,createElementBlock:_createElementBlock,renderList:_renderList,Fragment:_Fragment,unref:_unref,withKeys:_withKeys,normalizeClass:_normalizeClass} = await importShared('vue');
 
@@ -108,62 +108,6 @@ function notify(text, color = 'success') {
   snackbar.text = text;
   snackbar.color = color;
   snackbar.show = true;
-}
-
-/* ------------------------------ 页面内配置 ------------------------------ */
-const settingsOpen = ref(false);
-const settingsLoading = ref(false);
-const settingsSaving = ref(false);
-/** ConfigForm 实例：保存时从中取本地草稿快照。 */
-const configFormRef = ref(null);
-/** 本次打开弹窗的初始配置（只在创建表单实例时读取一次）。 */
-const configInitial = ref(normalizeConfig({}));
-/** 每次打开递增，强制重建表单实例，实现「打开即初始化」且无 watcher。 */
-const configKey = ref(0);
-
-/** 打开设置：先拉取宿主中已保存的配置，失败则回落到默认值。 */
-async function openSettings() {
-  settingsLoading.value = true;
-  try {
-    const data = unwrapResponse(await props.api.get(base.value));
-    configInitial.value = normalizeConfig(data || {});
-  } catch (error) {
-    configInitial.value = normalizeConfig({});
-    const reason = error?.message ? `${error.message}，` : '';
-    notify(`${reason}已填入默认配置`, 'warning');
-  } finally {
-    settingsLoading.value = false;
-    // 重建表单实例：新实例用上面的 configInitial 作为本地草稿的起点。
-    configKey.value += 1;
-    settingsOpen.value = true;
-  }
-}
-
-/** 保存配置：PUT 完整配置对象，数字字段已由 normalizeConfig 转为 Number。 */
-async function saveSettings() {
-  if (settingsSaving.value) return
-  // 从表单实例取本地草稿快照；实例不可用时回落到打开时的初始配置。
-  const payload = normalizeConfig(configFormRef.value?.snapshot() || configInitial.value);
-  const disabling = payload.enabled === false;
-  settingsSaving.value = true;
-  try {
-    // 停用插件时先关弹窗：宿主可能在 PUT 期间卸载/重载组件。
-    if (disabling) settingsOpen.value = false;
-    // unwrapResponse 会把 { success: false } 的响应转成异常，走统一错误提示。
-    unwrapResponse(await props.api.put(base.value, payload));
-    if (disabling) {
-      notify('配置已保存，插件已停用；需要重新启用请回插件卡片开关');
-    } else {
-      settingsOpen.value = false;
-      notify('配置已保存，下一首歌生效');
-    }
-    emit('action');
-  } catch (error) {
-    // 对话框可能已关（停用场景），错误统一走全局 snackbar。
-    notify(error?.message || '保存配置失败', 'error');
-  } finally {
-    settingsSaving.value = false;
-  }
 }
 
 /** 全量刷新的进度与结果。 */
@@ -593,9 +537,10 @@ return (_ctx, _cache) => {
           color: "primary",
           class: "mr-2"
         }),
-        _cache[19] || (_cache[19] = _createElementVNode("div", null, [
+        _cache[17] || (_cache[17] = _createElementVNode("div", null, [
           _createElementVNode("div", { class: "text-h6 font-weight-medium" }, "艺人别名库"),
-          _createElementVNode("div", { class: "text-caption mlm-muted" }, " 跨语言艺人名匹配：主名优先，别名只参与评分，不写入音乐标签 ")
+          _createElementVNode("div", { class: "text-caption mlm-muted" }, " 跨语言艺人名匹配：主名优先，别名只参与评分，不写入音乐标签 "),
+          _createElementVNode("div", { class: "text-caption text-medium-emphasis" }, " 插件配置请从插件卡片右上角 ⋮ → 设置进入 ")
         ], -1))
       ]),
       _createElementVNode("div", _hoisted_3, [
@@ -607,7 +552,7 @@ return (_ctx, _cache) => {
               color: "primary",
               onClick: openCreate
             }, {
-              default: _withCtx(() => [...(_cache[20] || (_cache[20] = [
+              default: _withCtx(() => [...(_cache[18] || (_cache[18] = [
                 _createTextVNode(" 新增艺人 ", -1)
               ]))]),
               _: 1
@@ -616,21 +561,6 @@ return (_ctx, _cache) => {
         (view.value === 'list')
           ? (_openBlock(), _createBlock(_component_VBtn, {
               key: 1,
-              "prepend-icon": "mdi-cog",
-              variant: "tonal",
-              color: "primary",
-              loading: settingsLoading.value,
-              onClick: openSettings
-            }, {
-              default: _withCtx(() => [...(_cache[21] || (_cache[21] = [
-                _createTextVNode(" 设置 ", -1)
-              ]))]),
-              _: 1
-            }, 8, ["loading"]))
-          : _createCommentVNode("", true),
-        (view.value === 'list')
-          ? (_openBlock(), _createBlock(_component_VBtn, {
-              key: 2,
               "prepend-icon": "mdi-cloud-sync-outline",
               variant: "tonal",
               color: "primary",
@@ -638,7 +568,7 @@ return (_ctx, _cache) => {
               disabled: !records.value.length,
               onClick: refreshAll
             }, {
-              default: _withCtx(() => [...(_cache[22] || (_cache[22] = [
+              default: _withCtx(() => [...(_cache[19] || (_cache[19] = [
                 _createTextVNode(" 全量刷新 ", -1)
               ]))]),
               _: 1
@@ -650,14 +580,14 @@ return (_ctx, _cache) => {
           loading: loading.value,
           onClick: _cache[0] || (_cache[0] = $event => (loadRecords()))
         }, {
-          default: _withCtx(() => [...(_cache[23] || (_cache[23] = [
+          default: _withCtx(() => [...(_cache[20] || (_cache[20] = [
             _createTextVNode(" 刷新 ", -1)
           ]))]),
           _: 1
         }, 8, ["loading"]),
         (__props.showClose)
           ? (_openBlock(), _createBlock(_component_VBtn, {
-              key: 3,
+              key: 2,
               icon: "mdi-close",
               variant: "text",
               "aria-label": "关闭",
@@ -689,7 +619,7 @@ return (_ctx, _cache) => {
                       class: "mr-2"
                     }),
                     _createElementVNode("div", null, [
-                      _cache[24] || (_cache[24] = _createElementVNode("div", { class: "text-caption" }, "艺人数", -1)),
+                      _cache[21] || (_cache[21] = _createElementVNode("div", { class: "text-caption" }, "艺人数", -1)),
                       _createElementVNode("div", _hoisted_4, _toDisplayString(overview.value.artists), 1)
                     ])
                   ]),
@@ -719,7 +649,7 @@ return (_ctx, _cache) => {
                       class: "mr-2"
                     }),
                     _createElementVNode("div", null, [
-                      _cache[25] || (_cache[25] = _createElementVNode("div", { class: "text-caption" }, "别名总数", -1)),
+                      _cache[22] || (_cache[22] = _createElementVNode("div", { class: "text-caption" }, "别名总数", -1)),
                       _createElementVNode("div", _hoisted_5, _toDisplayString(overview.value.aliases), 1)
                     ])
                   ]),
@@ -749,7 +679,7 @@ return (_ctx, _cache) => {
                       class: "mr-2"
                     }),
                     _createElementVNode("div", null, [
-                      _cache[26] || (_cache[26] = _createElementVNode("div", { class: "text-caption" }, "自动采集数", -1)),
+                      _cache[23] || (_cache[23] = _createElementVNode("div", { class: "text-caption" }, "自动采集数", -1)),
                       _createElementVNode("div", _hoisted_6, _toDisplayString(overview.value.auto), 1)
                     ])
                   ]),
@@ -779,7 +709,7 @@ return (_ctx, _cache) => {
                       class: "mr-2"
                     }),
                     _createElementVNode("div", null, [
-                      _cache[27] || (_cache[27] = _createElementVNode("div", { class: "text-caption" }, "手工数", -1)),
+                      _cache[24] || (_cache[24] = _createElementVNode("div", { class: "text-caption" }, "手工数", -1)),
                       _createElementVNode("div", _hoisted_7, _toDisplayString(overview.value.manual), 1)
                     ])
                   ]),
@@ -851,7 +781,7 @@ return (_ctx, _cache) => {
                 class: "mlm-table"
               }, {
                 default: _withCtx(() => [
-                  _cache[28] || (_cache[28] = _createElementVNode("thead", null, [
+                  _cache[25] || (_cache[25] = _createElementVNode("thead", null, [
                     _createElementVNode("tr", null, [
                       _createElementVNode("th", null, "艺人"),
                       _createElementVNode("th", null, "别名"),
@@ -930,7 +860,7 @@ return (_ctx, _cache) => {
                 ]),
                 _: 1
               })),
-          _cache[29] || (_cache[29] = _createElementVNode("div", { class: "text-caption mlm-muted mt-2" }, "命中次数：艺人命中 / 查询次数", -1))
+          _cache[26] || (_cache[26] = _createElementVNode("div", { class: "text-caption mlm-muted mt-2" }, "命中次数：艺人命中 / 查询次数", -1))
         ], 64))
       : (_openBlock(), _createElementBlock(_Fragment, { key: 2 }, [
           _createElementVNode("div", _hoisted_25, [
@@ -939,7 +869,7 @@ return (_ctx, _cache) => {
               variant: "text",
               onClick: backToList
             }, {
-              default: _withCtx(() => [...(_cache[30] || (_cache[30] = [
+              default: _withCtx(() => [...(_cache[27] || (_cache[27] = [
                 _createTextVNode("返回", -1)
               ]))]),
               _: 1
@@ -962,25 +892,13 @@ return (_ctx, _cache) => {
                     "prepend-icon": "mdi-content-copy",
                     onClick: copyMbId
                   }, {
-                    default: _withCtx(() => [...(_cache[31] || (_cache[31] = [
+                    default: _withCtx(() => [...(_cache[28] || (_cache[28] = [
                       _createTextVNode(" 复制 ", -1)
                     ]))]),
                     _: 1
                   })
                 ]))
-              : _createCommentVNode("", true),
-            _createVNode(_component_VBtn, {
-              "prepend-icon": "mdi-cog",
-              variant: "tonal",
-              color: "primary",
-              loading: settingsLoading.value,
-              onClick: openSettings
-            }, {
-              default: _withCtx(() => [...(_cache[32] || (_cache[32] = [
-                _createTextVNode(" 设置 ", -1)
-              ]))]),
-              _: 1
-            }, 8, ["loading"])
+              : _createCommentVNode("", true)
           ]),
           (detailLoading.value)
             ? (_openBlock(), _createBlock(_component_VProgressLinear, {
@@ -1004,7 +922,7 @@ return (_ctx, _cache) => {
                     default: _withCtx(() => [
                       _createVNode(_component_VCardText, { class: "pa-3" }, {
                         default: _withCtx(() => [
-                          _cache[33] || (_cache[33] = _createElementVNode("div", { class: "text-caption mlm-muted" }, "查询次数", -1)),
+                          _cache[29] || (_cache[29] = _createElementVNode("div", { class: "text-caption mlm-muted" }, "查询次数", -1)),
                           _createElementVNode("div", _hoisted_30, _toDisplayString(detailStats.value.queries), 1)
                         ]),
                         _: 1
@@ -1024,7 +942,7 @@ return (_ctx, _cache) => {
                     default: _withCtx(() => [
                       _createVNode(_component_VCardText, { class: "pa-3" }, {
                         default: _withCtx(() => [
-                          _cache[34] || (_cache[34] = _createElementVNode("div", { class: "text-caption mlm-muted" }, "艺人命中", -1)),
+                          _cache[30] || (_cache[30] = _createElementVNode("div", { class: "text-caption mlm-muted" }, "艺人命中", -1)),
                           _createElementVNode("div", _hoisted_31, _toDisplayString(detailStats.value.artist_hits), 1)
                         ]),
                         _: 1
@@ -1044,7 +962,7 @@ return (_ctx, _cache) => {
                     default: _withCtx(() => [
                       _createVNode(_component_VCardText, { class: "pa-3" }, {
                         default: _withCtx(() => [
-                          _cache[35] || (_cache[35] = _createElementVNode("div", { class: "text-caption mlm-muted" }, "艺人未命中", -1)),
+                          _cache[31] || (_cache[31] = _createElementVNode("div", { class: "text-caption mlm-muted" }, "艺人未命中", -1)),
                           _createElementVNode("div", _hoisted_32, _toDisplayString(detailStats.value.artist_misses), 1)
                         ]),
                         _: 1
@@ -1064,7 +982,7 @@ return (_ctx, _cache) => {
                     default: _withCtx(() => [
                       _createVNode(_component_VCardText, { class: "pa-3" }, {
                         default: _withCtx(() => [
-                          _cache[36] || (_cache[36] = _createElementVNode("div", { class: "text-caption mlm-muted" }, "最近出现", -1)),
+                          _cache[32] || (_cache[32] = _createElementVNode("div", { class: "text-caption mlm-muted" }, "最近出现", -1)),
                           _createElementVNode("div", _hoisted_33, _toDisplayString(_unref(formatTimestamp)(detailStats.value.last_seen_at)), 1)
                         ]),
                         _: 1
@@ -1088,7 +1006,7 @@ return (_ctx, _cache) => {
                   _createElementVNode("div", _hoisted_34, [
                     _createElementVNode("div", _hoisted_35, "别名（" + _toDisplayString(detailEntries.value.length) + "）", 1),
                     _createVNode(_component_VSpacer),
-                    _cache[37] || (_cache[37] = _createElementVNode("span", { class: "text-caption mlm-muted" }, "修改后立即写入插件数据", -1))
+                    _cache[33] || (_cache[33] = _createElementVNode("span", { class: "text-caption mlm-muted" }, "修改后立即写入插件数据", -1))
                   ]),
                   (!detailEntries.value.length)
                     ? (_openBlock(), _createElementBlock("div", _hoisted_36, " 该艺人还没有别名，可在下方手工添加。 "))
@@ -1115,7 +1033,7 @@ return (_ctx, _cache) => {
                               loading: saving.value,
                               onClick: $event => (saveEdit(entry))
                             }, {
-                              default: _withCtx(() => [...(_cache[38] || (_cache[38] = [
+                              default: _withCtx(() => [...(_cache[34] || (_cache[34] = [
                                 _createTextVNode(" 确定 ", -1)
                               ]))]),
                               _: 1
@@ -1125,7 +1043,7 @@ return (_ctx, _cache) => {
                               variant: "text",
                               onClick: cancelEdit
                             }, {
-                              default: _withCtx(() => [...(_cache[39] || (_cache[39] = [
+                              default: _withCtx(() => [...(_cache[35] || (_cache[35] = [
                                 _createTextVNode("取消", -1)
                               ]))]),
                               _: 1
@@ -1162,7 +1080,7 @@ return (_ctx, _cache) => {
                               "prepend-icon": "mdi-pencil-outline",
                               onClick: $event => (startEdit(entry))
                             }, {
-                              default: _withCtx(() => [...(_cache[40] || (_cache[40] = [
+                              default: _withCtx(() => [...(_cache[36] || (_cache[36] = [
                                 _createTextVNode(" 编辑 ", -1)
                               ]))]),
                               _: 1
@@ -1174,7 +1092,7 @@ return (_ctx, _cache) => {
                               "prepend-icon": "mdi-delete-outline",
                               onClick: $event => (askDeleteAlias(entry))
                             }, {
-                              default: _withCtx(() => [...(_cache[41] || (_cache[41] = [
+                              default: _withCtx(() => [...(_cache[37] || (_cache[37] = [
                                 _createTextVNode(" 删除 ", -1)
                               ]))]),
                               _: 1
@@ -1199,7 +1117,7 @@ return (_ctx, _cache) => {
                       loading: adding.value,
                       onClick: addAlias
                     }, {
-                      default: _withCtx(() => [...(_cache[42] || (_cache[42] = [
+                      default: _withCtx(() => [...(_cache[38] || (_cache[38] = [
                         _createTextVNode(" 添加 ", -1)
                       ]))]),
                       _: 1
@@ -1219,7 +1137,7 @@ return (_ctx, _cache) => {
               loading: refreshingArtist.value,
               onClick: refreshArtist
             }, {
-              default: _withCtx(() => [...(_cache[43] || (_cache[43] = [
+              default: _withCtx(() => [...(_cache[39] || (_cache[39] = [
                 _createTextVNode(" 从 MusicBrainz 刷新 ", -1)
               ]))]),
               _: 1
@@ -1232,7 +1150,7 @@ return (_ctx, _cache) => {
               loading: deletingArtist.value,
               onClick: _cache[5] || (_cache[5] = $event => (deleteArtistOpen.value = true))
             }, {
-              default: _withCtx(() => [...(_cache[44] || (_cache[44] = [
+              default: _withCtx(() => [...(_cache[40] || (_cache[40] = [
                 _createTextVNode(" 删除该艺人 ", -1)
               ]))]),
               _: 1
@@ -1248,7 +1166,7 @@ return (_ctx, _cache) => {
         _createVNode(_component_VCard, null, {
           default: _withCtx(() => [
             _createVNode(_component_VCardTitle, null, {
-              default: _withCtx(() => [...(_cache[45] || (_cache[45] = [
+              default: _withCtx(() => [...(_cache[41] || (_cache[41] = [
                 _createTextVNode("新增艺人", -1)
               ]))]),
               _: 1
@@ -1276,7 +1194,7 @@ return (_ctx, _cache) => {
                   "hide-details": "auto",
                   hint: "多个别名用逗号或换行分隔"
                 }, null, 8, ["modelValue"]),
-                _cache[46] || (_cache[46] = _createElementVNode("div", { class: "text-caption mlm-muted" }, " 只填艺人主名时会去 MusicBrainz 自动采集；填了别名会按手工来源逐个添加。 ", -1))
+                _cache[42] || (_cache[42] = _createElementVNode("div", { class: "text-caption mlm-muted" }, " 只填艺人主名时会去 MusicBrainz 自动采集；填了别名会按手工来源逐个添加。 ", -1))
               ]),
               _: 1
             }),
@@ -1288,7 +1206,7 @@ return (_ctx, _cache) => {
                   disabled: creating.value,
                   onClick: _cache[8] || (_cache[8] = $event => (createOpen.value = false))
                 }, {
-                  default: _withCtx(() => [...(_cache[47] || (_cache[47] = [
+                  default: _withCtx(() => [...(_cache[43] || (_cache[43] = [
                     _createTextVNode("取消", -1)
                   ]))]),
                   _: 1
@@ -1299,7 +1217,7 @@ return (_ctx, _cache) => {
                   loading: creating.value,
                   onClick: submitCreate
                 }, {
-                  default: _withCtx(() => [...(_cache[48] || (_cache[48] = [
+                  default: _withCtx(() => [...(_cache[44] || (_cache[44] = [
                     _createTextVNode(" 确定 ", -1)
                   ]))]),
                   _: 1
@@ -1322,7 +1240,7 @@ return (_ctx, _cache) => {
         _createVNode(_component_VCard, null, {
           default: _withCtx(() => [
             _createVNode(_component_VCardTitle, null, {
-              default: _withCtx(() => [...(_cache[49] || (_cache[49] = [
+              default: _withCtx(() => [...(_cache[45] || (_cache[45] = [
                 _createTextVNode("删除别名", -1)
               ]))]),
               _: 1
@@ -1340,7 +1258,7 @@ return (_ctx, _cache) => {
                   variant: "text",
                   onClick: _cache[10] || (_cache[10] = $event => (deleteAliasOpen.value = false))
                 }, {
-                  default: _withCtx(() => [...(_cache[50] || (_cache[50] = [
+                  default: _withCtx(() => [...(_cache[46] || (_cache[46] = [
                     _createTextVNode("取消", -1)
                   ]))]),
                   _: 1
@@ -1351,7 +1269,7 @@ return (_ctx, _cache) => {
                   loading: deletingAlias.value,
                   onClick: confirmDeleteAlias
                 }, {
-                  default: _withCtx(() => [...(_cache[51] || (_cache[51] = [
+                  default: _withCtx(() => [...(_cache[47] || (_cache[47] = [
                     _createTextVNode(" 删除 ", -1)
                   ]))]),
                   _: 1
@@ -1374,7 +1292,7 @@ return (_ctx, _cache) => {
         _createVNode(_component_VCard, null, {
           default: _withCtx(() => [
             _createVNode(_component_VCardTitle, null, {
-              default: _withCtx(() => [...(_cache[52] || (_cache[52] = [
+              default: _withCtx(() => [...(_cache[48] || (_cache[48] = [
                 _createTextVNode("删除艺人", -1)
               ]))]),
               _: 1
@@ -1392,7 +1310,7 @@ return (_ctx, _cache) => {
                   variant: "text",
                   onClick: _cache[12] || (_cache[12] = $event => (deleteArtistOpen.value = false))
                 }, {
-                  default: _withCtx(() => [...(_cache[53] || (_cache[53] = [
+                  default: _withCtx(() => [...(_cache[49] || (_cache[49] = [
                     _createTextVNode("取消", -1)
                   ]))]),
                   _: 1
@@ -1403,7 +1321,7 @@ return (_ctx, _cache) => {
                   loading: deletingArtist.value,
                   onClick: confirmDeleteArtist
                 }, {
-                  default: _withCtx(() => [...(_cache[54] || (_cache[54] = [
+                  default: _withCtx(() => [...(_cache[50] || (_cache[50] = [
                     _createTextVNode(" 删除 ", -1)
                   ]))]),
                   _: 1
@@ -1426,7 +1344,7 @@ return (_ctx, _cache) => {
         _createVNode(_component_VCard, null, {
           default: _withCtx(() => [
             _createVNode(_component_VCardTitle, null, {
-              default: _withCtx(() => [...(_cache[55] || (_cache[55] = [
+              default: _withCtx(() => [...(_cache[51] || (_cache[51] = [
                 _createTextVNode("全量刷新完成", -1)
               ]))]),
               _: 1
@@ -1464,7 +1382,7 @@ return (_ctx, _cache) => {
                   variant: "tonal",
                   onClick: _cache[14] || (_cache[14] = $event => (refreshResultOpen.value = false))
                 }, {
-                  default: _withCtx(() => [...(_cache[56] || (_cache[56] = [
+                  default: _withCtx(() => [...(_cache[52] || (_cache[52] = [
                     _createTextVNode("知道了", -1)
                   ]))]),
                   _: 1
@@ -1478,74 +1396,9 @@ return (_ctx, _cache) => {
       ]),
       _: 1
     }, 8, ["modelValue"]),
-    _createVNode(_component_VDialog, {
-      modelValue: settingsOpen.value,
-      "onUpdate:modelValue": _cache[17] || (_cache[17] = $event => ((settingsOpen).value = $event)),
-      "max-width": "1100",
-      scrollable: ""
-    }, {
-      default: _withCtx(() => [
-        _createVNode(_component_VCard, { style: { width: 'min(1100px, 94vw)' } }, {
-          default: _withCtx(() => [
-            _createVNode(_component_VCardTitle, { class: "d-flex align-center" }, {
-              default: _withCtx(() => [
-                _createVNode(_component_VIcon, {
-                  icon: "mdi-cog",
-                  color: "primary",
-                  class: "mr-2"
-                }),
-                _cache[57] || (_cache[57] = _createTextVNode(" 多源歌词设置 ", -1))
-              ]),
-              _: 1
-            }),
-            _createVNode(_component_VCardText, null, {
-              default: _withCtx(() => [
-                (_openBlock(), _createBlock(ConfigForm, {
-                  key: configKey.value,
-                  ref_key: "configFormRef",
-                  ref: configFormRef,
-                  "initial-config": configInitial.value,
-                  saving: settingsSaving.value
-                }, null, 8, ["initial-config", "saving"]))
-              ]),
-              _: 1
-            }),
-            _createVNode(_component_VCardActions, null, {
-              default: _withCtx(() => [
-                _createVNode(_component_VSpacer),
-                _createVNode(_component_VBtn, {
-                  variant: "text",
-                  disabled: settingsSaving.value,
-                  onClick: _cache[16] || (_cache[16] = $event => (settingsOpen.value = false))
-                }, {
-                  default: _withCtx(() => [...(_cache[58] || (_cache[58] = [
-                    _createTextVNode("取消", -1)
-                  ]))]),
-                  _: 1
-                }, 8, ["disabled"]),
-                _createVNode(_component_VBtn, {
-                  color: "primary",
-                  variant: "tonal",
-                  loading: settingsSaving.value,
-                  onClick: saveSettings
-                }, {
-                  default: _withCtx(() => [...(_cache[59] || (_cache[59] = [
-                    _createTextVNode(" 保存 ", -1)
-                  ]))]),
-                  _: 1
-                }, 8, ["loading"])
-              ]),
-              _: 1
-            })
-          ]),
-          _: 1
-        })
-      ]),
-      _: 1
-    }, 8, ["modelValue"]),
     _createVNode(_component_VSnackbar, {
       modelValue: snackbar.show,
-      "onUpdate:modelValue": _cache[18] || (_cache[18] = $event => ((snackbar.show) = $event)),
+      "onUpdate:modelValue": _cache[16] || (_cache[16] = $event => ((snackbar.show) = $event)),
       color: snackbar.color,
       timeout: 3200,
       location: "bottom"
@@ -1560,6 +1413,6 @@ return (_ctx, _cache) => {
 }
 
 };
-const Page = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-68222139"]]);
+const Page = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-0054fbb5"]]);
 
 export { Page as default };

@@ -5,12 +5,10 @@ import {
   aliasPreview,
   countAliasSources,
   formatTimestamp,
-  normalizeConfig,
   normalizeStats,
   sourceMeta,
   unwrapResponse,
 } from '../utils.js'
-import ConfigForm from './ConfigForm.vue'
 
 const props = defineProps({
   api: { type: Object, default: () => ({}) },
@@ -38,62 +36,6 @@ function notify(text, color = 'success') {
   snackbar.text = text
   snackbar.color = color
   snackbar.show = true
-}
-
-/* ------------------------------ 页面内配置 ------------------------------ */
-const settingsOpen = ref(false)
-const settingsLoading = ref(false)
-const settingsSaving = ref(false)
-/** ConfigForm 实例：保存时从中取本地草稿快照。 */
-const configFormRef = ref(null)
-/** 本次打开弹窗的初始配置（只在创建表单实例时读取一次）。 */
-const configInitial = ref(normalizeConfig({}))
-/** 每次打开递增，强制重建表单实例，实现「打开即初始化」且无 watcher。 */
-const configKey = ref(0)
-
-/** 打开设置：先拉取宿主中已保存的配置，失败则回落到默认值。 */
-async function openSettings() {
-  settingsLoading.value = true
-  try {
-    const data = unwrapResponse(await props.api.get(base.value))
-    configInitial.value = normalizeConfig(data || {})
-  } catch (error) {
-    configInitial.value = normalizeConfig({})
-    const reason = error?.message ? `${error.message}，` : ''
-    notify(`${reason}已填入默认配置`, 'warning')
-  } finally {
-    settingsLoading.value = false
-    // 重建表单实例：新实例用上面的 configInitial 作为本地草稿的起点。
-    configKey.value += 1
-    settingsOpen.value = true
-  }
-}
-
-/** 保存配置：PUT 完整配置对象，数字字段已由 normalizeConfig 转为 Number。 */
-async function saveSettings() {
-  if (settingsSaving.value) return
-  // 从表单实例取本地草稿快照；实例不可用时回落到打开时的初始配置。
-  const payload = normalizeConfig(configFormRef.value?.snapshot() || configInitial.value)
-  const disabling = payload.enabled === false
-  settingsSaving.value = true
-  try {
-    // 停用插件时先关弹窗：宿主可能在 PUT 期间卸载/重载组件。
-    if (disabling) settingsOpen.value = false
-    // unwrapResponse 会把 { success: false } 的响应转成异常，走统一错误提示。
-    unwrapResponse(await props.api.put(base.value, payload))
-    if (disabling) {
-      notify('配置已保存，插件已停用；需要重新启用请回插件卡片开关')
-    } else {
-      settingsOpen.value = false
-      notify('配置已保存，下一首歌生效')
-    }
-    emit('action')
-  } catch (error) {
-    // 对话框可能已关（停用场景），错误统一走全局 snackbar。
-    notify(error?.message || '保存配置失败', 'error')
-  } finally {
-    settingsSaving.value = false
-  }
 }
 
 /** 全量刷新的进度与结果。 */
@@ -505,6 +447,9 @@ onUnmounted(() => {
           <div class="text-caption mlm-muted">
             跨语言艺人名匹配：主名优先，别名只参与评分，不写入音乐标签
           </div>
+          <div class="text-caption text-medium-emphasis">
+            插件配置请从插件卡片右上角 ⋮ → 设置进入
+          </div>
         </div>
       </div>
       <div class="mlm-header__actions">
@@ -517,17 +462,6 @@ onUnmounted(() => {
         >
           新增艺人
         </VBtn>
-        <VBtn
-          v-if="view === 'list'"
-          prepend-icon="mdi-cog"
-          variant="tonal"
-          color="primary"
-          :loading="settingsLoading"
-          @click="openSettings"
-        >
-          设置
-        </VBtn>
-
         <VBtn
           v-if="view === 'list'"
           prepend-icon="mdi-cloud-sync-outline"
@@ -715,16 +649,6 @@ onUnmounted(() => {
             复制
           </VBtn>
         </div>
-        <!-- 详情视图顶部工具条（返回行右侧）的设置入口，与列表共用 openSettings() 和页面根部的同一个弹窗 -->
-        <VBtn
-          prepend-icon="mdi-cog"
-          variant="tonal"
-          color="primary"
-          :loading="settingsLoading"
-          @click="openSettings"
-        >
-          设置
-        </VBtn>
       </div>
 
       <VProgressLinear v-if="detailLoading" indeterminate color="primary" class="mb-2" />
@@ -973,31 +897,7 @@ onUnmounted(() => {
       </VCard>
     </VDialog>
 
-    <!-- 页面内配置 -->
-    <!-- max-width 作用于弹窗内容层；:style 用 min() 保证小于 1100px 的屏幕不溢出 -->
-    <VDialog v-model="settingsOpen" max-width="1100" scrollable>
-      <VCard :style="{ width: 'min(1100px, 94vw)' }">
-        <VCardTitle class="d-flex align-center">
-          <VIcon icon="mdi-cog" color="primary" class="mr-2" />
-          多源歌词设置
-        </VCardTitle>
-        <VCardText>
-          <ConfigForm
-            :key="configKey"
-            ref="configFormRef"
-            :initial-config="configInitial"
-            :saving="settingsSaving"
-          />
-        </VCardText>
-        <VCardActions>
-          <VSpacer />
-          <VBtn variant="text" :disabled="settingsSaving" @click="settingsOpen = false">取消</VBtn>
-          <VBtn color="primary" variant="tonal" :loading="settingsSaving" @click="saveSettings">
-            保存
-          </VBtn>
-        </VCardActions>
-      </VCard>
-    </VDialog>
+    <!-- 页面内配置已移除：配置统一从插件卡片 ⋮ 菜单进入 -->
 
     <VSnackbar v-model="snackbar.show" :color="snackbar.color" :timeout="3200" location="bottom">
       {{ snackbar.text }}
