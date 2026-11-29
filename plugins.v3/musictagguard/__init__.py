@@ -79,7 +79,7 @@ class MusicTagGuard(_PluginBase):
         "不合规时调用已配置的 LLM 从 MusicBrainz 候选补齐身份；只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.1.3"
+    plugin_version = "0.1.4"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -99,6 +99,7 @@ class MusicTagGuard(_PluginBase):
 
         self._patch_active = False
         self._entry_logs = 0
+        self._watchdog_stop = threading.Event()
         self._fingerprint_state = "unknown"
         self._fingerprint_detail = ""
 
@@ -130,6 +131,7 @@ class MusicTagGuard(_PluginBase):
         self._notified.clear()
         self._patch_active = False
         self._entry_logs = 0
+        self._watchdog_stop = threading.Event()
 
         global _ACTIVE
         if not self._enabled:
@@ -151,6 +153,7 @@ class MusicTagGuard(_PluginBase):
                 _music_module._musictagguard_active = self
                 self._patch_active = True
                 logger.info("【音乐标签闸门】闸门已启用 (源码指纹匹配)")
+                self._start_watchdog()
             else:
                 if _ACTIVE is self:
                     _ACTIVE = None
@@ -177,10 +180,37 @@ class MusicTagGuard(_PluginBase):
     def stop_service(self) -> None:
         """插件停用时让补丁直接透传原生逻辑。"""
         global _ACTIVE
+        if getattr(self, "_watchdog_stop", None) is not None:
+            self._watchdog_stop.set()
         if _ACTIVE is self:
             _ACTIVE = None
         self._patch_active = False
         self._pending.clear()
+
+    def _start_watchdog(self) -> None:
+        """定期检查补丁是否仍挂在宿主模块上，丢失则自动重装。"""
+        if getattr(self, "_watchdog_thread", None) and self._watchdog_thread.is_alive():
+            return
+        self._watchdog_stop = threading.Event()
+
+        def loop() -> None:
+            while not self._watchdog_stop.wait(20):
+                try:
+                    from app.chain.transfer import music as music_module  # type: ignore
+                    current = getattr(music_module, "_local_music_context", None)
+                    if not getattr(current, "__musictagguard__", False):
+                        logger.warning("【音乐标签闸门】检测到补丁丢失，自动重新安装")
+                        if self._install_patch():
+                            music_module._musictagguard_active = self
+                            self._record(Path("/"), "补丁恢复", "监测到宿主模块重置，已自动重装")
+                            logger.info("【音乐标签闸门】补丁已自动恢复")
+                except Exception as error:
+                    logger.debug(f"【音乐标签闸门】看门狗检查失败：{error}")
+
+        self._watchdog_thread = threading.Thread(
+            target=loop, name="MusicTagGuardWatchdog", daemon=True
+        )
+        self._watchdog_thread.start()
 
     @staticmethod
     def _parse_bool(value: Any, default: bool) -> bool:
@@ -229,7 +259,8 @@ class MusicTagGuard(_PluginBase):
             self._notify_fingerprint_mismatch(detail, actual, expected)
             return False
 
-        if getattr(music_module, "_musictagguard_installed", False):
+        current_local = getattr(music_module, "_local_music_context", None)
+        if getattr(current_local, "__musictagguard__", False):
             return True
 
         @functools.wraps(orig_local)
@@ -254,6 +285,8 @@ class MusicTagGuard(_PluginBase):
         music_module._local_music_context = local_wrapper
         music_module._recognize_music_batch_file = recognize_wrapper
         music_module._musictagguard_installed = True
+        setattr(local_wrapper, "__musictagguard__", True)
+        setattr(recognize_wrapper, "__musictagguard__", True)
 
         # 兼容宿主已绑定到旧模块对象的函数：filter 等模块在导入时保存了
         # resolve_music_batch_file_context 的函数对象，其 __globals__ 可能属于
