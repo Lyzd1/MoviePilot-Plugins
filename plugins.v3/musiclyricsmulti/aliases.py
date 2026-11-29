@@ -568,21 +568,98 @@ class AliasStore:
         return self.artist_alias_names(artist)
 
     def refresh_from_mb(self, artist: str) -> Dict[str, Any]:
-        """强制重新采集（仍受每小时预算约束），返回新增/变更数量。"""
+        """
+        手动新增/刷新艺人：先建档，再尽力向 MusicBrainz 采集别名。
+
+        手动添加不能被 MB 阻塞——建档成功即视为成功；采集失败（busy/网络/
+        预算用尽/未命中）只降低提示文案，仍返回 ``success=True``，稍后可再刷新。
+        任何异常都不外抛。
+        """
         artist = str(artist or "").strip()
         if not artist:
             return {"success": False, "message": "艺人名不能为空"}
+
         before = shared.lookup(artist, path=self._path)
-        aliases = self.collect_from_mb(artist, force=True)
-        after = shared.lookup(artist, path=self._path)
-        if after is None:
-            return {"success": False, "message": "MusicBrainz 查询失败或预算已用尽"}
-        added, changed = self._diff(before, after)
+        # 先确保记录存在：已存在则原样保留（别名/来源不受影响）
+        ensured = shared.upsert(artist, None, [], "manual", path=self._path)
+        record = shared.lookup(artist, path=self._path) or ensured
+        if record is None:
+            return {"success": False, "message": "艺人记录写入失败"}
+
+        budget_blocked = not _mb_budget_available(self._budget)
+        if not budget_blocked:
+            try:
+                _mb_record_query()
+                if record.mb_artist_id:
+                    shared.resolve_by_id(
+                        record.mb_artist_id,
+                        path=self._path,
+                        fetch_json=self._fetch,
+                        timeout=_MB_TIMEOUT_SECONDS,
+                    )
+                else:
+                    shared.resolve_artist(
+                        artist,
+                        timeout=_MB_TIMEOUT_SECONDS,
+                        path=self._path,
+                        fetch_json=self._fetch,
+                        budget=self._budget,
+                        skip_local=True,
+                    )
+            except Exception as error:  # 采集失败不阻断建档
+                logger.debug(
+                    f"【多源歌词】MusicBrainz 采集失败（{error.__class__.__name__}）：{error}"
+                )
+
+        after = shared.lookup(artist, path=self._path) or record
+        collected = len(after.alias_entries)
+        if collected:
+            added, changed = self._diff(before, after)
+            return {
+                "success": True,
+                "collected": collected,
+                "message": f"已采集 {collected} 个别名",
+                "added": added,
+                "changed": changed,
+                "aliases": [entry["value"] for entry in after.alias_entries],
+                "record": self._serialize(after),
+            }
+
+        if budget_blocked or self._shared_budget_exhausted():
+            message = (
+                f"已创建艺人「{artist}」；MusicBrainz 已达每小时上限，"
+                "稍后可点「刷新」重新采集"
+            )
+        else:
+            message = (
+                f"已创建艺人「{artist}」；MusicBrainz 暂时不可用（或已达每小时上限），"
+                "稍后可点「刷新」重新采集"
+            )
         return {
             "success": True,
-            "message": "已从 MusicBrainz 刷新",
-            "added": added,
-            "changed": changed,
-            "aliases": list(aliases),
+            "collected": 0,
+            "message": message,
             "record": self._serialize(after),
         }
+
+    def _shared_budget_exhausted(self) -> bool:
+        """共享库 meta 中的 MB 每小时额度是否已用尽。"""
+        try:
+            connection = shared.conn(self._path)
+        except Exception:
+            return False
+        try:
+            window = int(time.time() // _MB_WINDOW_SECONDS)
+            row = connection.execute(
+                "SELECT value FROM meta WHERE key=?", (f"mb_budget:{window}",)
+            ).fetchone()
+            if row is None or row["value"] is None:
+                return False
+            return int(row["value"]) >= self._budget
+        except Exception:
+            return False
+        finally:
+            try:
+                connection.close()
+            except Exception:
+                pass

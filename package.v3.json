@@ -182,11 +182,12 @@
     "name": "多源歌词",
     "description": "聚合网易云、QQ 音乐、酷狗歌词，严格匹配并支持双语合并；带艺人别名库（自动采集 + 可编辑管理页面），仅向宿主提供歌词候选，不写任何文件",
     "labels": "音乐",
-    "version": "1.4.1",
+    "version": "1.4.2",
     "author": "Lyzd1",
     "level": 1,
     "release": true,
     "history": {
+      "v1.4.2": "手动新增艺人不再被 MusicBrainz 阻塞：先建档再尽力采集，MB busy（200+error）纳入重试，失败只提示并可稍后刷新",
       "v1.4.1": "日志精简：每首歌只留一条结果 INFO（成功报源+分数+是否双语，失败报未命中），各源命中/候选/未命中明细全部降为 DEBUG",
       "v1.4.0": "别名库改为与 MusicTagGuard 共用同一 SQLite（/config/music_artist_aliases.db）：首次启动自动导入旧 JSON，新增按 MB id 直查与别名增删改；不再重复维护两份数据",
       "v1.3.7": "别名采集改为 ID 优先：music.artist_ids 直查 → 歌名锚点反查 artist id → (artist OR alias) 兜底；首次遇到新艺人也自动采集；新增未命中明细日志",

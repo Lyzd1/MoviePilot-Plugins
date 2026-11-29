@@ -636,6 +636,96 @@ def test_list_records_returns_all_sorted() -> None:
 
 
 # ---------------------------------------------------------------------------
+# refresh_from_mb：手动新增不被 MB 阻塞
+# ---------------------------------------------------------------------------
+_MB_BUSY_PAYLOAD: Dict[str, Any] = {
+    "error": "The MusicBrainz web server is currently busy. Please try again later."
+}
+
+
+@contextlib.contextmanager
+def _fast_retry():
+    """重试测试跳过真实退避等待。"""
+    original = shared._sleep
+    shared._sleep = lambda seconds: None
+    try:
+        yield
+    finally:
+        shared._sleep = original
+
+
+def test_refresh_from_mb_succeeds_even_when_mb_always_busy() -> None:
+    with _temp_db() as db, _fast_retry():
+        data = _FakePluginData()
+        calls: List[Tuple[str, Dict[str, Any]]] = []
+        store = _make_store(data, calls, payload=_MB_BUSY_PAYLOAD)
+
+        result = store.refresh_from_mb("藤井风")
+
+        assert result["success"] is True, result
+        assert result["collected"] == 0, result
+        assert "已创建艺人「藤井风」" in result["message"]
+        assert "MusicBrainz 暂时不可用" in result["message"]
+        assert result["record"]["artist"] == "藤井风"
+        # 200+error 走完 1 次初始 + 3 次重试
+        assert len(calls) == 4, calls
+        # 库里已经建档
+        record = shared.lookup("藤井风", path=db)
+        assert record is not None
+        assert record.primary_name == "藤井风"
+
+
+def test_refresh_from_mb_collects_aliases_on_success() -> None:
+    with _temp_db() as db:
+        data = _FakePluginData()
+        calls: List[Tuple[str, Dict[str, Any]]] = []
+        store = _make_router_store(data, calls, _make_artist_router(calls))
+
+        result = store.refresh_from_mb("YUQI")
+
+        assert result["success"] is True, result
+        assert result["collected"] == 2, result
+        assert result["message"] == "已采集 2 个别名"
+        record = shared.lookup("YUQI", path=db)
+        assert record is not None
+        assert {entry["value"] for entry in record.alias_entries} == {"宋雨琦", "우기"}
+
+
+def test_fetch_with_retry_retries_busy_payload_then_succeeds() -> None:
+    with _temp_db(), _fast_retry():
+        attempts: List[int] = []
+
+        def flaky_fetch(url: str, params: Dict[str, Any], timeout: float) -> Any:
+            attempts.append(1)
+            if len(attempts) < 3:
+                return _MB_BUSY_PAYLOAD
+            return _MB_PAYLOAD
+
+        payload, error = shared._fetch_with_retry(
+            "https://musicbrainz.org/ws/2/artist", {}, 1.0, flaky_fetch
+        )
+
+        assert payload is _MB_PAYLOAD, error
+        assert error == ""
+        assert len(attempts) == 3
+
+
+def test_refresh_from_mb_budget_exhausted_message() -> None:
+    with _temp_db() as db:
+        data = _FakePluginData()
+        calls: List[Tuple[str, Dict[str, Any]]] = []
+        store = _make_store(data, calls, budget=0)
+
+        result = store.refresh_from_mb("藤井风")
+
+        assert result["success"] is True, result
+        assert result["collected"] == 0
+        assert "已达每小时上限" in result["message"]
+        assert calls == []  # 预算为 0，不联网
+        assert shared.lookup("藤井风", path=db) is not None
+
+
+# ---------------------------------------------------------------------------
 # 纯 python 运行器
 # ---------------------------------------------------------------------------
 def _run() -> int:

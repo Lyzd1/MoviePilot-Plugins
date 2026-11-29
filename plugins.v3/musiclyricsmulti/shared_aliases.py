@@ -601,12 +601,18 @@ def _fetch_with_retry(
     timeout: float,
     fetch_json: Optional[Callable[[str, Dict[str, Any], float], Any]],
 ) -> Tuple[Optional[Any], str]:
-    """GET JSON；503/超时按 1s/2s/4s 退避重试，最多 3 次。"""
+    """
+    GET JSON；503/超时/200+error 按 1s/2s/4s 退避重试，最多 3 次。
+
+    MusicBrainz 繁忙时可能返回 HTTP 200 + ``{"error": "..."}``（而非 503），
+    这类响应体同样视为可重试错误，耗尽后返回错误串而不抛异常。
+    """
     fetcher = fetch_json or _fetch_json_impl or _default_fetch_json
     last_error: Optional[BaseException] = None
+    last_message = ""
     for attempt in range(len(_MB_RETRY_DELAYS) + 1):
         try:
-            return fetcher(url, params, timeout), ""
+            payload = fetcher(url, params, timeout)
         except urllib.error.HTTPError as error:
             last_error = error
             if error.code != 503:
@@ -621,11 +627,20 @@ def _fetch_with_retry(
                 return None, f"{type(error).__name__}: {error}"
         except Exception as error:
             return None, f"{type(error).__name__}: {error}"
+        else:
+            if isinstance(payload, dict) and payload.get("error"):
+                # MB busy / rate limit：HTTP 200 但响应体带 error 字段
+                last_message = f"MusicBrainz busy: {payload.get('error')}"
+                last_error = RuntimeError(last_message)
+            else:
+                return payload, ""
         if attempt < len(_MB_RETRY_DELAYS):
             try:
                 _sleep(_MB_RETRY_DELAYS[attempt])
             except Exception:
                 pass
+    if last_message:
+        return None, last_message
     return None, f"重试仍失败：{type(last_error).__name__ if last_error else '未知'}: {last_error}"
 
 
@@ -766,6 +781,7 @@ def resolve_artist(
     path: Optional[str] = None,
     fetch_json: Optional[Callable[[str, Dict[str, Any], float], Any]] = None,
     budget: Optional[int] = None,
+    skip_local: bool = False,
 ) -> Optional[ArtistRecord]:
     """
     把任意写法的艺人名解析为共享库中的主名记录。
@@ -773,14 +789,15 @@ def resolve_artist(
     顺序：本地共享库 → MB ``alias:"x" OR artist:"x"`` → （给了 title_hint 时）
     MB recording 查 artist-credit 再拉 aliases。命中后以 musicbrainz 来源写入共享库。
 
-    预算用尽只查本地；503/超时退避重试；任何失败返回 ``None``。
+    ``skip_local=True`` 时跳过本地短路（手动新增艺人刚建档、需要强制查 MB）。
+    预算用尽只查本地；503/超时/200+error 退避重试；任何失败返回 ``None``。
     """
     query = str(name or "").strip()
     if not query:
         return None
 
     record = lookup(query, path=path)
-    if record is not None:
+    if record is not None and not skip_local:
         return record
 
     limit = _mb_budget if budget is None else max(0, int(budget))
