@@ -22,9 +22,10 @@ from app.sdk.plugin import _PluginBase  # type: ignore
 from .aliases import DEFAULT_MB_BUDGET, AliasStore
 from .cache import TTLCache
 from .httpclient import DeadlineExceeded, HttpClient
-from .lrc import TRANSLATION_MODES, build_lyrics
+from .lrc import TRANSLATION_MODES, build_lyrics, is_bilingual_lyrics
 from .match import (
     DURATION_FALLBACK_REASON,
+    VERSION_MISMATCH_REASON,
     MatchDiagnostics,
     iter_artist_ids,
     iter_artist_names,
@@ -60,7 +61,22 @@ _MISS_REASON_LABELS = {
     "艺人未命中": "标题命中/艺人未命中",
     "标题未命中": "标题未命中",
     "时长相差超过 10 秒": "时长超差",
+    VERSION_MISMATCH_REASON: "版本不符",
 }
+
+
+def music_lyrics_rank_key(item: Any) -> Tuple[int, bool, int, int]:
+    """歌词候选排序键：``(quality_rank, 双语, match_score, provider_priority)``。
+
+    同一 ``quality_rank`` 下双语优先；双语由同步歌词正文判定（见
+    :func:`lrc.is_bilingual_lyrics`），不依赖源是否返回独立翻译轨。
+    """
+    return (
+        int(getattr(item, "quality_rank", 0) or 0),
+        is_bilingual_lyrics(getattr(item, "synced_lyrics", None)),
+        int(getattr(item, "match_score", 0) or 0),
+        int(getattr(item, "provider_priority", 0) or 0),
+    )
 
 
 class MusicLyricsMulti(_PluginBase):
@@ -74,7 +90,7 @@ class MusicLyricsMulti(_PluginBase):
     plugin_name = "多源歌词"
     plugin_desc = "聚合网易云、QQ 音乐、酷狗歌词，严格匹配并支持双语合并"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.4.3"
+    plugin_version = "1.4.4"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musiclyricsmulti_"
@@ -228,14 +244,7 @@ class MusicLyricsMulti(_PluginBase):
         candidates = self.music_lyrics_candidates(music)
         if not candidates:
             return None
-        return max(
-            candidates,
-            key=lambda item: (
-                item.quality_rank,
-                item.match_score,
-                item.provider_priority,
-            ),
-        )
+        return max(candidates, key=music_lyrics_rank_key)
 
     def music_lyrics_candidates(self, music: Any) -> List[MusicLyrics]:
         """
@@ -285,7 +294,7 @@ class MusicLyricsMulti(_PluginBase):
                     f"【多源歌词】别名采集失败（{error.__class__.__name__}）：{error}"
                 )
 
-        results.sort(key=lambda item: (item.match_score, item.provider_priority), reverse=True)
+        results.sort(key=music_lyrics_rank_key, reverse=True)
         results = results[: self._max_candidates]
         # 重试后 query 可能新增别名，按最终 query 记录缓存
         self._query_cache.set(self._query_cache_key(query), (results, reasons))
@@ -293,7 +302,9 @@ class MusicLyricsMulti(_PluginBase):
         if results:
             best = results[0]
             best_key = (best.provider, str(best.provider_id or ""))
-            bilingual = translations.get(best_key, False)
+            bilingual = translations.get(best_key, False) or is_bilingual_lyrics(
+                best.synced_lyrics
+            )
             fallback = reasons.get(best_key, "") == DURATION_FALLBACK_REASON
             logger.info(
                 f"【多源歌词】{query.title} → {best.provider} "

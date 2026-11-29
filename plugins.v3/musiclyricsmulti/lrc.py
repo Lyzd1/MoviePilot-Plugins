@@ -109,6 +109,57 @@ def parse_lrc(value: object) -> list[LrcLine]:
     return lines
 
 
+# 汉字（CJK Unified Ideographs / Ext-A / 兼容区）。韩文、假名等其它文字不计入
+# CJK 行，避免「纯韩文」被误判为中文行。
+_HAN_RE = re.compile(r"[㐀-䶿一-鿿豈-﫿]")
+
+
+def _line_cjk_ratio(text: str) -> Optional[float]:
+    """
+    把一行歌词折算为 0 / 0.5 / 1 的「CJK 行」权重。
+
+    - 只含汉字（可夹数字/标点）→ 1.0；
+    - 只有其它文字（韩文/拉丁/假名等）→ 0.0；
+    - 同时含汉字与其它文字（merge 模式把原文与译文合成一行）→ 0.5；
+    - 没有文字（纯标点/空行）→ None，不参与统计。
+    """
+    han = len(_HAN_RE.findall(text))
+    other = sum(
+        1 for char in text if char.isalpha() and not _HAN_RE.match(char)
+    )
+    if not han and not other:
+        return None
+    if han and not other:
+        return 1.0
+    if other and not han:
+        return 0.0
+    return 0.5
+
+
+def is_bilingual_lyrics(value: object) -> bool:
+    """
+    判断同步歌词是否为「双语」：汉字行占比在 10%~90% 之间。
+
+    同时存在汉字行与非汉字行（含 merge 模式下的混合行）才算双语；纯中文
+    （100%）与纯韩文 / 纯英文（0%）都不算。该判定只用于候选排序与日志，
+    不改写歌词正文。
+    """
+    text = clean_text(value)
+    if not text.strip():
+        return False
+    if has_timestamps(text):
+        lines = [line.text for line in parse_lrc(text)]
+    else:
+        lines = [line.strip() for line in _plain_text(text).split("\n") if line.strip()]
+    ratios = [
+        ratio for ratio in (_line_cjk_ratio(line) for line in lines) if ratio is not None
+    ]
+    if not ratios:
+        return False
+    cjk_ratio = sum(ratios) / len(ratios)
+    return 0.1 <= cjk_ratio <= 0.9
+
+
 def _format_timestamp(ms: int) -> str:
     """把毫秒格式化为标准 ``[mm:ss.xx]``（分钟可超过两位）。"""
     safe_ms = max(int(ms), 0)

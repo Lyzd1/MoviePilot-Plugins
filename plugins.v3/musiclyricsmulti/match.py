@@ -53,12 +53,15 @@ _ARTIST_ALL_BONUS = 5
 _ALBUM_HIT = 10
 _DURATION_STRONG_BONUS = 15
 _DURATION_WEAK_BONUS = 5
-# 查询未要求的版本标记命中时扣分，避免选中 Live / Remix / 伴奏等版本
+# 查询标题未含的版本标记出现在候选标题时直接淘汰，避免选中 Live / Remix /
+# 伴奏等版本（查询本身要求该版本时正常参与匹配）。
 _VERSION_MARKERS = (
     "live", "remix", "instrumental", "伴奏", "纯音乐", "cover", "翻唱",
     "dj", "demo", "acoustic", "karaoke", "off vocal",
+    "现场", "演唱会", "消音",
 )
-_VERSION_PENALTY = 20
+# 接受原因：插件层据此在日志里单独标记
+VERSION_MISMATCH_REASON = "版本不符"
 
 
 def _host_to_simplified(value: str) -> str:
@@ -330,6 +333,7 @@ def score_candidate(query: LyricsQuery, candidate: Candidate) -> ScoredCandidate
     - 标题未命中，或查询有艺人但艺人未命中 → 直接不合适；
       标题未命中但主艺人命中、时长差 ≤2s、专辑一致（候选无专辑时差 ≤1s）
       时按「时长兜底」接受，分数低于正常标题命中。
+    - 查询标题不含某版本标记而候选标题含有时 → 直接淘汰（查询含同一标记时豁免）。
 
     :param query: 标准化查询条件
     :param candidate: 源返回的候选
@@ -459,11 +463,24 @@ def score_candidate(query: LyricsQuery, candidate: Candidate) -> ScoredCandidate
         # 既有跨语言别名规则保留给查询不带专辑的场景（无法取得专辑证据）。
         title_score = _TITLE_ALIAS
 
+    # 版本判断必须看原始标题：归一化会去掉括号里的 (Live)/(Remix) 标记。
+    # 查询未要求、候选却带版本标记 → 硬淘汰（查询本身含同一标记时豁免）。
+    raw_cand_title = str(candidate.title or "").casefold()
+    raw_expected_title = str(query.title or "").casefold()
+    version_mismatch = bool(raw_cand_title) and any(
+        _contains_marker(raw_cand_title, marker)
+        and not _contains_marker(raw_expected_title, marker)
+        for marker in _VERSION_MARKERS
+    )
+
     eligible = True
     reason = DURATION_FALLBACK_REASON if duration_fallback else ""
     if title_score == 0:
         eligible = False
         reason = "标题未命中"
+    elif version_mismatch:
+        eligible = False
+        reason = VERSION_MISMATCH_REASON
     elif expected_artist_sets and artist_score == 0:
         eligible = False
         reason = "艺人未命中"
@@ -472,18 +489,7 @@ def score_candidate(query: LyricsQuery, candidate: Candidate) -> ScoredCandidate
         eligible = False
         reason = "时长相差超过 10 秒"
 
-    # 版本判断必须看原始标题：归一化会去掉括号里的 (Live)/(Remix) 标记
-    raw_cand_title = str(candidate.title or "").casefold()
-    raw_expected_title = str(query.title or "").casefold()
-    version_penalty = 0
-    if raw_cand_title and any(
-        _contains_marker(raw_cand_title, marker)
-        and not _contains_marker(raw_expected_title, marker)
-        for marker in _VERSION_MARKERS
-    ):
-        version_penalty = _VERSION_PENALTY
-
-    total = title_score + artist_score + album_score + duration_score - version_penalty
+    total = title_score + artist_score + album_score + duration_score
     return ScoredCandidate(
         candidate=candidate,
         score=min(100, total),
