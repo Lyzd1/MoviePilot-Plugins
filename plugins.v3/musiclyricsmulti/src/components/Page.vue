@@ -272,6 +272,77 @@ async function addAlias() {
   if (result) newAlias.value = ''
 }
 
+/* ------------------------------ 新增艺人 ------------------------------ */
+const createOpen = ref(false)
+const createArtist = ref('')
+const createAliases = ref('')
+const creating = ref(false)
+
+function openCreate() {
+  createArtist.value = ''
+  createAliases.value = ''
+  createOpen.value = true
+}
+
+/** 别名支持逗号（中英文）或换行分隔。 */
+function parseAliases(text) {
+  return String(text ?? '')
+    .split(/[,，\n]/)
+    .map(item => item.trim())
+    .filter(Boolean)
+}
+
+function resetCreateState() {
+  createOpen.value = false
+  createArtist.value = ''
+  createAliases.value = ''
+}
+
+async function submitCreate() {
+  const artist = String(createArtist.value ?? '').trim()
+  if (!artist) {
+    notify('请输入艺人主名', 'warning')
+    return
+  }
+  const aliases = parseAliases(createAliases.value)
+  creating.value = true
+  try {
+    if (aliases.length) {
+      // 手工来源逐个添加，任一失败记录后端 message。
+      let failure = null
+      for (const alias of aliases) {
+        try {
+          await props.api.post(`${base.value}/alias/add`, { artist, alias })
+        } catch (error) {
+          if (!failure) failure = error?.message || `添加别名「${alias}」失败`
+        }
+      }
+      await loadRecords(true)
+      resetCreateState()
+      const record = records.value.find(item => item.artist === artist) || { artist }
+      openDetail(record)
+      if (failure) notify(failure, 'error')
+      else notify(`已为「${artist}」添加 ${aliases.length} 个别名`)
+    } else {
+      // 无别名时让 MusicBrainz 自动采集，后端对不存在的艺人也会建档。
+      const result = unwrapResponse(
+        await props.api.post(`${base.value}/alias/refresh`, { artist }),
+      )
+      await loadRecords(true)
+      resetCreateState()
+      const record =
+        records.value.find(item => item.artist === artist) || result?.record || { artist }
+      openDetail(record)
+      notify(result?.message || `已创建「${artist}」并从 MusicBrainz 采集别名`)
+    }
+    emit('action')
+  } catch (error) {
+    notify(error?.message || '新增艺人失败', 'error')
+  } finally {
+    creating.value = false
+  }
+}
+
 /* ------------------------------ 删除操作 ------------------------------ */
 const deleteAliasOpen = ref(false)
 const pendingAlias = ref(null)
@@ -379,6 +450,15 @@ onUnmounted(() => {
         </div>
       </div>
       <div class="mlm-header__actions">
+        <VBtn
+          v-if="view === 'list'"
+          prepend-icon="mdi-account-plus-outline"
+          variant="tonal"
+          color="primary"
+          @click="openCreate"
+        >
+          新增艺人
+        </VBtn>
         <VBtn
           v-if="view === 'list'"
           prepend-icon="mdi-cloud-sync-outline"
@@ -713,6 +793,44 @@ onUnmounted(() => {
         </VBtn>
       </div>
     </template>
+
+    <!-- 新增艺人 -->
+    <VDialog v-model="createOpen" max-width="520">
+      <VCard>
+        <VCardTitle>新增艺人</VCardTitle>
+        <VCardText>
+          <VTextField
+            v-model="createArtist"
+            label="艺人主名"
+            placeholder="例如：宋雨琦"
+            density="comfortable"
+            class="mb-3"
+            hide-details="auto"
+            autofocus
+            @keyup.enter="submitCreate"
+          />
+          <VTextField
+            v-model="createAliases"
+            label="别名（可选）"
+            placeholder="宋雨琦, 우기"
+            density="comfortable"
+            class="mb-3"
+            hide-details="auto"
+            hint="多个别名用逗号或换行分隔"
+          />
+          <div class="text-caption mlm-muted">
+            只填艺人主名时会去 MusicBrainz 自动采集；填了别名会按手工来源逐个添加。
+          </div>
+        </VCardText>
+        <VCardActions>
+          <VSpacer />
+          <VBtn variant="text" :disabled="creating" @click="createOpen = false">取消</VBtn>
+          <VBtn color="primary" variant="tonal" :loading="creating" @click="submitCreate">
+            确定
+          </VBtn>
+        </VCardActions>
+      </VCard>
+    </VDialog>
 
     <!-- 删除别名确认 -->
     <VDialog v-model="deleteAliasOpen" max-width="420">
