@@ -26,9 +26,10 @@ import copy
 import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import quote
 
 from .log import logger
-from .match import normalize_artist
+from .match import iter_artist_ids, iter_artist_names, normalize_artist, normalize_text
 
 #: 插件 data 中保存别名库的键名
 DATA_KEY = "artist_aliases"
@@ -38,6 +39,7 @@ SOURCE_PRIORITY: Dict[str, int] = {"manual": 3, "mp": 2, "musicbrainz": 1}
 
 #: MusicBrainz 查询地址与固定参数
 _MB_ARTIST_URL = "https://musicbrainz.org/ws/2/artist"
+_MB_RECORDING_URL = "https://musicbrainz.org/ws/2/recording"
 _MB_TIMEOUT_SECONDS = 5.0
 _MB_LIMIT = 5
 _MB_USER_AGENT = (
@@ -511,6 +513,195 @@ class AliasStore:
     # ------------------------------------------------------------------ #
     # MusicBrainz 采集
     # ------------------------------------------------------------------ #
+    def collect_for_music(self, music: Any) -> Tuple[str, ...]:
+        """
+        按当前歌曲采集艺人别名，遵循「ID 优先、名字兜底」三级策略：
+
+        a. ``music.artist_ids`` 存在时，逐个按 MB artist id 直查（name + aliases）；
+        b. 没有可用 id 但歌名存在时，用 ``recording:"<title>"`` 反查 artist id，
+           再走 a 的按 id 拉取；
+        c. 都失败时退回名字查询，查询串为 ``(artist:"<name>" OR alias:"<name>")``。
+
+        单次失败静默；7 天缓存与每小时预算与 :meth:`collect_from_mb` 一致。
+        返回本次涉及艺人当前的全部别名（按归一化去重）。
+        """
+        names = iter_artist_names(getattr(music, "artists", None))
+        if not names:
+            album_artist = str(getattr(music, "album_artist", None) or "").strip()
+            if album_artist:
+                names = (album_artist,)
+        artist_ids = iter_artist_ids(getattr(music, "artist_ids", None))
+        title = str(getattr(music, "title", None) or "").strip()
+        primary_name = names[0] if names else ""
+
+        # a. 按 artist id 直查：单个 id 失败不影响其它 id
+        handled = False
+        for mbid in artist_ids:
+            try:
+                if self._collect_by_mbid(mbid, preferred_name=primary_name):
+                    handled = True
+            except Exception as error:  # 任何异常都只影响这一个 id
+                logger.debug(
+                    f"【多源歌词】MusicBrainz 按 id 采集失败 {mbid}：{error}"
+                )
+        if handled:
+            return self._music_alias_union(names)
+
+        # b. 歌名锚点反查 artist id，再按 id 拉取别名
+        if title:
+            resolved = self._resolve_artist_id_by_recording(title)
+            if resolved:
+                try:
+                    if self._collect_by_mbid(resolved, preferred_name=primary_name):
+                        return self._music_alias_union(names)
+                except Exception as error:
+                    logger.debug(
+                        f"【多源歌词】MusicBrainz 按锚点 id 采集失败 {resolved}：{error}"
+                    )
+
+        # c. 名字兜底：(artist:"name" OR alias:"name")
+        for name in names:
+            try:
+                # 保留被查询写法本身：它可能正是 MB 侧登记的别名（如「우기」）
+                self._collect(name, force=False, keep_queried_name=True)
+            except Exception as error:  # 单艺人失败不影响其它艺人
+                logger.debug(f"【多源歌词】MusicBrainz 名字采集失败 {name}：{error}")
+        return self._music_alias_union(names)
+
+    def _music_alias_union(self, names: Iterable[str]) -> Tuple[str, ...]:
+        """合并若干艺人名对应的全部别名，按归一化去重。"""
+        merged: List[str] = []
+        seen: List[Tuple[str, ...]] = []
+        for name in names:
+            for value in self.artist_alias_names(name):
+                key = _alias_key(value)
+                if not key or key in seen:
+                    continue
+                seen.append(key)
+                merged.append(value)
+        return tuple(merged)
+
+    def _mb_id_recently_checked(self, mbid: str) -> bool:
+        """判断某 MB artist id 是否已在 7 天缓存窗口内采集过。"""
+        with self._lock:
+            store = self._read()
+            for record in store.values():
+                if not isinstance(record, dict):
+                    continue
+                if str(record.get("mb_artist_id") or "") != mbid:
+                    continue
+                checked = record.get("mb_checked_at")
+                if not checked:
+                    return False
+                try:
+                    elapsed = self._clock() - float(checked)
+                except (TypeError, ValueError):
+                    return False
+                return elapsed < _MB_CHECK_DAYS * 24 * 3600
+        return False
+
+    def _budget_ok(self, label: str) -> bool:
+        """预算检查 + 统一的 debug 日志。"""
+        if _mb_budget_available(self._budget):
+            return True
+        logger.debug(
+            f"【多源歌词】MusicBrainz 每小时预算 {self._budget} 次已用尽，跳过 {label}"
+        )
+        return False
+
+    def _collect_by_mbid(
+        self,
+        mbid: str,
+        *,
+        preferred_name: str = "",
+        force: bool = False,
+    ) -> bool:
+        """
+        按 MB artist id 直查 name + aliases 并落库。
+
+        :return: 是否已处理（缓存命中或查询成功）；失败返回 False，供上层兜底。
+        """
+        mbid = str(mbid or "").strip()
+        if not mbid:
+            return False
+        if not force and self._mb_id_recently_checked(mbid):
+            return True
+        if not self._budget_ok(mbid):
+            return False
+
+        url = f"{_MB_ARTIST_URL}/{quote(mbid)}"
+        params = {"inc": "aliases", "fmt": "json"}
+        headers = {"User-Agent": _MB_USER_AGENT, "Accept": "application/json"}
+        _mb_record_query()
+        try:
+            payload = self._fetch_json(url, params, _MB_TIMEOUT_SECONDS, headers)
+        except Exception as error:  # 失败静默，交由上层兜底
+            logger.debug(
+                f"【多源歌词】MusicBrainz 按 id 查询失败（{error.__class__.__name__}）：{error}"
+            )
+            return False
+
+        if not isinstance(payload, dict) or not str(payload.get("name") or "").strip():
+            return False
+        self._apply_candidate(
+            preferred_name or str(payload.get("name")),
+            payload,
+            exclude_name=str(payload.get("name")),  # 只剔除 MB 主名
+        )
+        return True
+
+    def _resolve_artist_id_by_recording(self, title: str) -> Optional[str]:
+        """
+        用歌名锚点在 MB 反查第一个有 id 的 artist。
+
+        按 score 降序取第一条归一化标题相等/互相包含的 recording，
+        再取其 artist-credit 里第一个带 id 的艺人。
+        """
+        title = str(title or "").strip()
+        if not title:
+            return None
+        if not self._budget_ok(title):
+            return None
+
+        params = {
+            "query": f'recording:"{title}"',
+            "fmt": "json",
+            "limit": str(_MB_LIMIT),
+        }
+        headers = {"User-Agent": _MB_USER_AGENT, "Accept": "application/json"}
+        _mb_record_query()
+        try:
+            payload = self._fetch_json(
+                _MB_RECORDING_URL, params, _MB_TIMEOUT_SECONDS, headers
+            )
+        except Exception as error:
+            logger.debug(
+                f"【多源歌词】MusicBrainz 歌名反查失败（{error.__class__.__name__}）：{error}"
+            )
+            return None
+
+        if not isinstance(payload, dict):
+            return None
+        recordings = payload.get("recordings")
+        if not isinstance(recordings, list):
+            return None
+        expected = normalize_text(title)
+        if not expected:
+            return None
+        ordered = sorted(
+            (item for item in recordings if isinstance(item, dict)),
+            key=lambda item: item.get("score") or 0,
+            reverse=True,
+        )
+        for recording in ordered:
+            if not _names_compatible(expected, normalize_text(recording.get("title"))):
+                continue
+            for credit in recording.get("artist-credit") or []:
+                artist = credit.get("artist") if isinstance(credit, dict) else None
+                if isinstance(artist, dict) and str(artist.get("id") or "").strip():
+                    return str(artist["id"]).strip()
+        return None
+
     def collect_from_mb(
         self,
         artist: str,
@@ -549,6 +740,7 @@ class AliasStore:
         artist: str,
         *,
         force: bool,
+        keep_queried_name: bool = False,
     ) -> Tuple[Tuple[str, ...], int, int, bool]:
         """采集实现，返回``(别名, 新增数, 覆盖数, 是否真的发起查询)``。"""
         artist = str(artist or "").strip()
@@ -576,13 +768,21 @@ class AliasStore:
             self._mark_checked(artist)
             return self.artist_alias_names(artist), 0, 0, True
 
-        added, changed = self._apply_candidate(artist, candidate)
+        added, changed = self._apply_candidate(
+            artist,
+            candidate,
+            exclude_name=(
+                str(candidate.get("name") or artist) if keep_queried_name else None
+            ),
+        )
         return self.artist_alias_names(artist), added, changed, True
 
     def _query_mb(self, artist: str) -> Optional[Any]:
-        """发出一次 MB 查询；失败或预算不足时返回 None。"""
+        """发出一次 MB 名字查询（artist 或 alias 皆可）；失败时返回 None。"""
         params = {
-            "query": f'artist:"{artist}"',
+            # 主名查询只匹配 MB artist 的 name 字段，别名写法（如「우기」）会 0 条；
+            # 同时查 alias 字段才能命中以别名登记的情况。
+            "query": f'(artist:"{artist}" OR alias:"{artist}")',
             "fmt": "json",
             "limit": str(_MB_LIMIT),
         }
@@ -637,11 +837,23 @@ class AliasStore:
         self,
         artist: str,
         candidate: Dict[str, Any],
+        *,
+        exclude_name: Optional[str] = None,
     ) -> Tuple[int, int]:
-        """把 MB 候选落库，返回``(新增数, 覆盖数)``。"""
+        """把 MB 候选落库，返回``(新增数, 覆盖数)``。
+
+        :param exclude_name: 需要剔除的等价写法；默认剔除 ``artist`` 本身。
+            按 MB id 直查时应传 MB 主名，避免把音乐侧名字（如「宋雨琦」）
+            这个真正需要的别名误删。
+        """
         now = int(self._clock())
         main_name = str(candidate.get("name") or artist).strip() or artist
         main_keys = normalize_artist(main_name)
+        exclude_keys = (
+            normalize_artist(exclude_name)
+            if exclude_name is not None
+            else normalize_artist(artist)
+        )
         incoming: List[Dict[str, Any]] = []
         seen: set = set()
         for alias in candidate.get("aliases") or []:
@@ -651,8 +863,8 @@ class AliasStore:
             key = _alias_key(value)
             if not key or key in seen:
                 continue
-            # 去掉与主名相同的写法
-            if set(key) <= main_keys or set(key) <= normalize_artist(artist):
+            # 去掉与主名（或指定剔除名）相同的写法
+            if set(key) <= main_keys or set(key) <= exclude_keys:
                 continue
             seen.add(key)
             incoming.append({"value": value, "source": "musicbrainz", "added_at": now})

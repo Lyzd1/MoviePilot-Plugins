@@ -19,7 +19,8 @@ from __future__ import annotations
 import sys
 import types
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from types import SimpleNamespace
+from typing import Any, Callable, Dict, List, Tuple
 
 # ---------------------------------------------------------------------------
 # 让 ``musiclyricsmulti.*`` 子模块可在脱离宿主时导入
@@ -32,7 +33,11 @@ if _PACKAGE not in sys.modules:
     _pkg.__package__ = _PACKAGE
     sys.modules[_PACKAGE] = _pkg
 
-from musiclyricsmulti.aliases import DATA_KEY, AliasStore  # noqa: E402
+from musiclyricsmulti.aliases import (  # noqa: E402
+    DATA_KEY,
+    AliasStore,
+    _reset_mb_budget_for_tests,
+)
 from musiclyricsmulti.match import normalize_artist, score_candidate  # noqa: E402
 from musiclyricsmulti.models import Candidate, LyricsQuery  # noqa: E402
 
@@ -85,6 +90,7 @@ def _make_store(
     calls: List[Tuple[str, Dict[str, Any]]],
     payload: Any = _MB_PAYLOAD,
     clock: Any = None,
+    budget: int = 30,
 ) -> AliasStore:
     """构造带假 HTTP 的别名库。"""
 
@@ -99,13 +105,72 @@ def _make_store(
             raise payload
         return payload
 
+    _reset_mb_budget_for_tests()
     return AliasStore(
         data.get_data,
         data.save_data,
-        budget=30,
+        budget=budget,
         fetch_json=fake_fetch,
         clock=clock or (lambda: _NOW),
     )
+
+
+def _make_router_store(
+    data: _FakePluginData,
+    calls: List[Tuple[str, Dict[str, Any]]],
+    handler: Callable[[str, Dict[str, Any]], Any],
+    clock: Any = None,
+    budget: int = 30,
+) -> AliasStore:
+    """构造按 URL 路由、可同时模拟 recording 与 artist 接口的别名库。"""
+
+    def fake_fetch(
+        url: str,
+        params: Dict[str, Any],
+        timeout: float,
+        headers: Dict[str, str],
+    ) -> Any:
+        calls.append((url, params))
+        return handler(url, params)
+
+    _reset_mb_budget_for_tests()
+    return AliasStore(
+        data.get_data,
+        data.save_data,
+        budget=budget,
+        fetch_json=fake_fetch,
+        clock=clock or (lambda: _NOW),
+    )
+
+
+#: MB 按 id 直查 artist 的响应（单对象，无 artists 列表）
+_MB_ARTIST_BY_ID: Dict[str, Any] = {
+    "id": "e7385b1f-6356-45e0-ae5e-f690f19ec508",
+    "name": "YUQI",
+    "aliases": [
+        {"name": "宋雨琦", "locale": "zh", "primary": True},
+        {"name": "우기", "locale": "ko", "primary": True},
+        {"name": "YUQI"},
+    ],
+}
+
+#: MB recording 搜索响应：artist-credit 里带 YUQI 的 id
+_MB_RECORDING_PAYLOAD: Dict[str, Any] = {
+    "recordings": [
+        {
+            "score": 60,
+            "title": "Radio",
+            "artist-credit": [{"artist": {"id": "other-id", "name": "Someone"}}],
+        },
+        {
+            "score": 100,
+            "title": "Radio (Dum-Dum)",
+            "artist-credit": [
+                {"artist": {"id": "e7385b1f-6356-45e0-ae5e-f690f19ec508", "name": "YUQI"}}
+            ],
+        },
+    ]
+}
 
 
 def _netease_candidate() -> Candidate:
@@ -322,6 +387,150 @@ def test_seven_day_cache_expires() -> None:
 
     clock["now"] += 2 * _DAY
     store.collect_from_mb("YUQI")
+    assert len(calls) == 2
+
+
+# ---------------------------------------------------------------------------
+# collect_for_music：ID 优先、名字兜底
+# ---------------------------------------------------------------------------
+def test_collect_for_music_uses_artist_ids_directly() -> None:
+    data = _FakePluginData()
+    calls: List[Tuple[str, Dict[str, Any]]] = []
+
+    def handler(url: str, params: Dict[str, Any]) -> Any:
+        assert url.endswith("/artist/e7385b1f-6356-45e0-ae5e-f690f19ec508")
+        assert params == {"inc": "aliases", "fmt": "json"}
+        return _MB_ARTIST_BY_ID
+
+    store = _make_router_store(data, calls, handler)
+    music = SimpleNamespace(
+        title="Radio (Dum-Dum)",
+        artists=("宋雨琦",),
+        artist_ids=("e7385b1f-6356-45e0-ae5e-f690f19ec508",),
+        album_artist="",
+    )
+
+    aliases = store.collect_for_music(music)
+
+    assert len(calls) == 1, calls
+    assert "宋雨琦" in aliases and "우기" in aliases
+    record = data.store[DATA_KEY]["YUQI"]
+    assert record["mb_artist_id"] == "e7385b1f-6356-45e0-ae5e-f690f19ec508"
+    assert record["mb_checked_at"] == int(_NOW)
+    assert {entry["value"] for entry in record["aliases"]} == {"宋雨琦", "우기"}
+
+
+def test_collect_for_music_resolves_id_by_recording_anchor() -> None:
+    data = _FakePluginData()
+    calls: List[Tuple[str, Dict[str, Any]]] = []
+
+    def handler(url: str, params: Dict[str, Any]) -> Any:
+        if url.endswith("/ws/2/recording"):
+            assert params["query"] == 'recording:"Radio (Dum-Dum)"'
+            return _MB_RECORDING_PAYLOAD
+        if url.endswith("/artist/e7385b1f-6356-45e0-ae5e-f690f19ec508"):
+            return _MB_ARTIST_BY_ID
+        raise AssertionError(url)
+
+    store = _make_router_store(data, calls, handler)
+    # artist_ids 为空 → 走 recording 锚点反查
+    music = SimpleNamespace(
+        title="Radio (Dum-Dum)",
+        artists=("YUQI",),
+        artist_ids=(),
+        album_artist="",
+    )
+
+    aliases = store.collect_for_music(music)
+
+    assert [url.rsplit("/", 1)[-1] for url, _ in calls] == [
+        "recording",
+        "e7385b1f-6356-45e0-ae5e-f690f19ec508",
+    ]
+    # score 100 的《Radio (Dum-Dum)》排在前面，取到其 artist-credit 的 id
+    assert "宋雨琦" in aliases
+    record = data.store[DATA_KEY]["YUQI"]
+    assert record["mb_artist_id"] == "e7385b1f-6356-45e0-ae5e-f690f19ec508"
+
+
+def test_collect_for_music_falls_back_to_artist_or_alias_query() -> None:
+    data = _FakePluginData()
+    calls: List[Tuple[str, Dict[str, Any]]] = []
+
+    def handler(url: str, params: Dict[str, Any]) -> Any:
+        if url.endswith("/ws/2/recording"):
+            return {"recordings": []}  # 锚点反查失败
+        if url.endswith("/ws/2/artist"):
+            return _MB_PAYLOAD  # 名字兜底命中
+        raise AssertionError(url)
+
+    store = _make_router_store(data, calls, handler)
+    music = SimpleNamespace(
+        title="Radio (Dum-Dum)",
+        artists=("우기",),
+        artist_ids=(),
+        album_artist="",
+    )
+
+    aliases = store.collect_for_music(music)
+
+    name_queries = [
+        params["query"]
+        for url, params in calls
+        if url.endswith("/ws/2/artist")
+    ]
+    assert name_queries == ['(artist:"우기" OR alias:"우기")']
+    assert "宋雨琦" in aliases
+    # alias 命中后以 MB 主名 YUQI 落库
+    assert "YUQI" in data.store[DATA_KEY]
+
+
+def test_collect_for_music_respects_budget() -> None:
+    data = _FakePluginData()
+    calls: List[Tuple[str, Dict[str, Any]]] = []
+    store = _make_router_store(
+        data,
+        calls,
+        lambda url, params: _MB_ARTIST_BY_ID,
+        budget=0,
+    )
+    music = SimpleNamespace(
+        title="Radio",
+        artists=("YUQI",),
+        artist_ids=("e7385b1f-6356-45e0-ae5e-f690f19ec508",),
+        album_artist="",
+    )
+
+    assert store.collect_for_music(music) == ()
+    assert calls == []
+
+
+def test_collect_for_music_seven_day_cache_by_artist_id() -> None:
+    data = _FakePluginData()
+    calls: List[Tuple[str, Dict[str, Any]]] = []
+    clock = {"now": _NOW}
+    store = _make_router_store(
+        data,
+        calls,
+        lambda url, params: _MB_ARTIST_BY_ID,
+        clock=lambda: clock["now"],
+    )
+    music = SimpleNamespace(
+        title="Radio",
+        artists=("YUQI",),
+        artist_ids=("e7385b1f-6356-45e0-ae5e-f690f19ec508",),
+        album_artist="",
+    )
+
+    store.collect_for_music(music)
+    assert len(calls) == 1
+
+    clock["now"] += 6 * _DAY
+    store.collect_for_music(music)
+    assert len(calls) == 1
+
+    clock["now"] += 2 * _DAY
+    store.collect_for_music(music)
     assert len(calls) == 2
 
 

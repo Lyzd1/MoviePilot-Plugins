@@ -173,12 +173,19 @@ class MatchDiagnostics:
     线程内的匹配诊断收集器。
 
     Provider 内部会多次调用 ``rank_candidates``，插件层无法直接拿到候选淘汰
-    原因。这里用 thread-local 记录「是否出现过仅因艺人未命中而淘汰的候选」，
-    供插件在「三源全空」时决定是否触发一次 MusicBrainz 别名采集。
+    原因。这里用 thread-local 记录：
+
+    - ``artist_miss``：是否出现过「标题命中但艺人未命中」的候选，供插件决定
+      是否触发一次 MusicBrainz 别名采集；
+    - ``providers``：按源汇总候选数、合格数与淘汰原因计数，供每首歌结束时
+      打一条可观测的未命中明细（只汇总计数，不逐条打印）。
     """
 
     def __enter__(self) -> "MatchDiagnostics":
         self.artist_miss = False
+        self.providers: dict[str, dict[str, object]] = {}
+        self._provider = ""
+        self._seen: set[tuple[object, ...]] = set()
         self._previous = getattr(_MATCH_STATE, "current", None)
         _MATCH_STATE.current = self
         return self
@@ -186,6 +193,57 @@ class MatchDiagnostics:
     def __exit__(self, exc_type: object, exc: object, traceback: object) -> bool:
         _MATCH_STATE.current = self._previous
         return False
+
+    def set_provider(self, name: str) -> None:
+        """标记当前正在诊断的歌词源。"""
+        self._provider = str(name or "")
+        self._provider_info(self._provider)
+
+    def mark_error(self, name: str) -> None:
+        """记录某源请求异常（不逐条打印异常）。"""
+        self._provider_info(str(name or ""))["error"] = True
+
+    def _provider_info(self, name: str) -> dict[str, object]:
+        return self.providers.setdefault(
+            name, {"searched": 0, "eligible": 0, "reasons": {}, "error": False}
+        )
+
+    def record(self, result: ScoredCandidate) -> None:
+        """记录一条候选的匹配结果；同一候选在多次 rank 中只计一次。"""
+        if not self._provider:
+            return
+        candidate = result.candidate
+        if candidate.provider_id:
+            key: tuple[object, ...] = (self._provider, candidate.provider_id)
+        else:
+            key = (
+                self._provider,
+                normalize_text(candidate.title),
+                tuple(
+                    sorted(
+                        tuple(sorted(normalize_artist(name)))
+                        for name in candidate.artists
+                    )
+                ),
+            )
+        if key in self._seen:
+            return
+        self._seen.add(key)
+        info = self._provider_info(self._provider)
+        info["searched"] = int(info["searched"]) + 1
+        if result.eligible:
+            info["eligible"] = int(info["eligible"]) + 1
+            return
+        reasons = info["reasons"]
+        assert isinstance(reasons, dict)
+        reasons[result.reason] = int(reasons.get(result.reason, 0)) + 1
+
+
+def _record_diagnostic(result: ScoredCandidate) -> None:
+    """把单条结果写入当前线程的诊断收集器（无收集器时静默跳过）。"""
+    current = getattr(_MATCH_STATE, "current", None)
+    if current is not None:
+        current.record(result)
 
 
 _MATCH_STATE = threading.local()
@@ -409,6 +467,7 @@ def rank_candidates(
     scored: list[tuple[int, ScoredCandidate]] = []
     for index, candidate in enumerate(candidates):
         result = score_candidate(query, candidate)
+        _record_diagnostic(result)
         if result.eligible:
             scored.append((index, result))
     scored.sort(key=lambda pair: (-pair[1].score, pair[0]))
@@ -436,6 +495,28 @@ def to_optional_int(value: object) -> Optional[int]:
         return int(round(float(value)))
     except (TypeError, ValueError):
         return None
+
+
+def iter_artist_ids(value: object) -> tuple[str, ...]:
+    """
+    把宿主的 artist_ids 字段统一成字符串 id 序列（保留顺序、去空去重）。
+
+    兼容 ``["mbid"]``、对象列表（取 ``.id``）与逗号分隔字符串。
+    """
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        raw_items: Sequence[object] = (value,)
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        raw_items = list(value)
+    else:
+        raw_items = (value,)
+    ids: list[str] = []
+    for item in raw_items:
+        text = str(getattr(item, "id", item) or "").strip()
+        if text and text not in ids:
+            ids.append(text)
+    return tuple(ids)
 
 
 def iter_artist_names(value: object) -> Sequence[str]:

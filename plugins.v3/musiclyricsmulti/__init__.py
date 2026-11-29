@@ -25,6 +25,7 @@ from .httpclient import DeadlineExceeded, HttpClient
 from .lrc import TRANSLATION_MODES, build_lyrics
 from .match import (
     MatchDiagnostics,
+    iter_artist_ids,
     iter_artist_names,
     normalize_artist,
     to_optional_int,
@@ -53,6 +54,12 @@ _TRANSLATION_LABELS = {
     "two_lines": "同一时间戳两行",
     "original_only": "仅原文",
 }
+# 未命中明细里的淘汰原因简写
+_MISS_REASON_LABELS = {
+    "艺人未命中": "标题命中/艺人未命中",
+    "标题未命中": "标题未命中",
+    "时长相差超过 10 秒": "时长超差",
+}
 
 
 class MusicLyricsMulti(_PluginBase):
@@ -66,7 +73,7 @@ class MusicLyricsMulti(_PluginBase):
     plugin_name = "多源歌词"
     plugin_desc = "聚合网易云、QQ 音乐、酷狗歌词，严格匹配并支持双语合并"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.3.6"
+    plugin_version = "1.3.7"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musiclyricsmulti_"
@@ -250,12 +257,20 @@ class MusicLyricsMulti(_PluginBase):
             logger.debug(f"【多源歌词】查询缓存命中：{query.title}（{len(cached)} 条）")
             return list(cached)
 
-        results, artist_miss = self._run_providers(query)
+        # 查询开始前：首次遇到新艺人（不在别名库且 7 天内未查过）时先采集别名。
+        query = self._prefetch_artist_aliases(music, query)
+
+        results, diagnostics = self._run_providers(query)
+        artist_miss = diagnostics.artist_miss
 
         # 三源全空且搜索中出现过「标题对上但艺人未命中」时，采集一次别名后重试一次。
         if not results and artist_miss:
             try:
-                results, query = self._retry_with_mb_aliases(music, query)
+                results, query, retry_diagnostics = self._retry_with_mb_aliases(
+                    music, query
+                )
+                if retry_diagnostics is not None:
+                    diagnostics = retry_diagnostics
                 artist_miss = artist_miss and not results
             except Exception as error:  # 别名采集绝不能阻断歌词流程
                 logger.debug(
@@ -277,7 +292,10 @@ class MusicLyricsMulti(_PluginBase):
                 )
             )
         else:
-            logger.info(f"【多源歌词】{query.title} 三源均无歌词")
+            logger.info(
+                f"【多源歌词】{query.title} 未命中明细："
+                f"{self._format_diagnostics(diagnostics)}"
+            )
         return list(results)
 
     # ------------------------------------------------------------------ #
@@ -349,6 +367,7 @@ class MusicLyricsMulti(_PluginBase):
             album_artist=album_artist,
             duration=duration,
             artist_aliases=aliases,
+            artist_ids=iter_artist_ids(getattr(music, "artist_ids", None)),
         )
 
     def _query_cache_key(self, query: LyricsQuery) -> Tuple[Any, ...]:
@@ -371,8 +390,34 @@ class MusicLyricsMulti(_PluginBase):
             self._max_candidates,
         )
 
-    def _run_providers(self, query: LyricsQuery) -> Tuple[List[MusicLyrics], bool]:
-        """串行探测全部源，同时收集「是否出现艺人未命中」的诊断。"""
+    def _prefetch_artist_aliases(self, music: Any, query: LyricsQuery) -> LyricsQuery:
+        """首次遇到新艺人时先采集别名，返回可能已补充别名的查询条件。
+
+        触发条件：``query.artists`` 里任一艺人不在别名库，且 7 天内没有查过。
+        采集本身受每小时预算与 7 天缓存约束，失败静默。
+        """
+        if not query.artists:
+            return query
+        try:
+            store = self._get_alias_store()
+            needs_collect = any(
+                store.get_record(artist) is None and store.should_check(artist)
+                for artist in query.artists
+            )
+            if not needs_collect:
+                return query
+            store.collect_for_music(music)
+        except Exception as error:  # 别名采集绝不能阻断歌词流程
+            logger.debug(
+                f"【多源歌词】首次别名采集失败（{error.__class__.__name__}）：{error}"
+            )
+            return query
+        return self._build_query(music)
+
+    def _run_providers(
+        self, query: LyricsQuery
+    ) -> Tuple[List[MusicLyrics], MatchDiagnostics]:
+        """串行探测全部源，同时收集别名命中与淘汰原因诊断。"""
         deadline = time.monotonic() + _TOTAL_BUDGET_SECONDS
         results: List[MusicLyrics] = []
         diagnostics = MatchDiagnostics()
@@ -384,6 +429,7 @@ class MusicLyricsMulti(_PluginBase):
                         f"返回已有 {len(results)} 个候选"
                     )
                     break
+                diagnostics.set_provider(provider.name)
                 try:
                     provider_result = provider.fetch(query, deadline)
                 except DeadlineExceeded:
@@ -393,6 +439,7 @@ class MusicLyricsMulti(_PluginBase):
                     )
                     break
                 except Exception as error:  # 单源异常隔离，绝不影响其它源
+                    diagnostics.mark_error(provider.name)
                     logger.warning(
                         f"【多源歌词】{provider.name} 异常（{error.__class__.__name__}）：{error}"
                     )
@@ -402,31 +449,54 @@ class MusicLyricsMulti(_PluginBase):
                 lyrics = self._to_music_lyrics(provider_result)
                 if lyrics is not None:
                     results.append(lyrics)
-        return results, diagnostics.artist_miss
+        return results, diagnostics
+
+    @staticmethod
+    def _format_diagnostics(diagnostics: MatchDiagnostics) -> str:
+        """把单曲诊断汇总为一行明细（只含各源计数，不逐条打印候选）。"""
+        labels = getattr(diagnostics, "providers", {}) or {}
+        parts: List[str] = []
+        for name, info in labels.items():
+            eligible = int(info.get("eligible") or 0)
+            searched = int(info.get("searched") or 0)
+            if eligible:
+                parts.append(f"{name}=命中{eligible}")
+                continue
+            if not searched:
+                parts.append(f"{name}={'请求失败' if info.get('error') else '无结果'}")
+                continue
+            reasons = info.get("reasons") or {}
+            detail = "/".join(
+                f"{_MISS_REASON_LABELS.get(reason, reason)}"
+                + (f"×{count}" if int(count) > 1 else "")
+                for reason, count in reasons.items()
+            )
+            parts.append(f"{name}={detail or '均被淘汰'}")
+        return "；".join(parts) or "无诊断数据"
 
     def _retry_with_mb_aliases(
         self,
         music: Any,
         query: LyricsQuery,
-    ) -> Tuple[List[MusicLyrics], LyricsQuery]:
-        """艺人未命中时采集一次 MB 别名，若有新别名则重试一次匹配。"""
+    ) -> Tuple[List[MusicLyrics], LyricsQuery, Optional[MatchDiagnostics]]:
+        """艺人未命中时采集一次 MB 别名，若有新别名则重试一次匹配。
+
+        :return: ``(候选, 查询, 重试诊断)``；未真正重试时诊断为 None。
+        """
         if not query.artists:
-            return [], query
+            return [], query, None
         store = self._get_alias_store()
-        for artist in query.artists:
-            try:
-                store.collect_from_mb(artist)
-            except Exception as error:  # 单艺人失败不影响其它艺人
-                logger.debug(
-                    f"【多源歌词】MusicBrainz 采集失败 {artist}：{error}"
-                )
+        try:
+            store.collect_for_music(music)
+        except Exception as error:  # 别名采集失败时按原查询收尾
+            logger.debug(f"【多源歌词】MusicBrainz 采集失败：{error}")
         updated = self._build_query(music)
         if tuple(updated.artist_aliases) == tuple(query.artist_aliases):
             logger.debug(f"【多源歌词】未获得新别名，跳过重试：{query.title}")
-            return [], updated
+            return [], updated, None
         logger.info(f"【多源歌词】别名更新，重试一次匹配：{query.title}")
-        results, _ = self._run_providers(updated)
-        return results, updated
+        results, diagnostics = self._run_providers(updated)
+        return results, updated, diagnostics
 
     def _update_artist_stats(
         self,

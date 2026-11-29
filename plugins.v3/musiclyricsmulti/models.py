@@ -21,6 +21,7 @@ class LyricsQuery:
     :param album_artist: 专辑艺术家，未知时为空串
     :param duration: 时长（整数秒），未知时为 None
     :param artist_aliases: 艺人的其它合法写法（来自别名库与宿主 enrich），未知时为空
+    :param artist_ids: 艺人外部 id（MusicBrainz artist id），未知时为空
     """
 
     title: str
@@ -29,6 +30,7 @@ class LyricsQuery:
     album_artist: str = ""
     duration: Optional[int] = None
     artist_aliases: tuple[str, ...] = ()
+    artist_ids: tuple[str, ...] = ()
 
     @property
     def title_variants(self) -> tuple[str, ...]:
