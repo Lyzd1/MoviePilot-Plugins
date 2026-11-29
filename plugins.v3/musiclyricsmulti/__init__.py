@@ -12,16 +12,23 @@ from __future__ import annotations
 
 import threading
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.domain.context import MusicLyrics  # type: ignore
 from app.sdk.logging import logger  # type: ignore
 from app.sdk.plugin import _PluginBase  # type: ignore
 
+from .aliases import DEFAULT_MB_BUDGET, AliasStore
 from .cache import TTLCache
 from .httpclient import DeadlineExceeded, HttpClient
 from .lrc import TRANSLATION_MODES, build_lyrics
-from .match import iter_artist_names, to_optional_int
+from .match import (
+    MatchDiagnostics,
+    iter_artist_names,
+    normalize_artist,
+    to_optional_int,
+)
 from .models import LyricsQuery, ProviderLyrics
 from .providers import DEFAULT_SOURCES, PROVIDER_CLASSES, BaseProvider
 
@@ -59,7 +66,7 @@ class MusicLyricsMulti(_PluginBase):
     plugin_name = "多源歌词"
     plugin_desc = "聚合网易云、QQ 音乐、酷狗歌词，严格匹配并支持双语合并"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.2.4"
+    plugin_version = "1.3.0"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musiclyricsmulti_"
@@ -76,10 +83,12 @@ class MusicLyricsMulti(_PluginBase):
         self._request_interval = 0.3
         self._timeout = 8
         self._max_candidates = 4
+        self._mb_query_budget = DEFAULT_MB_BUDGET
 
         self._lock = threading.Lock()
         self._http: Optional[HttpClient] = None
         self._providers: List[BaseProvider] = []
+        self._alias_store: Optional[AliasStore] = None
         self._lyric_cache = TTLCache(_LYRIC_CACHE_SIZE, _LYRIC_CACHE_TTL)
         self._query_cache = TTLCache(_QUERY_CACHE_SIZE, _QUERY_CACHE_TTL)
 
@@ -101,6 +110,14 @@ class MusicLyricsMulti(_PluginBase):
         self._request_interval = self._normalize_float(config.get("request_interval"), 0.3, 0.0, 10.0)
         self._timeout = self._normalize_int(config.get("timeout"), 8, 1, 60)
         self._max_candidates = self._normalize_int(config.get("max_candidates"), 4, 1, 10)
+        self._mb_query_budget = self._normalize_int(
+            config.get("mb_query_budget"), DEFAULT_MB_BUDGET, 0, 200
+        )
+        self._alias_store = AliasStore(
+            self.get_data,
+            self.save_data,
+            budget=self._mb_query_budget,
+        )
 
         with self._lock:
             old_http = self._http
@@ -227,52 +244,29 @@ class MusicLyricsMulti(_PluginBase):
             logger.debug("【多源歌词】缺少歌名，跳过")
             return []
 
-        cache_key = (
-            query.title,
-            query.artists,
-            query.album,
-            query.album_artist,
-            query.duration,
-            self._translation_mode,
-            tuple(provider.name for provider in self._providers),
-            self._max_candidates,
-        )
+        cache_key = self._query_cache_key(query)
         cached = self._query_cache.get(cache_key)
         if cached is not None:
             logger.debug(f"【多源歌词】查询缓存命中：{query.title}（{len(cached)} 条）")
             return list(cached)
 
-        deadline = time.monotonic() + _TOTAL_BUDGET_SECONDS
-        results: List[MusicLyrics] = []
-        for provider in self._providers:
-            if time.monotonic() >= deadline:
-                logger.info(
-                    f"【多源歌词】单歌预算 {_TOTAL_BUDGET_SECONDS:g}s 已耗尽，"
-                    f"返回已有 {len(results)} 个候选"
-                )
-                break
+        results, artist_miss = self._run_providers(query)
+
+        # 三源全空且搜索中出现过「标题对上但艺人未命中」时，采集一次别名后重试一次。
+        if not results and artist_miss:
             try:
-                provider_result = provider.fetch(query, deadline)
-            except DeadlineExceeded:
-                logger.info(
-                    f"【多源歌词】{provider.name} 因总预算耗尽中止，"
-                    f"返回已有 {len(results)} 个候选"
+                results, query = self._retry_with_mb_aliases(music, query)
+                artist_miss = artist_miss and not results
+            except Exception as error:  # 别名采集绝不能阻断歌词流程
+                logger.debug(
+                    f"【多源歌词】别名采集失败（{error.__class__.__name__}）：{error}"
                 )
-                break
-            except Exception as error:  # 单源异常隔离，绝不影响其它源
-                logger.warning(
-                    f"【多源歌词】{provider.name} 异常（{error.__class__.__name__}）：{error}"
-                )
-                continue
-            if not provider_result:
-                continue
-            lyrics = self._to_music_lyrics(provider_result)
-            if lyrics is not None:
-                results.append(lyrics)
 
         results.sort(key=lambda item: (item.match_score, item.provider_priority), reverse=True)
         results = results[: self._max_candidates]
-        self._query_cache.set(cache_key, results)
+        # 重试后 query 可能新增别名，按最终 query 记录缓存
+        self._query_cache.set(self._query_cache_key(query), results)
+        self._update_artist_stats(query, results, artist_miss)
         if results:
             logger.info(
                 "【多源歌词】"
@@ -289,9 +283,56 @@ class MusicLyricsMulti(_PluginBase):
     # ------------------------------------------------------------------ #
     # 内部工具
     # ------------------------------------------------------------------ #
+    def _get_alias_store(self) -> AliasStore:
+        """返回别名库实例（延迟创建，便于离线调用）。"""
+        if self._alias_store is None:
+            self._alias_store = AliasStore(
+                self.get_data,
+                self.save_data,
+                budget=self._mb_query_budget,
+            )
+        return self._alias_store
+
     @staticmethod
-    def _build_query(music: Any) -> LyricsQuery:
-        """从 MetaMusic / MusicInfo 提取并规范化查询条件。"""
+    def _dedupe_alias_names(names: Any) -> Tuple[str, ...]:
+        """按音译归一化去重别名，保持输入顺序。"""
+        merged: List[str] = []
+        seen: List[set] = []
+        for raw in names:
+            text = str(raw or "").strip()
+            if not text:
+                continue
+            keys = normalize_artist(text)
+            if not keys or any(keys <= known for known in seen):
+                continue
+            seen.append(keys)
+            merged.append(text)
+        return tuple(merged)
+
+    def _query_aliases(self, music: Any, artists: Any) -> Tuple[str, ...]:
+        """合并 data 别名（manual + musicbrainz）与宿主 ``artist_aliases``。"""
+        manual: List[str] = []
+        musicbrainz: List[str] = []
+        try:
+            store = self._get_alias_store()
+            for artist in artists:
+                grouped = store.aliases_by_source(artist)
+                manual.extend(grouped.get("manual", []))
+                musicbrainz.extend(grouped.get("musicbrainz", []))
+        except Exception as error:  # 别名库异常时退化为只用宿主别名
+            logger.debug(f"【多源歌词】读取别名库失败（{error.__class__.__name__}）：{error}")
+
+        host_aliases = getattr(music, "artist_aliases", None) or ()
+        if isinstance(host_aliases, str):
+            host_aliases = (host_aliases,)
+        elif not isinstance(host_aliases, (list, tuple, set, frozenset)):
+            host_aliases = ()
+
+        # 合并顺序：manual > mp > musicbrainz
+        return self._dedupe_alias_names([*manual, *host_aliases, *musicbrainz])
+
+    def _build_query(self, music: Any) -> LyricsQuery:
+        """从 MetaMusic / MusicInfo 提取并规范化查询条件（含别名合并）。"""
         title = str(getattr(music, "title", None) or "").strip()
         album_artist = str(getattr(music, "album_artist", None) or "").strip()
         artists = iter_artist_names(getattr(music, "artists", None))
@@ -300,13 +341,109 @@ class MusicLyricsMulti(_PluginBase):
         duration = to_optional_int(getattr(music, "duration", None))
         if duration is not None and duration <= 0:
             duration = None
+        aliases = self._query_aliases(music, artists)
         return LyricsQuery(
             title=title,
             artists=tuple(artists),
             album=str(getattr(music, "album", None) or "").strip(),
             album_artist=album_artist,
             duration=duration,
+            artist_aliases=aliases,
         )
+
+    def _query_cache_key(self, query: LyricsQuery) -> Tuple[Any, ...]:
+        """构造查询缓存 key，别名集合指纹参与去重。"""
+        alias_fingerprint = tuple(
+            sorted(
+                tuple(sorted(normalize_artist(alias)))
+                for alias in query.artist_aliases
+            )
+        )
+        return (
+            query.title,
+            query.artists,
+            query.album,
+            query.album_artist,
+            query.duration,
+            alias_fingerprint,
+            self._translation_mode,
+            tuple(provider.name for provider in self._providers),
+            self._max_candidates,
+        )
+
+    def _run_providers(self, query: LyricsQuery) -> Tuple[List[MusicLyrics], bool]:
+        """串行探测全部源，同时收集「是否出现艺人未命中」的诊断。"""
+        deadline = time.monotonic() + _TOTAL_BUDGET_SECONDS
+        results: List[MusicLyrics] = []
+        diagnostics = MatchDiagnostics()
+        with diagnostics:
+            for provider in self._providers:
+                if time.monotonic() >= deadline:
+                    logger.info(
+                        f"【多源歌词】单歌预算 {_TOTAL_BUDGET_SECONDS:g}s 已耗尽，"
+                        f"返回已有 {len(results)} 个候选"
+                    )
+                    break
+                try:
+                    provider_result = provider.fetch(query, deadline)
+                except DeadlineExceeded:
+                    logger.info(
+                        f"【多源歌词】{provider.name} 因总预算耗尽中止，"
+                        f"返回已有 {len(results)} 个候选"
+                    )
+                    break
+                except Exception as error:  # 单源异常隔离，绝不影响其它源
+                    logger.warning(
+                        f"【多源歌词】{provider.name} 异常（{error.__class__.__name__}）：{error}"
+                    )
+                    continue
+                if not provider_result:
+                    continue
+                lyrics = self._to_music_lyrics(provider_result)
+                if lyrics is not None:
+                    results.append(lyrics)
+        return results, diagnostics.artist_miss
+
+    def _retry_with_mb_aliases(
+        self,
+        music: Any,
+        query: LyricsQuery,
+    ) -> Tuple[List[MusicLyrics], LyricsQuery]:
+        """艺人未命中时采集一次 MB 别名，若有新别名则重试一次匹配。"""
+        if not query.artists:
+            return [], query
+        store = self._get_alias_store()
+        for artist in query.artists:
+            try:
+                store.collect_from_mb(artist)
+            except Exception as error:  # 单艺人失败不影响其它艺人
+                logger.debug(
+                    f"【多源歌词】MusicBrainz 采集失败 {artist}：{error}"
+                )
+        updated = self._build_query(music)
+        if tuple(updated.artist_aliases) == tuple(query.artist_aliases):
+            logger.debug(f"【多源歌词】未获得新别名，跳过重试：{query.title}")
+            return [], updated
+        logger.info(f"【多源歌词】别名更新，重试一次匹配：{query.title}")
+        results, _ = self._run_providers(updated)
+        return results, updated
+
+    def _update_artist_stats(
+        self,
+        query: LyricsQuery,
+        results: List[MusicLyrics],
+        artist_miss: bool,
+    ) -> None:
+        """每首歌为查询涉及的艺人累加查询/命中/未命中统计。"""
+        if not query.artists:
+            return
+        hit = bool(results)
+        try:
+            store = self._get_alias_store()
+            for artist in query.artists:
+                store.record_stats(artist, hit=hit, miss=not hit and artist_miss)
+        except Exception as error:
+            logger.debug(f"【多源歌词】更新别名统计失败：{error}")
 
     def _to_music_lyrics(self, result: ProviderLyrics) -> Optional[MusicLyrics]:
         """把 Provider 结果按当前翻译模式转换为 MusicLyrics。"""
@@ -331,11 +468,193 @@ class MusicLyricsMulti(_PluginBase):
     # 宿主页面 / API
     # ------------------------------------------------------------------ #
     def get_api(self) -> List[Dict[str, Any]]:
-        """不注册独立 API。"""
-        return []
+        """注册别名库管理 API（均需 bear 鉴权）。"""
+        return [
+            {
+                "path": "/aliases",
+                "endpoint": self.api_aliases,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "列出全部艺人别名记录",
+            },
+            {
+                "path": "/alias",
+                "endpoint": self.api_alias,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "查询单个艺人的别名详情",
+            },
+            {
+                "path": "/alias/add",
+                "endpoint": self.api_alias_add,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "新增手工别名",
+            },
+            {
+                "path": "/alias/update",
+                "endpoint": self.api_alias_update,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "修改别名值",
+            },
+            {
+                "path": "/alias/delete",
+                "endpoint": self.api_alias_delete,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "删除单个别名",
+            },
+            {
+                "path": "/alias/refresh",
+                "endpoint": self.api_alias_refresh,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "强制从 MusicBrainz 重新采集别名",
+            },
+            {
+                "path": "/artist/delete",
+                "endpoint": self.api_artist_delete,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "删除整条艺人别名记录",
+            },
+        ]
+
+    # ------------------------------------------------------------------ #
+    # 别名库 API 实现
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _api_args(payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """把 POST body 与查询参数合并为普通字典。"""
+        return payload if isinstance(payload, dict) else {}
+
+    @staticmethod
+    def _pick_value(payload: Dict[str, Any], keys: List[str], fallback: str = "") -> str:
+        """从 body 字典中按候选键取值。"""
+        for key in keys:
+            value = payload.get(key)
+            if value is not None and str(value).strip():
+                return str(value).strip()
+        return fallback
+
+    def api_aliases(self) -> Dict[str, Any]:
+        """返回全部艺人别名记录，供前端表格展示。"""
+        try:
+            records = self._get_alias_store().list_records()
+        except Exception as error:
+            logger.warning(f"【多源歌词】读取别名列表失败：{error}")
+            return {"artists": [], "success": False, "message": str(error)}
+        return {"artists": records}
+
+    def api_alias(self, artist: str = "") -> Dict[str, Any]:
+        """返回单个艺人的别名详情。"""
+        record = None
+        try:
+            record = self._get_alias_store().get_record(artist)
+        except Exception as error:
+            logger.warning(f"【多源歌词】读取别名详情失败：{error}")
+        if record is None:
+            return {"success": False, "message": "艺人不存在"}
+        return record
+
+    def api_alias_add(
+        self,
+        payload: Optional[Dict[str, Any]] = None,
+        artist: str = "",
+        alias: str = "",
+    ) -> Dict[str, Any]:
+        """新增别名（source=manual，艺人不存在时自动创建）。"""
+        data = self._api_args(payload)
+        artist = self._pick_value(data, ["artist", "name"], artist)
+        alias = self._pick_value(data, ["alias", "value"], alias)
+        try:
+            result = self._get_alias_store().add_alias(artist, alias, source="manual")
+        except Exception as error:
+            logger.warning(f"【多源歌词】新增别名失败：{error}")
+            return {"success": False, "message": str(error)}
+        if result.get("success") and artist:
+            result["record"] = self._get_alias_store().get_record(artist)
+        return result
+
+    def api_alias_update(
+        self,
+        payload: Optional[Dict[str, Any]] = None,
+        artist: str = "",
+        old_alias: str = "",
+        new_alias: str = "",
+    ) -> Dict[str, Any]:
+        """修改别名值。"""
+        data = self._api_args(payload)
+        artist = self._pick_value(data, ["artist", "name"], artist)
+        old_alias = self._pick_value(data, ["old_alias", "alias"], old_alias)
+        new_alias = self._pick_value(data, ["new_alias", "new_value"], new_alias)
+        try:
+            result = self._get_alias_store().update_alias(artist, old_alias, new_alias)
+        except Exception as error:
+            logger.warning(f"【多源歌词】修改别名失败：{error}")
+            return {"success": False, "message": str(error)}
+        if result.get("success"):
+            result["record"] = self._get_alias_store().get_record(artist)
+        return result
+
+    def api_alias_delete(
+        self,
+        payload: Optional[Dict[str, Any]] = None,
+        artist: str = "",
+        alias: str = "",
+    ) -> Dict[str, Any]:
+        """删除单个别名。"""
+        data = self._api_args(payload)
+        artist = self._pick_value(data, ["artist", "name"], artist)
+        alias = self._pick_value(data, ["alias", "value"], alias)
+        try:
+            result = self._get_alias_store().delete_alias(artist, alias)
+        except Exception as error:
+            logger.warning(f"【多源歌词】删除别名失败：{error}")
+            return {"success": False, "message": str(error)}
+        if result.get("success"):
+            result["record"] = self._get_alias_store().get_record(artist)
+        return result
+
+    def api_alias_refresh(
+        self,
+        payload: Optional[Dict[str, Any]] = None,
+        artist: str = "",
+    ) -> Dict[str, Any]:
+        """强制从 MusicBrainz 重新采集并落库。"""
+        data = self._api_args(payload)
+        artist = self._pick_value(data, ["artist", "name"], artist)
+        try:
+            return self._get_alias_store().refresh_from_mb(artist)
+        except Exception as error:
+            logger.warning(f"【多源歌词】刷新别名失败：{error}")
+            return {"success": False, "message": str(error)}
+
+    def api_artist_delete(
+        self,
+        payload: Optional[Dict[str, Any]] = None,
+        artist: str = "",
+    ) -> Dict[str, Any]:
+        """删除整条艺人记录。"""
+        data = self._api_args(payload)
+        artist = self._pick_value(data, ["artist", "name"], artist)
+        try:
+            return self._get_alias_store().delete_artist(artist)
+        except Exception as error:
+            logger.warning(f"【多源歌词】删除艺人失败：{error}")
+            return {"success": False, "message": str(error)}
+
+    @staticmethod
+    def get_render_mode() -> Tuple[str, Optional[str]]:
+        """声明插件渲染模式：存在联邦构建产物时使用 Vue 别名库页面。"""
+        remote_entry = Path(__file__).parent / "dist" / "assets" / "remoteEntry.js"
+        if remote_entry.is_file():
+            return "vue", "dist/assets"
+        return "vuetify", None
 
     def get_page(self) -> Optional[List[Dict[str, Any]]]:
-        """不提供详情页。"""
+        """vue 模式下页面由联邦组件渲染，无需额外 JSON 页面定义。"""
         return []
 
     def get_form(self) -> Tuple[Optional[List[Dict[str, Any]]], Dict[str, Any]]:
@@ -491,7 +810,24 @@ class MusicLyricsMulti(_PluginBase):
                                         },
                                     }
                                 ],
-                            }
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "mb_query_budget",
+                                            "label": "MusicBrainz 每小时查询上限",
+                                            "type": "number",
+                                            "placeholder": "30",
+                                            "hint": "进程级预算，0 表示关闭自动采集",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
                         ],
                     },
                 ],
@@ -504,6 +840,7 @@ class MusicLyricsMulti(_PluginBase):
             "request_interval": 0.3,
             "timeout": 8,
             "max_candidates": 4,
+            "mb_query_budget": DEFAULT_MB_BUDGET,
         }
         return form, defaults
 

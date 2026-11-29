@@ -20,6 +20,7 @@ class LyricsQuery:
     :param album: 专辑名，未知时为空串
     :param album_artist: 专辑艺术家，未知时为空串
     :param duration: 时长（整数秒），未知时为 None
+    :param artist_aliases: 艺人的其它合法写法（来自别名库与宿主 enrich），未知时为空
     """
 
     title: str
@@ -27,6 +28,7 @@ class LyricsQuery:
     album: str = ""
     album_artist: str = ""
     duration: Optional[int] = None
+    artist_aliases: tuple[str, ...] = ()
 
     @property
     def title_variants(self) -> tuple[str, ...]:
@@ -58,6 +60,31 @@ class LyricsQuery:
         if self.artists:
             return self.artists[0]
         return self.album_artist
+
+    @property
+    def all_artist_names(self) -> tuple[str, ...]:
+        """返回主名 + 别名的合并列表，按归一化去重，主名在前。
+
+        去重键使用 ``match.normalize_artist`` 产生的集合：只有归一化结果完全
+        是已出现名称子集时才算重复，从而保留「宋雨琦 (YUQI)」这类含多个写法
+        的原始条目。
+        """
+        from .match import normalize_artist
+
+        names: list[str] = []
+        seen: list[set[str]] = []
+        for raw in (*self.artists, *self.artist_aliases):
+            text = str(raw or "").strip()
+            if not text:
+                continue
+            normalized = normalize_artist(text)
+            if not normalized:
+                continue
+            if any(normalized <= keys for keys in seen):
+                continue
+            seen.append(normalized)
+            names.append(text)
+        return tuple(names)
 
 
 @dataclass

@@ -1,0 +1,99 @@
+/** 多源歌词联邦界面（艺人别名库）使用的公共工具。 */
+
+/** 统一提取宿主 API 客户端与标准响应模型中的业务数据。 */
+export function unwrapResponse(response) {
+  if (response && Object.prototype.hasOwnProperty.call(response, 'success')) {
+    if (response.success === false) throw new Error(response.message || '操作失败')
+    return response.data !== undefined ? response.data : response
+  }
+  return response?.data ?? response
+}
+
+/** 别名来源的展示文案与主题色。 */
+export const SOURCE_META = {
+  manual: { label: '手工', color: 'primary' },
+  mp: { label: '刮削', color: 'info' },
+  musicbrainz: { label: '自动采集', color: 'success' },
+}
+
+/** 返回来源对应的展示元信息，未知来源兜底为灰色。 */
+export function sourceMeta(source) {
+  return SOURCE_META[source] || { label: source || '未知', color: 'secondary' }
+}
+
+/**
+ * 把后端返回的时间换算为本地时间。
+ * 支持秒级时间戳（别名库统一存秒）、毫秒时间戳与 ISO/日期字符串。
+ */
+export function formatTimestamp(value) {
+  if (value === null || value === undefined || value === '') return '暂无'
+  let date
+  if (typeof value === 'number' || /^\d+$/.test(String(value))) {
+    const number = Number(value)
+    date = new Date(number < 1e12 ? number * 1000 : number)
+  } else {
+    date = new Date(String(value).replace(' ', 'T'))
+  }
+  if (Number.isNaN(date.getTime())) return String(value)
+  return new Intl.DateTimeFormat('zh-CN', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(date)
+}
+
+/**
+ * 把一条艺人记录展开为「别名 + 来源 + 添加时间」列表。
+ * 优先使用后端新增的 alias_entries；旧数据只有字符串别名时降级展示。
+ */
+export function aliasEntries(record) {
+  const entries = Array.isArray(record?.alias_entries) ? record.alias_entries : null
+  if (entries) {
+    return entries
+      .filter(entry => entry && entry.value)
+      .map(entry => ({
+        value: String(entry.value),
+        source: String(entry.source || ''),
+        added_at: entry.added_at ?? null,
+      }))
+  }
+  return (record?.aliases || []).map(value => ({
+    value: String(value),
+    source: '',
+    added_at: null,
+  }))
+}
+
+/** 统计整张表里各来源的别名数量。 */
+export function countAliasSources(records = []) {
+  const result = { total: 0, musicbrainz: 0, manual: 0, mp: 0 }
+  records.forEach(record => {
+    aliasEntries(record).forEach(entry => {
+      result.total += 1
+      if (entry.source in result) result[entry.source] += 1
+    })
+  })
+  return result
+}
+
+/** 表格里截取别名预览：返回前 n 个与剩余数量。 */
+export function aliasPreview(record, limit = 3) {
+  const names = aliasEntries(record).map(entry => entry.value)
+  return {
+    shown: names.slice(0, limit),
+    more: Math.max(0, names.length - limit),
+  }
+}
+
+/** 规范化命中统计，避免后端缺字段时模板报错。 */
+export function normalizeStats(stats) {
+  const source = stats && typeof stats === 'object' ? stats : {}
+  return {
+    queries: Number(source.queries || 0),
+    artist_hits: Number(source.artist_hits || 0),
+    artist_misses: Number(source.artist_misses || 0),
+    last_seen_at: source.last_seen_at ?? null,
+  }
+}

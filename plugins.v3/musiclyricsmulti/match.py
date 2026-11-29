@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import re
+import threading
 from dataclasses import dataclass
 from typing import Iterable, Optional, Sequence
 
@@ -81,6 +82,122 @@ def normalize_text(value: object) -> str:
     return _NON_WORD_RE.sub("", text)
 
 
+_OPEN_BRACKETS = "(（"
+_CLOSE_BRACKETS = ")）"
+
+
+def _strip_bracket_segments(text: str) -> str:
+    """去掉成对的括号注释（支持嵌套），只保留括号外的文本。"""
+    parts: list[str] = []
+    depth = 0
+    for char in text:
+        if char in _OPEN_BRACKETS:
+            depth += 1
+        elif char in _CLOSE_BRACKETS:
+            if depth > 0:
+                depth -= 1
+            else:
+                parts.append(char)
+        elif depth == 0:
+            parts.append(char)
+    return "".join(parts)
+
+
+def _top_level_bracket_contents(text: str) -> list[str]:
+    """返回最外层括号内的原始内容（可再包含嵌套括号）。"""
+    contents: list[str] = []
+    start: Optional[int] = None
+    depth = 0
+    for index, char in enumerate(text):
+        if char in _OPEN_BRACKETS:
+            if depth == 0:
+                start = index
+            depth += 1
+        elif char in _CLOSE_BRACKETS:
+            if depth == 0:
+                continue
+            depth -= 1
+            if depth == 0 and start is not None:
+                contents.append(text[start + 1:index])
+                start = None
+    return contents
+
+
+def _artist_key(value: object) -> str:
+    """生成艺人名的比较键：casefold + 繁转简 + 去标点空白，但保留括号内内容。"""
+    return _NON_WORD_RE.sub("", _host_to_simplified(str(value or "").casefold()))
+
+
+def normalize_artist(value: object) -> set[str]:
+    """
+    把艺人名拆成可比较的归一化名称集合。
+
+    与 :func:`normalize_text` 不同，这里**不**丢弃括号内容，而是把括号内的
+    写法也当作独立名称：``宋雨琦 (YUQI)`` → ``{"宋雨琦", "yuqi"}``；
+    ``우기 ((여자)아이들)`` → ``{"우기", "여자아이들"}``。
+
+    :param value: 任意艺人名字段
+    :return: 归一化名称集合；输入为空时返回空集合
+    """
+    text = str(value or "").strip()
+    if not text:
+        return set()
+    names: set[str] = set()
+    outer = _artist_key(_strip_bracket_segments(text))
+    if outer:
+        names.add(outer)
+    for content in _top_level_bracket_contents(text):
+        key = _artist_key(content)
+        if key:
+            names.add(key)
+    if not names:
+        key = _artist_key(text)
+        if key:
+            names.add(key)
+    return names
+
+
+def _artist_sets_hit(left: set[str], right: set[str]) -> bool:
+    """两个归一化名称集合是否存在相等/互相包含的同名项。"""
+    return any(_compatible_text(a, b) for a in left for b in right)
+
+
+def _name_hits(name: str, candidate_sets: Sequence[set[str]]) -> bool:
+    """某个原始艺人名（归一化后）是否命中任一候选艺人集合。"""
+    keys = normalize_artist(name)
+    return bool(keys) and any(_artist_sets_hit(keys, cand) for cand in candidate_sets)
+
+
+class MatchDiagnostics:
+    """
+    线程内的匹配诊断收集器。
+
+    Provider 内部会多次调用 ``rank_candidates``，插件层无法直接拿到候选淘汰
+    原因。这里用 thread-local 记录「是否出现过仅因艺人未命中而淘汰的候选」，
+    供插件在「三源全空」时决定是否触发一次 MusicBrainz 别名采集。
+    """
+
+    def __enter__(self) -> "MatchDiagnostics":
+        self.artist_miss = False
+        self._previous = getattr(_MATCH_STATE, "current", None)
+        _MATCH_STATE.current = self
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, traceback: object) -> bool:
+        _MATCH_STATE.current = self._previous
+        return False
+
+
+_MATCH_STATE = threading.local()
+
+
+def _mark_artist_miss() -> None:
+    """把当前线程正在收集的诊断标记为「出现过艺人未命中」."""
+    current = getattr(_MATCH_STATE, "current", None)
+    if current is not None:
+        current.artist_miss = True
+
+
 def split_artists(value: object) -> tuple[str, ...]:
     """
     拆分艺术家字段，兼容 ``A/B``、``A & B``、``A、B`` 与 ``A feat. B``。
@@ -138,7 +255,7 @@ def score_candidate(query: LyricsQuery, candidate: Candidate) -> ScoredCandidate
     按规格给单条候选打分。
 
     - 标题完全相等 45 / 包含 25；
-    - 艺人任一人命中 30，全部命中再 +5；
+    - 艺人命中（主名或别名，任一即可）30；主名列表全部命中再 +5；
     - 专辑命中 10；
     - 时长差 ≤2s +15、≤5s +5、>10s 淘汰；时长缺失不淘汰。
     - 标题未命中，或查询有艺人但艺人未命中 → 直接不合适。
@@ -171,18 +288,33 @@ def score_candidate(query: LyricsQuery, candidate: Candidate) -> ScoredCandidate
         elif expected_title in cand_title or cand_title in expected_title:
             title_score = _TITLE_CONTAINS
 
-    expected_artists = tuple(a for a in (normalize_text(a) for a in query.artists) if a)
+    # 艺人比对：主名 + 别名全部纳入候选池，按「名称集合交集」判断命中。
+    expected_artist_sets = [
+        keys for keys in (normalize_artist(name) for name in query.all_artist_names) if keys
+    ]
+    cand_artist_sets = [
+        keys for keys in (normalize_artist(name) for name in candidate.artists) if keys
+    ]
+    # 跨语言标题别名逻辑仍使用去括号的扁平名称，保持原有语义不变
     cand_artists = tuple(a for a in (normalize_text(a) for a in candidate.artists) if a)
     artist_score = 0
-    if expected_artists:
-        matched = [
-            expected
-            for expected in expected_artists
-            if any(_compatible_text(expected, cand) for cand in cand_artists)
-        ]
-        if matched:
+    if expected_artist_sets:
+        hit_any = any(
+            _artist_sets_hit(expected, cand)
+            for expected in expected_artist_sets
+            for cand in cand_artist_sets
+        )
+        if hit_any:
             artist_score = _ARTIST_HIT
-            if len(matched) == len(expected_artists):
+            primary_names = [name for name in query.artists if str(name or "").strip()]
+            aliases = tuple(
+                alias for alias in query.artist_aliases if str(alias or "").strip()
+            )
+            if primary_names and all(
+                _name_hits(name, cand_artist_sets)
+                or any(_name_hits(alias, cand_artist_sets) for alias in aliases)
+                for name in primary_names
+            ):
                 artist_score += _ARTIST_ALL_BONUS
 
     album_score = 0
@@ -231,9 +363,10 @@ def score_candidate(query: LyricsQuery, candidate: Candidate) -> ScoredCandidate
     if title_score == 0:
         eligible = False
         reason = "标题未命中"
-    elif expected_artists and artist_score == 0:
+    elif expected_artist_sets and artist_score == 0:
         eligible = False
         reason = "艺人未命中"
+        _mark_artist_miss()
     elif duration_eliminated:
         eligible = False
         reason = "时长相差超过 10 秒"
