@@ -78,7 +78,7 @@ class MusicTagGuard(_PluginBase):
         "不合规时调用已配置的 LLM 从 MusicBrainz 候选补齐身份；只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.1.0"
+    plugin_version = "0.1.1"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -132,12 +132,20 @@ class MusicTagGuard(_PluginBase):
         if not self._enabled:
             if _ACTIVE is self:
                 _ACTIVE = None
+            try:
+                from app.chain.transfer import music as _music_module  # type: ignore
+                _music_module._musictagguard_active = None
+            except Exception:
+                pass
             logger.info("【音乐标签闸门】插件未启用，闸门不生效")
             return
 
         try:
             if self._install_patch():
                 _ACTIVE = self
+                # 宿主模块上的实例指针是包装函数唯一读取来源（reload 后仍有效）。
+                from app.chain.transfer import music as _music_module  # type: ignore
+                _music_module._musictagguard_active = self
                 self._patch_active = True
                 logger.info("【音乐标签闸门】闸门已启用 (源码指纹匹配)")
             else:
@@ -223,14 +231,16 @@ class MusicTagGuard(_PluginBase):
 
         @functools.wraps(orig_local)
         def local_wrapper(*args: Any, **kwargs: Any) -> Any:
-            plugin = _ACTIVE
+            # 从宿主模块读取当前实例：插件 reload 会重建本模块，
+            # 闭包里的 _ACTIVE 会停留在旧实例（旧配置），导致闸门静默失效。
+            plugin = getattr(music_module, "_musictagguard_active", None)
             if plugin is None:
                 return orig_local(*args, **kwargs)
             return plugin._patched_local(orig_local, *args, **kwargs)
 
         @functools.wraps(orig_recognize)
         def recognize_wrapper(*args: Any, **kwargs: Any) -> Any:
-            plugin = _ACTIVE
+            plugin = getattr(music_module, "_musictagguard_active", None)
             if plugin is None:
                 return orig_recognize(*args, **kwargs)
             return plugin._patched_recognize(orig_recognize, *args, **kwargs)
