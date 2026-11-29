@@ -12,7 +12,14 @@ import difflib
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set
+
+try:  # 包内导入 / 测试直连插件目录两种方式都支持
+    from .shared_aliases import name_keys as _name_keys
+    from .shared_aliases import lookup as _shared_lookup
+except ImportError:
+    from shared_aliases import name_keys as _name_keys  # type: ignore
+    from shared_aliases import lookup as _shared_lookup  # type: ignore
 
 MEDIA_SOURCE_MUSICBRAINZ = "musicbrainz"
 
@@ -28,6 +35,8 @@ class Candidate:
     track_count: Optional[int] = None
     duration: Optional[float] = None
     source: str = ""
+    #: 候选艺人自带的别名（来自搜索结果或共享别名库）
+    aliases: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -81,6 +90,8 @@ class AIStageResult:
     decision: Optional[AIDecision] = None
     album: Optional[AlbumDetail] = None
     candidate: Optional[Candidate] = None
+    #: 预校验阶段被淘汰的候选及原因（供日志）
+    eliminated: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -94,6 +105,8 @@ class Landing:
     track_matched: bool = False
     confidence: float = 0.0
     target: Dict[str, Any] = field(default_factory=dict)
+    #: AI 给出的判定依据（应说明命中的别名证据）
+    evidence: str = ""
 
 
 # --------------------------------------------------------------------------- #
@@ -159,6 +172,7 @@ def build_prompt(
             "artist": item.artist,
             "year": item.year,
             "track_count": item.track_count,
+            "aliases": list(item.aliases or [])[:5],
         }
         for item in candidates
     ]
@@ -172,7 +186,9 @@ def build_prompt(
         "1. 只能输出一个 JSON 对象，不要输出解释、Markdown 或代码块标记。\n"
         "2. release_group_id 只能取候选里的值，不得编造；无法确定时 decision 必须为 none。\n"
         "3. 不要给出候选里没有的专辑或艺人。\n"
-        "4. confidence 为 0 到 1 的小数，表示你对所选身份的确信程度。\n\n"
+        "4. confidence 为 0 到 1 的小数，表示你对所选身份的确信程度。\n"
+        "5. 候选附带的 aliases 是艺人别名证据；选中时必须在 reason 中说明命中的别名"
+        "（例如「韩文标签艺人 우기 命中候选别名 YUQI」）。\n\n"
         '输出格式：{"decision":"apply|none","release_group_id":"","artist":"",'
         '"album_artist":"","album":"","year":0,"confidence":0.0,"reason":""}'
     )
@@ -199,37 +215,145 @@ def _album_duration(album: AlbumDetail) -> Optional[float]:
     return sum(durations) if durations else None
 
 
-def _validate_track_or_duration(
-    *,
-    directory_facts: Dict[str, Any],
-    candidate: Candidate,
-    album: AlbumDetail,
-) -> tuple[bool, str]:
-    """曲目数差异 ≤1 或 总时长差 ≤10%。"""
-    dir_count = directory_facts.get("track_count")
-    dir_duration = directory_facts.get("duration") or 0.0
-    cand_count = album.track_count or candidate.track_count
-    cand_duration = _album_duration(album) or candidate.duration
+def search_queries(
+    album: Optional[str],
+    title: Optional[str] = None,
+    is_single: bool = False,
+) -> List[str]:
+    """
+    候选检索查询词：只用专辑名；单曲目录再用曲名补一次。
 
-    count_ok = (
-        isinstance(dir_count, int)
-        and isinstance(cand_count, int)
-        and abs(cand_count - dir_count) <= 1
-    )
-    duration_ok = bool(
-        dir_duration
-        and cand_duration
-        and abs(float(cand_duration) - float(dir_duration))
-        <= 0.10 * max(float(cand_duration), float(dir_duration))
-    )
-    if count_ok or duration_ok:
-        return True, ""
-    if cand_count is None and not cand_duration:
-        return False, "候选缺少曲目数/时长，无法校验"
-    return False, (
-        f"曲目数/时长不匹配（目录 {dir_count} 曲 {round(float(dir_duration))}s，"
-        f"候选 {cand_count} 曲 {round(float(cand_duration)) if cand_duration else '未知'}s）"
-    )
+    绝不拼接艺人名（可疑韩文/假名艺人会把搜索带到无关专辑）。
+    """
+    queries: List[str] = []
+    album_text = str(album or "").strip()
+    if album_text:
+        queries.append(album_text)
+    title_text = str(title or "").strip()
+    if is_single and title_text and title_text.casefold() != album_text.casefold():
+        queries.append(title_text)
+    return queries
+
+
+def _directory_artist_keys(directory_facts: Dict[str, Any]) -> Set[str]:
+    """文件标签艺人的整名归一化集合。"""
+    keys: Set[str] = set()
+    for value in directory_facts.get("artists") or []:
+        keys |= _name_keys(value)
+    for field_name in ("artist", "album_artist"):
+        value = directory_facts.get(field_name)
+        if value:
+            keys |= _name_keys(value)
+    return keys
+
+
+def _candidate_artist_keys(
+    candidate: Candidate,
+    album: Optional[AlbumDetail],
+    alias_provider: Optional[Callable[[str], Sequence[str]]],
+) -> Set[str]:
+    """候选主名 + 自带别名 + 共享库/外部别名 的整名归一化集合。"""
+    keys: Set[str] = set()
+    artist_names = [candidate.artist]
+    for alias in candidate.aliases or []:
+        keys |= _name_keys(alias)
+    if album is not None:
+        artist_names.extend([album.artist, album.album_artist])
+    for name in artist_names:
+        if name:
+            keys |= _name_keys(name)
+    artist = str(candidate.artist or (album.artist if album else "") or "").strip()
+    if artist:
+        # 候选可能只带展示名；再向共享库/外部提供者要一次别名
+        try:
+            extra = alias_provider(artist) if alias_provider is not None else None
+        except Exception:
+            extra = None
+        if extra:
+            for value in extra:
+                keys |= _name_keys(value)
+        else:
+            try:
+                record = _shared_lookup(artist)
+            except Exception:
+                record = None
+            if record is not None:
+                for value in record.all_names():
+                    keys |= _name_keys(value)
+    return keys
+
+
+def artist_affiliated(
+    *,
+    candidate: Candidate,
+    album: Optional[AlbumDetail],
+    directory_facts: Dict[str, Any],
+    alias_provider: Optional[Callable[[str], Sequence[str]]] = None,
+) -> bool:
+    """
+    候选艺人是否归属当前目录：别名集合与标签艺人整名相等有交集。
+
+    只比较 normalize 后的整名，禁止子串包含。
+    """
+    file_keys = _directory_artist_keys(directory_facts)
+    if not file_keys:
+        return False
+    return bool(_candidate_artist_keys(candidate, album, alias_provider) & file_keys)
+
+
+def validate_candidate(
+    *,
+    candidate: Candidate,
+    directory_facts: Dict[str, Any],
+    album: Optional[AlbumDetail] = None,
+    alias_provider: Optional[Callable[[str], Sequence[str]]] = None,
+) -> tuple[bool, List[str]]:
+    """
+    候选校验（任一不满足即淘汰）：
+    - 专辑类型/曲目数：单曲目录要求 1 首；专辑要求曲目数差 ≤1；
+    - 总时长：单曲差 ≤3s；专辑差 ≤10%；
+    - 艺人归属：候选别名集合与标签艺人整名相等有交集。
+    """
+    reasons: List[str] = []
+    dir_count = directory_facts.get("track_count")
+    try:
+        dir_count_int = int(dir_count) if dir_count is not None else None
+    except (TypeError, ValueError):
+        dir_count_int = None
+    is_single = dir_count_int == 1
+    cand_count = album.track_count if album is not None and album.track_count else candidate.track_count
+
+    if not isinstance(dir_count_int, int):
+        reasons.append("目录缺少曲目数，无法校验")
+    elif is_single:
+        if cand_count != 1:
+            reasons.append(f"单曲目录要求候选恰为 1 首（候选 {cand_count}）")
+    else:
+        if not isinstance(cand_count, int):
+            reasons.append("候选缺少曲目数")
+        elif abs(cand_count - dir_count_int) > 1:
+            reasons.append(f"曲目数差 {abs(cand_count - dir_count_int)} > 1")
+
+    dir_duration = float(directory_facts.get("duration") or 0.0)
+    cand_duration = (_album_duration(album) if album is not None else None) or candidate.duration
+    if not dir_duration or not cand_duration:
+        reasons.append("缺少总时长，无法校验")
+    else:
+        diff = abs(float(cand_duration) - dir_duration)
+        if is_single:
+            if diff > 3.0:
+                reasons.append(f"单曲时长差 {diff:.1f}s > 3s")
+        elif diff > 0.10 * max(float(cand_duration), dir_duration):
+            reasons.append(f"总时长差 {diff:.1f}s > 10%")
+
+    if not artist_affiliated(
+        candidate=candidate,
+        album=album,
+        directory_facts=directory_facts,
+        alias_provider=alias_provider,
+    ):
+        reasons.append("艺人归属不匹配（别名集合与标签艺人无整名交集）")
+    return not reasons, reasons
 
 
 def decide_ai(
@@ -242,44 +366,77 @@ def decide_ai(
     verify_rgid: Optional[Callable[[str], bool]] = None,
     timeout: float = 30.0,
     min_confidence: float = 0.75,
+    alias_provider: Optional[Callable[[str], Sequence[str]]] = None,
 ) -> AIStageResult:
     """
     执行 AI 决策与校验。
 
     ``ask_llm(prompt, timeout)`` 负责真正调用 MP 的 LLM；超时需抛 TimeoutError。
+    ``alias_provider(artist)`` 可选，用于补充候选艺人的共享库别名。
     """
     candidates = list(candidates or [])
     if not candidates:
         return AIStageResult(False, "没有可用的 MusicBrainz 候选")
 
+    # 先用候选自带的曲目数/时长/艺人做预校验，淘汰明显不符的候选并记录原因
+    valid: List[Candidate] = []
+    eliminated: List[str] = []
+    for item in candidates:
+        ok, reasons = validate_candidate(
+            candidate=item,
+            directory_facts=directory_facts,
+            album=None,
+            alias_provider=alias_provider,
+        )
+        if ok:
+            valid.append(item)
+        else:
+            eliminated.append(f"{item.rgid}（{item.title or '-'}）：{'；'.join(reasons)}")
+    if not valid:
+        return AIStageResult(
+            False,
+            "没有通过预校验的 MusicBrainz 候选",
+            eliminated=eliminated,
+        )
+
     prompt = build_prompt(
         directory=directory,
-        candidates=candidates,
+        candidates=valid,
         directory_facts=directory_facts,
     )
     try:
         reply = ask_llm(prompt, timeout)
     except TimeoutError:
-        return AIStageResult(False, f"AI 超时（>{timeout:g}s）")
+        return AIStageResult(False, f"AI 超时（>{timeout:g}s）", eliminated=eliminated)
     except Exception as error:
-        return AIStageResult(False, f"AI 异常：{error.__class__.__name__}: {error}")
+        return AIStageResult(
+            False,
+            f"AI 异常：{error.__class__.__name__}: {error}",
+            eliminated=eliminated,
+        )
 
     decision = parse_llm_decision(reply)
     if decision is None:
-        return AIStageResult(False, "AI 返回不可解析（非 JSON）")
+        return AIStageResult(False, "AI 返回不可解析（非 JSON）", eliminated=eliminated)
     if decision.decision != "apply":
-        return AIStageResult(False, f"AI 无法确定：{decision.reason or 'decision=none'}", decision=decision)
+        return AIStageResult(
+            False,
+            f"AI 无法确定：{decision.reason or 'decision=none'}",
+            decision=decision,
+            eliminated=eliminated,
+        )
     if decision.confidence < min_confidence:
         return AIStageResult(
             False,
             f"AI 置信度不足（{decision.confidence:.2f} < {min_confidence:.2f}）",
             decision=decision,
+            eliminated=eliminated,
         )
 
     rgid = decision.release_group_id.strip()
     if not rgid:
-        return AIStageResult(False, "AI 未给出 release_group_id", decision=decision)
-    candidate = next((item for item in candidates if item.rgid == rgid), None)
+        return AIStageResult(False, "AI 未给出 release_group_id", decision=decision, eliminated=eliminated)
+    candidate = next((item for item in valid if item.rgid == rgid), None)
     album = _safe_fetch(fetch_album, rgid)
     verified = album is not None
     if not verified and verify_rgid is not None:
@@ -288,7 +445,12 @@ def decide_ai(
         except Exception:
             verified = False
     if candidate is None and not verified:
-        return AIStageResult(False, f"release_group_id 不在候选内且 MusicBrainz 查不到：{rgid}", decision=decision)
+        return AIStageResult(
+            False,
+            f"release_group_id 不在候选内或未通过预校验且 MusicBrainz 查不到：{rgid}",
+            decision=decision,
+            eliminated=eliminated,
+        )
 
     if candidate is None:
         candidate = Candidate(
@@ -300,15 +462,32 @@ def decide_ai(
             duration=_album_duration(album) if album else None,
             source="musicbrainz",
         )
-    if album is None:
-        return AIStageResult(False, "无法获取所选身份的专辑详情，放弃 C 落地", decision=decision, candidate=candidate)
 
-    ok, mismatch = _validate_track_or_duration(
-        directory_facts=directory_facts, candidate=candidate, album=album
+    # 有专辑详情时用详情复核一次（曲目数/时长/艺人）
+    if album is not None:
+        ok, reasons = validate_candidate(
+            candidate=candidate,
+            directory_facts=directory_facts,
+            album=album,
+            alias_provider=alias_provider,
+        )
+        if not ok:
+            return AIStageResult(
+                False,
+                "校验不通过：" + "；".join(reasons),
+                decision=decision,
+                album=album,
+                candidate=candidate,
+                eliminated=eliminated,
+            )
+    return AIStageResult(
+        True,
+        "AI 校验通过" if album is not None else "AI 校验通过（无专辑详情，走 A 落地）",
+        decision=decision,
+        album=album,
+        candidate=candidate,
+        eliminated=eliminated,
     )
-    if not ok:
-        return AIStageResult(False, f"校验不通过：{mismatch}", decision=decision, album=album, candidate=candidate)
-    return AIStageResult(True, "AI 校验通过", decision=decision, album=album, candidate=candidate)
 
 
 # --------------------------------------------------------------------------- #
@@ -396,6 +575,7 @@ def build_landing(
             updates=updates,
             confidence=decision.confidence,
             target=target,
+            evidence=decision.reason,
         )
 
     matched = match_album_track(album, file_facts)
@@ -431,6 +611,7 @@ def build_landing(
         track_matched=matched is not None,
         confidence=decision.confidence,
         target=target,
+        evidence=decision.reason,
     )
 
 

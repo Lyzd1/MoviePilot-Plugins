@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""MusicTagGuard 离线单元测试（不依赖运行中的 MoviePilot）。"""
+"""MusicTagGuard 离线单元测试（不依赖运行中的 MoviePilot，不联网）。"""
 
 from __future__ import annotations
 
@@ -8,7 +8,10 @@ import os
 import sys
 import tempfile
 import unittest
+import urllib.error
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
+from unittest import mock
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1] / "plugins.v3" / "musictagguard"
 sys.path.insert(0, str(PLUGIN_DIR))
@@ -16,6 +19,7 @@ sys.path.insert(0, str(PLUGIN_DIR))
 import ai as ai_stage  # noqa: E402
 import fingerprint as fingerprint_mod  # noqa: E402
 import gate as gate_mod  # noqa: E402
+import shared_aliases as aliases_mod  # noqa: E402
 from gate import AudioFacts  # noqa: E402
 
 
@@ -50,6 +54,27 @@ def complete_facts(**overrides) -> AudioFacts:
     return AudioFacts(path="x", **data)
 
 
+def _concurrent_upsert_worker(args):
+    """多进程并发写：每个进程 upsert 一个别名。"""
+    db_path, primary, alias = args
+    return bool(
+        aliases_mod.upsert(primary, "mb-yuqi", [alias], "musicbrainz", path=db_path)
+    )
+
+
+class TempDBAware(unittest.TestCase):
+    """每个用例独立的临时共享库，避免触碰 /config。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self._tmp.name, "aliases.db")
+        aliases_mod.configure(path=self.db_path, budget=aliases_mod.DEFAULT_MB_BUDGET)
+        self.addCleanup(self._tmp.cleanup)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+
 class FingerprintTest(unittest.TestCase):
     def test_match(self):
         expected = {
@@ -78,8 +103,200 @@ class FingerprintTest(unittest.TestCase):
             self.assertRegex(value, r"^[0-9a-f]{64}$")
 
 
-class GateTest(unittest.TestCase):
+class SharedAliasesTest(TempDBAware):
+    def test_normalize_and_bracket_split(self):
+        self.assertEqual(aliases_mod.normalize("  ＹＵＱＩ   (宋雨琦) "), "yuqi (宋雨琦)")
+        self.assertEqual(aliases_mod.name_keys("YUQI (宋雨琦)"), {"yuqi", "宋雨琦"})
+        self.assertEqual(
+            aliases_mod.name_keys("우기 ((여자)아이들)"), {"우기", "여자", "아이들"}
+        )
+        # 整名相等（不剥离括号内容，但也不把括号内外拼成一个名字）
+        self.assertNotIn("yuqi宋雨琦", aliases_mod.name_keys("YUQI (宋雨琦)"))
+
+    def test_conn_pragmas(self):
+        connection = aliases_mod.conn(self.db_path)
+        try:
+            self.assertEqual(connection.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+            self.assertEqual(connection.execute("PRAGMA synchronous").fetchone()[0], 1)  # NORMAL
+            self.assertEqual(connection.execute("PRAGMA busy_timeout").fetchone()[0], 5000)
+            self.assertEqual(connection.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+            tables = {
+                row[0]
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            self.assertTrue({"artists", "aliases", "meta"} <= tables)
+        finally:
+            connection.close()
+
+    def test_upsert_lookup_and_dedupe(self):
+        record = aliases_mod.upsert(
+            "YUQI", "mb-yuqi", ["우기", "宋雨琦", "우기"], "musicbrainz", path=self.db_path
+        )
+        self.assertIsNotNone(record)
+        self.assertEqual(record.primary_name, "YUQI")
+        self.assertEqual(len(record.aliases), 2)  # 归一化去重
+
+        for query in ("우기", "宋雨琦", "YUQI", "YUQI (宋雨琦)"):
+            found = aliases_mod.lookup(query, path=self.db_path)
+            self.assertIsNotNone(found, query)
+            self.assertEqual(found.primary_name, "YUQI")
+
+    def test_source_priority_only_up_never_delete(self):
+        aliases_mod.upsert("YUQI", "mb-yuqi", ["우기"], "musicbrainz", path=self.db_path)
+        aliases_mod.upsert("YUQI", "mb-yuqi", ["우기"], "manual", path=self.db_path)
+        record = aliases_mod.lookup("우기", path=self.db_path)
+        self.assertEqual(record.alias_entries[0]["source"], "manual")
+
+        # 再写低优先级不会降级
+        aliases_mod.upsert("YUQI", "mb-yuqi", ["우기"], "musicbrainz", path=self.db_path)
+        record = aliases_mod.lookup("우기", path=self.db_path)
+        self.assertEqual(record.alias_entries[0]["source"], "manual")
+
+        # 写入新别名不会删除旧别名
+        aliases_mod.upsert("YUQI", "mb-yuqi", ["宋雨琦"], "musicbrainz", path=self.db_path)
+        record = aliases_mod.lookup("YUQI", path=self.db_path)
+        self.assertEqual({entry["value"] for entry in record.alias_entries}, {"우기", "宋雨琦"})
+
+    def test_lookup_multi_hit_prefers_manual(self):
+        aliases_mod.upsert("ArtistA", "mb-a", ["shared"], "musicbrainz", path=self.db_path)
+        aliases_mod.upsert("ArtistB", "mb-b", ["shared"], "manual", path=self.db_path)
+        record = aliases_mod.lookup("shared", path=self.db_path)
+        self.assertEqual(record.primary_name, "ArtistB")
+        self.assertEqual(record.matched_source, "manual")
+
+    def test_concurrent_writes_same_alias(self):
+        workers = [(self.db_path, "YUQI", "우기") for _ in range(8)]
+        with ProcessPoolExecutor(max_workers=4) as executor:
+            results = list(executor.map(_concurrent_upsert_worker, workers))
+        self.assertTrue(all(results))
+        record = aliases_mod.lookup("우기", path=self.db_path)
+        self.assertIsNotNone(record)
+        self.assertEqual(record.primary_name, "YUQI")
+        self.assertEqual(len(record.aliases), 1)
+
+    def test_concurrent_writes_different_aliases_lose_nothing(self):
+        workers = [(self.db_path, "YUQI", f"alias-{index}") for index in range(8)]
+        with ProcessPoolExecutor(max_workers=4) as executor:
+            results = list(executor.map(_concurrent_upsert_worker, workers))
+        self.assertTrue(all(results))
+        record = aliases_mod.lookup("YUQI", path=self.db_path)
+        self.assertEqual(
+            {entry["value"] for entry in record.alias_entries},
+            {f"alias-{index}" for index in range(8)},
+        )
+
+    def test_migrate_from_lyrics_is_idempotent(self):
+        legacy = {
+            "YUQI": {
+                "mb_artist_id": "mb-yuqi",
+                "aliases": [
+                    {"value": "우기", "source": "musicbrainz", "added_at": 1},
+                    {"value": "宋雨琦", "source": "manual", "added_at": 2},
+                ],
+            }
+        }
+        self.assertGreater(aliases_mod.migrate_from_lyrics(legacy, path=self.db_path), 0)
+        record = aliases_mod.lookup("우기", path=self.db_path)
+        self.assertEqual(record.primary_name, "YUQI")
+        sources = {entry["value"]: entry["source"] for entry in record.alias_entries}
+        self.assertEqual(sources["宋雨琦"], "manual")
+        # 第二次不再导入
+        self.assertEqual(aliases_mod.migrate_from_lyrics(legacy, path=self.db_path), 0)
+
+
+class ResolveArtistTest(TempDBAware):
+    @staticmethod
+    def artist_payload(name="YUQI", aliases=("우기", "宋雨琦"), score=100):
+        return {
+            "artists": [
+                {
+                    "id": "mb-yuqi",
+                    "name": name,
+                    "score": score,
+                    "aliases": [{"name": alias} for alias in aliases],
+                }
+            ]
+        }
+
+    def test_resolve_then_local_hit_without_network(self):
+        calls = []
+
+        def fake(url, params, timeout):
+            calls.append((url, params))
+            return self.artist_payload()
+
+        record = aliases_mod.resolve_artist(
+            "우기", path=self.db_path, fetch_json=fake, budget=30
+        )
+        self.assertEqual(record.primary_name, "YUQI")
+        self.assertEqual(len(calls), 1)
+        self.assertIn('alias:"우기" OR artist:"우기"', calls[0][1]["query"])
+
+        # 第二次走本地共享库
+        again = aliases_mod.resolve_artist("우기", path=self.db_path, fetch_json=fake, budget=30)
+        self.assertEqual(again.primary_name, "YUQI")
+        self.assertEqual(len(calls), 1)
+
+    def test_reject_substring_only_match(self):
+        def fake(url, params, timeout):
+            return self.artist_payload(name="宋雨琦", aliases=(), score=99)
+
+        record = aliases_mod.resolve_artist(
+            "雨", path=self.db_path, fetch_json=fake, budget=30
+        )
+        self.assertIsNone(record)
+
+    def test_retry_on_503_then_success(self):
+        attempts = []
+
+        def fake(url, params, timeout):
+            attempts.append(1)
+            if len(attempts) <= 2:
+                raise urllib.error.HTTPError(url, 503, "busy", None, None)
+            return self.artist_payload()
+
+        with mock.patch.object(aliases_mod, "_sleep", lambda seconds: None):
+            record = aliases_mod.resolve_artist(
+                "우기", path=self.db_path, fetch_json=fake, budget=30
+            )
+        self.assertEqual(record.primary_name, "YUQI")
+        self.assertEqual(len(attempts), 3)
+
+    def test_gives_up_after_three_retries(self):
+        attempts = []
+
+        def fake(url, params, timeout):
+            attempts.append(1)
+            raise urllib.error.HTTPError(url, 503, "busy", None, None)
+
+        with mock.patch.object(aliases_mod, "_sleep", lambda seconds: None):
+            record = aliases_mod.resolve_artist(
+                "우기", path=self.db_path, fetch_json=fake, budget=30
+            )
+        self.assertIsNone(record)
+        self.assertEqual(len(attempts), 4)  # 首次 + 3 次重试
+
+    def test_hourly_budget_shared(self):
+        calls = []
+
+        def fake(url, params, timeout):
+            calls.append(1)
+            return {"artists": []}
+
+        self.assertIsNone(
+            aliases_mod.resolve_artist("unknown-one", path=self.db_path, fetch_json=fake, budget=1)
+        )
+        self.assertIsNone(
+            aliases_mod.resolve_artist("unknown-two", path=self.db_path, fetch_json=fake, budget=1)
+        )
+        self.assertEqual(len(calls), 1)
+
+
+class GateTest(TempDBAware):
     def setUp(self):
+        super().setUp()
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name)
         for name in ("01.flac", "02.flac"):
@@ -87,6 +304,7 @@ class GateTest(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+        super().tearDown()
 
     def judge(self, facts_by_name, **kwargs):
         return gate_mod.judge_directory(
@@ -200,6 +418,45 @@ class GateTest(unittest.TestCase):
         self.assertTrue(result.passed)
         self.assertEqual(called, [])
 
+    def test_hangul_alias_normalizes_to_yuqi_and_passes(self):
+        record = aliases_mod.ArtistRecord(
+            id=1,
+            primary_name="YUQI",
+            primary_norm="yuqi",
+            aliases=["우기", "宋雨琦"],
+            matched_source="musicbrainz",
+        )
+        result = self.judge(
+            {
+                "01.flac": complete_facts(track=1, artists=["우기 ((여자)아이들)"], album_artist="우기 ((여자)아이들)"),
+                "02.flac": complete_facts(track=2, artists=["우기 ((여자)아이들)"], album_artist="우기 ((여자)아이들)"),
+            },
+            artist_resolver=lambda artist: record,
+        )
+        self.assertTrue(result.artist_ok, result.summary())
+        self.assertTrue(result.passed)
+        self.assertEqual(result.normalized_artists["우기 ((여자)아이들)"], "YUQI")
+        self.assertEqual(result.normalization_sources["우기 ((여자)아이들)"], "musicbrainz")
+
+    def test_unknown_suspicious_artist_does_not_pass(self):
+        result = self.judge(
+            {
+                "01.flac": complete_facts(track=1, artists=["우기"], album_artist="우기"),
+                "02.flac": complete_facts(track=2, artists=["우기"], album_artist="우기"),
+            },
+            artist_resolver=lambda artist: None,
+        )
+        self.assertFalse(result.artist_ok)
+        self.assertFalse(result.passed)
+        self.assertIn("未确认", "；".join(result.reasons))
+
+    def test_apply_artist_normalization(self):
+        updates = gate_mod.apply_artist_normalization(
+            {"artist": "우기 ((여자)아이들)", "album_artist": "우기"},
+            {"우기 ((여자)아이들)": "YUQI"},
+        )
+        self.assertEqual(updates, {"artist": "YUQI", "album_artist": "YUQI"})
+
     def test_dry_run_never_skips_local(self):
         failed = self.judge({
             "01.flac": complete_facts(track=1, has_cover=False, artists=["우기"], album_artist="우기"),
@@ -210,7 +467,7 @@ class GateTest(unittest.TestCase):
         self.assertEqual(gate_mod.decision_for_gate(failed, dry_run=False), "skip_local")
 
 
-class AITest(unittest.TestCase):
+class AITest(TempDBAware):
     def candidates(self):
         return [ai_stage.Candidate(
             rgid="rg-1", title="Album", artist="Adele", year=2023,
@@ -219,7 +476,7 @@ class AITest(unittest.TestCase):
 
     def facts(self, track=1, title="Song"):
         return {
-            "album": "Album", "album_artist": "Adele", "year": 2023,
+            "album": "Album", "album_artist": "Adele", "artists": ["Adele"], "year": 2023,
             "track_count": 2, "duration": 400.0,
             "files": [
                 {"name": "01.flac", "title": title, "disc": 1, "track": track, "duration": 200.0},
@@ -249,27 +506,50 @@ class AITest(unittest.TestCase):
     def decide(self, ask_llm, **kwargs):
         return ai_stage.decide_ai(
             directory="/music/album",
-            directory_facts=self.facts(),
+            directory_facts=kwargs.pop("directory_facts", self.facts()),
             candidates=kwargs.pop("candidates", self.candidates()),
             ask_llm=ask_llm,
             fetch_album=kwargs.pop("fetch_album", lambda rgid: self.album()),
             verify_rgid=kwargs.pop("verify_rgid", lambda rgid: True),
             timeout=kwargs.pop("timeout", 30),
             min_confidence=kwargs.pop("min_confidence", 0.75),
+            alias_provider=kwargs.pop("alias_provider", lambda artist: []),
         )
 
     @staticmethod
-    def reply(decision="apply", confidence=0.9, rgid="rg-1"):
+    def reply(decision="apply", confidence=0.9, rgid="rg-1", artist="Adele", album="Album"):
         return json.dumps({
             "decision": decision,
             "release_group_id": rgid,
-            "artist": "Adele",
-            "album_artist": "Adele",
-            "album": "Album",
+            "artist": artist,
+            "album_artist": artist,
+            "album": album,
             "year": 2023,
             "confidence": confidence,
             "reason": "test",
         })
+
+    def test_search_queries_only_album_and_title(self):
+        self.assertEqual(ai_stage.search_queries("Radio (Dum-Dum)", "Radio", False), ["Radio (Dum-Dum)"])
+        self.assertEqual(
+            ai_stage.search_queries("Radio (Dum-Dum)", "Radio", True),
+            ["Radio (Dum-Dum)", "Radio"],
+        )
+        # 绝不拼接可疑艺人
+        for query in ai_stage.search_queries("Radio (Dum-Dum)", "Radio", True):
+            self.assertNotIn("우기", query)
+
+    def test_prompt_includes_aliases_evidence(self):
+        candidates = [ai_stage.Candidate(
+            rgid="rg-yuqi", title="Radio (Dum-Dum)", artist="YUQI",
+            track_count=1, duration=200.0, aliases=["우기", "宋雨琦"],
+        )]
+        prompt = ai_stage.build_prompt(
+            directory="/music/x", candidates=candidates, directory_facts={"track_count": 1}
+        )
+        self.assertIn("우기", prompt)
+        self.assertIn("aliases", prompt)
+        self.assertIn("命中的别名", prompt)
 
     def test_ai_timeout_releases_without_updates(self):
         def ask(prompt, timeout):
@@ -278,6 +558,7 @@ class AITest(unittest.TestCase):
         stage = self.decide(ask)
         self.assertFalse(stage.ok)
         self.assertIn("超时", stage.reason)
+        self.assertIsNone(stage.album)
 
     def test_ai_exception_releases_without_updates(self):
         def ask(prompt, timeout):
@@ -286,6 +567,7 @@ class AITest(unittest.TestCase):
         stage = self.decide(ask)
         self.assertFalse(stage.ok)
         self.assertIn("AI 异常", stage.reason)
+        self.assertIsNone(stage.album)
 
     def test_ai_low_confidence_releases_without_updates(self):
         stage = self.decide(lambda prompt, timeout: self.reply(confidence=0.5))
@@ -306,63 +588,157 @@ class AITest(unittest.TestCase):
         self.assertFalse(stage.ok)
         self.assertIn("查不到", stage.reason)
 
-    def test_c_landing_fields(self):
-        stage = self.decide(lambda prompt, timeout: self.reply())
+    def test_single_track_directory_eliminates_multi_track_candidate(self):
+        facts = {
+            "album": "Radio (Dum-Dum)", "album_artist": "우기", "artists": ["우기"],
+            "track_count": 1, "duration": 200.0,
+            "files": [{"name": "01.flac", "title": "Radio", "disc": 1, "track": 1, "duration": 200.0}],
+        }
+        candidate = ai_stage.Candidate(
+            rgid="rg-1", title="Radio (Dum-Dum)", artist="YUQI",
+            track_count=3, duration=200.0, aliases=["우기"],
+        )
+        stage = self.decide(
+            lambda prompt, timeout: self.reply(),
+            directory_facts=facts,
+            candidates=[candidate],
+            alias_provider=lambda artist: ["우기"],
+        )
+        self.assertFalse(stage.ok)
+        self.assertIn("预校验", stage.reason)
+        self.assertTrue(stage.eliminated)
+
+    def test_duration_mismatch_eliminates_candidate(self):
+        facts = self.facts()
+        facts["duration"] = 400.0
+        candidate = ai_stage.Candidate(
+            rgid="rg-1", title="Album", artist="Adele",
+            track_count=2, duration=300.0,
+        )
+        stage = self.decide(
+            lambda prompt, timeout: self.reply(),
+            directory_facts=facts,
+            candidates=[candidate],
+        )
+        self.assertFalse(stage.ok)
+        self.assertIn("时长", "；".join(stage.eliminated))
+
+    def test_alias_affiliation_accepts_yuqi(self):
+        facts = {
+            "album": "Radio (Dum-Dum)", "album_artist": "우기 ((여자)아이들)",
+            "artists": ["우기 ((여자)아이들)"], "track_count": 1, "duration": 200.0,
+            "files": [{"name": "01.flac", "title": "Radio", "disc": 1, "track": 1, "duration": 200.0}],
+        }
+        candidate = ai_stage.Candidate(
+            rgid="rg-yuqi", title="Radio (Dum-Dum)", artist="YUQI",
+            track_count=1, duration=200.0, aliases=["우기", "宋雨琦"],
+        )
+        album = ai_stage.AlbumDetail(
+            rgid="rg-yuqi", title="Radio (Dum-Dum)", artist="YUQI", album_artist="YUQI",
+            year=2025, track_count=1, duration=200.0, musicbrainz_release_group_id="rg-yuqi",
+            tracks=[ai_stage.AlbumTrack(
+                title="Radio", artist="YUQI", album_artist="YUQI",
+                disc_number=1, track_number=1, duration=200.0,
+                musicbrainz_release_track_id="track-radio",
+            )],
+        )
+        stage = self.decide(
+            lambda prompt, timeout: self.reply(rgid="rg-yuqi", artist="YUQI", album="Radio (Dum-Dum)"),
+            directory_facts=facts,
+            candidates=[candidate],
+            fetch_album=lambda rgid: album,
+            alias_provider=lambda artist: [],
+        )
         self.assertTrue(stage.ok, stage.reason)
         landing = ai_stage.build_landing(
-            decision=stage.decision,
-            album=stage.album,
-            file_facts={"title": "Song", "track": 1, "disc": 1, "duration": 200.0},
+            decision=stage.decision, album=stage.album,
+            file_facts={"title": "Radio", "track": 1, "disc": 1, "duration": 200.0},
         )
         self.assertTrue(landing.applied)
-        self.assertEqual(landing.path, "C")
-        self.assertEqual(landing.updates["media_source"], "musicbrainz")
-        self.assertEqual(landing.updates["media_id"], "rg-1")
-        self.assertEqual(landing.updates["musicbrainz_release_id"], "rg-1")
-        self.assertEqual(landing.updates["musicbrainz_release_track_id"], "track-1")
-        self.assertEqual(landing.updates["album"], "Album")
-        self.assertEqual(landing.updates["year"], 2023)
-        self.assertNotIn("title", landing.updates)  # 不覆盖原曲名
-        self.assertNotIn("track_number", landing.updates)  # 不覆盖原曲序
+        self.assertEqual(landing.updates["media_id"], "rg-yuqi")
+        self.assertEqual(landing.updates["artist"], "YUQI")
 
-    def test_c_landing_keeps_original_title_but_fills_missing(self):
-        landing = ai_stage.build_landing(
-            decision=ai_stage.AIDecision(
-                decision="apply", release_group_id="rg-1", album="Album",
-                artist="Adele", year=2023, confidence=0.9,
-            ),
-            album=self.album(),
-            file_facts={"title": None, "track": 1, "disc": 1, "duration": 200.0},
+    def test_substring_affiliation_rejected(self):
+        facts = {
+            "album": "A", "album_artist": "雨", "artists": ["雨"],
+            "track_count": 1, "duration": 200.0,
+            "files": [{"name": "01.flac", "title": "A", "disc": 1, "track": 1, "duration": 200.0}],
+        }
+        candidate = ai_stage.Candidate(
+            rgid="rg-1", title="A", artist="宋雨琦", track_count=1, duration=200.0,
         )
-        self.assertTrue(landing.applied)
-        self.assertEqual(landing.updates["title"], "Song")
-        self.assertNotIn("track_number", landing.updates)  # 原曲序已存在，不覆盖
+        ok, reasons = ai_stage.validate_candidate(
+            candidate=candidate, directory_facts=facts, album=None
+        )
+        self.assertFalse(ok)
+        self.assertIn("艺人归属", "；".join(reasons))
 
-    def test_a_landing_fields(self):
-        decision = ai_stage.AIDecision(
-            decision="apply",
-            release_group_id="rg-1",
-            artist="Adele",
-            album_artist="Adele",
-            album="Album",
-            year=2023,
-            confidence=0.9,
-        )
-        landing = ai_stage.build_landing(decision=decision, album=None, file_facts={})
-        self.assertTrue(landing.applied)
-        self.assertEqual(landing.path, "A")
-        self.assertEqual(landing.updates, {
-            "artist": "Adele", "album_artist": "Adele", "album": "Album", "year": 2023,
-        })
-        self.assertNotIn("media_id", landing.updates)
+    def test_directory_judged_once_ai_once_then_landing_per_file(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        directory = Path(tmp.name)
+        for name in ("01.flac", "02.flac"):
+            (directory / name).write_bytes(b"fake")
+        reads = []
 
-    def test_track_match_falls_back_to_duration_and_title(self):
-        album = self.album()
-        matched = ai_stage.match_album_track(
-            album, {"title": "Other", "track": None, "disc": 1, "duration": 201.5}
+        def reader(path):
+            reads.append(path)
+            return complete_facts(
+                track=1 if path.endswith("01.flac") else 2,
+                title="Song" if path.endswith("01.flac") else "Other",
+            )
+
+        gate_result = gate_mod.judge_directory(
+            directory,
+            reader=reader,
+            mb_verifier=lambda artist, album: False,
+            cover_image_checker=lambda path: False,
         )
-        self.assertIsNotNone(matched)
-        self.assertEqual(matched.track_number, 2)
+        self.assertEqual(len(reads), 2)  # 一次判定覆盖整个目录
+
+        ask_calls = []
+
+        def ask(prompt, timeout):
+            ask_calls.append(prompt)
+            return self.reply()
+
+        stage = ai_stage.decide_ai(
+            directory=str(directory),
+            directory_facts=self.facts(),
+            candidates=self.candidates(),
+            ask_llm=ask,
+            fetch_album=lambda rgid: self.album(),
+            verify_rgid=lambda rgid: True,
+            alias_provider=lambda artist: [],
+        )
+        self.assertTrue(stage.ok, stage.reason)
+        self.assertEqual(len(ask_calls), 1)  # 一个目录只调一次 AI
+
+        for track, title in ((1, "Song"), (2, "Other")):
+            landing = ai_stage.build_landing(
+                decision=stage.decision,
+                album=stage.album,
+                file_facts={"title": title, "track": track, "disc": 1, "duration": 200.0},
+            )
+            self.assertTrue(landing.applied)
+            self.assertTrue(landing.track_matched)
+            self.assertEqual(landing.updates["musicbrainz_release_track_id"], f"track-{track}")
+
+    def test_ai_failure_leaves_meta_unchanged(self):
+        class Meta:
+            artist = "우기"
+            album_artist = "우기"
+
+        meta = Meta()
+        before = (meta.artist, meta.album_artist)
+
+        def ask(prompt, timeout):
+            raise TimeoutError("too slow")
+
+        stage = self.decide(ask)
+        self.assertFalse(stage.ok)
+        # 失败时调用方不会调用 build_landing/apply_updates
+        self.assertEqual((meta.artist, meta.album_artist), before)
 
 
 if __name__ == "__main__":

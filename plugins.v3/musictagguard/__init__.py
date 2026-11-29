@@ -50,8 +50,10 @@ except Exception:  # pragma: no cover - 依赖宿主版本
     NotificationType = None  # type: ignore
 
 from . import ai as ai_stage
+from . import shared_aliases
 from .gate import (
     GateResult,
+    apply_artist_normalization,
     decision_for_gate,
     gate_cache_key,
     judge_directory,
@@ -67,7 +69,7 @@ _PENDING_LIMIT = 64
 _ACTIVE: Optional["MusicTagGuard"] = None
 
 _MB_WS_ROOT = "https://musicbrainz.org/ws/2"
-_MB_USER_AGENT = "MusicTagGuard/0.1.0 ( https://github.com/Lyzd1/MoviePilot-Plugins )"
+_MB_USER_AGENT = "MusicTagGuard/0.2.0 ( https://github.com/Lyzd1/MoviePilot-Plugins )"
 
 
 class MusicTagGuard(_PluginBase):
@@ -79,7 +81,7 @@ class MusicTagGuard(_PluginBase):
         "不合规时调用已配置的 LLM 从 MusicBrainz 候选补齐身份；只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.1.4"
+    plugin_version = "0.2.0"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -96,6 +98,8 @@ class MusicTagGuard(_PluginBase):
         self._ai_timeout = 30.0
         self._min_confidence = 0.75
         self._notify_enabled = True
+        self._normalize_artist = True
+        self._alias_mb_budget = shared_aliases.DEFAULT_MB_BUDGET
 
         self._patch_active = False
         self._entry_logs = 0
@@ -123,6 +127,16 @@ class MusicTagGuard(_PluginBase):
         self._notify_enabled = self._parse_bool(config.get("notify"), True)
         self._ai_timeout = self._parse_float(config.get("ai_timeout_seconds"), 30.0, 3.0, 300.0)
         self._min_confidence = self._parse_float(config.get("min_confidence"), 0.75, 0.0, 1.0)
+        self._normalize_artist = self._parse_bool(config.get("normalize_artist"), True)
+        self._alias_mb_budget = int(
+            self._parse_float(
+                config.get("alias_mb_budget"),
+                shared_aliases.DEFAULT_MB_BUDGET,
+                0,
+                1000,
+            )
+        )
+        self._init_alias_store()
 
         self._state = self._load_state()
         self._gate_cache.clear()
@@ -229,6 +243,44 @@ class MusicTagGuard(_PluginBase):
         except (TypeError, ValueError):
             return default
         return max(low, min(high, number))
+
+    # ------------------------------------------------------------------ #
+    # 共享别名库
+    # ------------------------------------------------------------------ #
+    def _init_alias_store(self) -> None:
+        """配置共享别名库路径与 MB 预算，并做一次旧版 JSON 幂等迁移。"""
+        try:
+            shared_aliases.configure(budget=self._alias_mb_budget)
+        except Exception as error:
+            logger.warning(f"【音乐标签闸门】配置别名库失败：{error}")
+        try:
+            data = None
+            try:
+                # 旧版 MusicLyricsMulti 的插件 data（若已安装/有权读取）
+                from app.db.oper.plugindata import PluginDataOper  # type: ignore
+
+                data = PluginDataOper().get_data("MusicLyricsMulti", "artist_aliases")
+            except Exception:
+                data = None
+            if isinstance(data, dict):
+                imported = shared_aliases.migrate_from_lyrics(data)
+                if imported:
+                    logger.info(f"【音乐标签闸门】已迁移旧版别名库记录 {imported} 条")
+        except Exception as error:
+            logger.debug(f"【音乐标签闸门】别名库迁移跳过：{error}")
+
+    @staticmethod
+    def _alias_lookup(artist: Any) -> Any:
+        """查共享别名库，任何异常都按未命中处理。"""
+        try:
+            return shared_aliases.lookup(artist)
+        except Exception:
+            return None
+
+    def _alias_names_for(self, artist: str) -> List[str]:
+        """供 AI 候选校验补充别名集合。"""
+        record = self._alias_lookup(artist)
+        return list(record.all_names()) if record is not None else []
 
     # ------------------------------------------------------------------ #
     # 补丁安装 / 源码校验
@@ -364,6 +416,8 @@ class MusicTagGuard(_PluginBase):
                 else Path(str(getattr(file_item, "path", ""))).parent
             )
             gate = self._judge_cached(directory)
+            if gate.normalized_artists:
+                self._handle_artist_normalization(directory, gate, meta, info)
             action = decision_for_gate(gate, self._dry_run)
             if action == "pass":
                 if gate.passed:
@@ -548,14 +602,17 @@ class MusicTagGuard(_PluginBase):
                 f"【音乐标签闸门】AI 已修正（{landing.path}，置信度 "
                 f"{landing.confidence:.2f}）：{pending['directory']} → {target}"
             )
+            if landing.evidence:
+                logger.info(f"【音乐标签闸门】AI 别名证据：{landing.evidence}")
             self._notify_dir_once(
                 pending["directory"],
                 "ai_success",
-                f"MusicTagGuard：AI 已修正（{landing.path}）\n{pending['directory']}",
+                f"MusicTagGuard：AI 身份已修正（{landing.path}）\n{pending['directory']}",
                 (
                     f"置信度：{landing.confidence:.2f}\n"
                     f"目标身份：{target}\n"
-                    f"写入字段：{', '.join(sorted(landing.updates))}\n"
+                    + (f"AI 别名证据：{landing.evidence}\n" if landing.evidence else "")
+                    + f"写入字段：{', '.join(sorted(landing.updates))}\n"
                     "仅写入内存 meta/info，未写任何音频文件。"
                 ),
             )
@@ -600,8 +657,56 @@ class MusicTagGuard(_PluginBase):
         lines = [f"目录：{gate.directory}", f"结论：{gate.summary()}"]
         if gate.missing:
             lines.append(f"缺失项：{', '.join(str(item) for item in gate.missing)}")
+        if gate.normalized_artists:
+            lines.append("别名归一化：" + "，".join(
+                f"{src} → {dst}" for src, dst in gate.normalized_artists.items()
+            ))
         lines.append("已先跳过 local_tags，尝试原生专辑识别。")
         return "\n".join(lines)
+
+    def _handle_artist_normalization(
+        self,
+        directory: Path,
+        gate: GateResult,
+        meta: Any,
+        info: Any,
+    ) -> None:
+        """记录别名命中，并在非 dry-run 时把内存 artist/album_artist 改为主名。"""
+        with self._lock:
+            if (str(directory), "alias") in self._notified:
+                return
+        mapping = "，".join(
+            f"{source} → {primary}（{gate.normalization_sources.get(source) or 'shared'}）"
+            for source, primary in gate.normalized_artists.items()
+        )
+        logger.info(f"【音乐标签闸门】别名归一化：{mapping}；目录 {directory}")
+        self._record(directory, "别名", "别名归一化：" + mapping)
+        self._notify_dir_once(
+            directory,
+            "alias",
+            f"MusicTagGuard：别名归一化\n{directory}",
+            (
+                f"别名归一化：{mapping}\n"
+                + (
+                    "已把内存 artist/album_artist 改为主名（normalize_artist=true）。\n"
+                    if self._normalize_artist and not self._dry_run
+                    else "dry-run 或 normalize_artist 关闭，仅记录不改字段。\n"
+                )
+                + "仅写入内存 meta/info，未写任何音频文件。"
+            ),
+        )
+        if self._normalize_artist and not self._dry_run:
+            fields = {
+                "artist": getattr(meta, "artist", None) or getattr(info, "artist", None),
+                "album_artist": getattr(meta, "album_artist", None)
+                or getattr(info, "album_artist", None),
+            }
+            updates = apply_artist_normalization(fields, gate.normalized_artists)
+            if updates:
+                ai_stage.apply_updates(meta, info, updates)
+                logger.info(
+                    f"【音乐标签闸门】已改写内存艺人字段：{updates}；目录 {directory}"
+                )
 
     # ------------------------------------------------------------------ #
     # AI 阶段
@@ -629,7 +734,10 @@ class MusicTagGuard(_PluginBase):
                 verify_rgid=self._verify_rgid,
                 timeout=self._ai_timeout,
                 min_confidence=self._min_confidence,
+                alias_provider=self._alias_names_for,
             )
+            for item in stage.eliminated:
+                logger.info(f"【音乐标签闸门】候选淘汰：{item}")
             with self._lock:
                 if len(self._ai_cache) >= _GATE_CACHE_LIMIT:
                     self._ai_cache.clear()
@@ -648,10 +756,17 @@ class MusicTagGuard(_PluginBase):
 
     @staticmethod
     def _directory_facts(gate: GateResult) -> Dict[str, Any]:
-        """构造给 LLM 的目录事实。"""
+        """构造给 LLM 的目录事实（含全部标签艺人，供候选归属校验）。"""
+        artists: List[str] = []
+        for item in gate.files:
+            for artist in ([item.album_artist] if item.album_artist else []) + list(item.artists):
+                text = (artist or "").strip()
+                if text and text not in artists:
+                    artists.append(text)
         return {
             "album": gate.album,
             "album_artist": gate.album_artist,
+            "artists": artists,
             "year": gate.tag_year or gate.directory_year,
             "track_count": gate.track_count,
             "duration": round(gate.total_duration, 1),
@@ -682,58 +797,111 @@ class MusicTagGuard(_PluginBase):
         return {}
 
     def _collect_candidates(self, gate: GateResult) -> List[ai_stage.Candidate]:
-        """优先 MediaChain().search_music，失败则只用 MusicBrainz WS。"""
-        artist = gate.album_artist or next(
-            (item for item in gate.compliant_artists if "（" not in item), ""
-        )
-        album = gate.album or ""
-        query = f"{artist} {album}".strip()
-        candidates: List[ai_stage.Candidate] = []
-        if query:
-            try:
-                from app.chain.media import MediaChain  # type: ignore
-                from app.schemas.types import MUSIC_ENTITY_ALBUM  # type: ignore
+        """
+        收集候选（合并去重，最多 8 个）：
 
-                infos = MediaChain().search_music(
-                    query, limit=5, music_types={MUSIC_ENTITY_ALBUM}
-                )
-                for item in infos or []:
-                    rgid = (
-                        getattr(item, "musicbrainz_release_group_id", None)
-                        or getattr(item, "media_id", None)
-                    )
-                    if not rgid:
-                        continue
-                    artists = getattr(item, "artists", None) or []
-                    candidates.append(ai_stage.Candidate(
-                        rgid=str(rgid),
-                        title=getattr(item, "album", None) or getattr(item, "title", None),
-                        artist=getattr(item, "artist", None) or (artists[0] if artists else None),
-                        year=getattr(item, "year", None),
-                        track_count=getattr(item, "total_tracks", None),
-                        duration=getattr(item, "duration", None),
-                        source="MediaChain",
-                    ))
-            except Exception as error:
-                logger.warning(
-                    f"【音乐标签闸门】MediaChain 搜索失败，改用 MusicBrainz WS"
-                    f"（{error.__class__.__name__}）：{error}"
-                )
-        if not candidates and artist and album:
-            candidates = self._mb_ws_candidates(artist, album)
+        1. 只用专辑名调 MediaChain().search_music；
+        2. 单曲目录再用曲名调一次；
+        3. MusicBrainz WS ``releasegroup:"<album>"`` 补充；
+        4. 绝不把可疑韩文/假名艺人拼进查询词。
+        """
+        album = (gate.album or "").strip()
+        title = ""
+        if gate.track_count == 1 and gate.files:
+            title = (gate.files[0].title or "").strip()
+
+        queries = ai_stage.search_queries(
+            album, title, is_single=gate.track_count == 1
+        )
+
+        candidates: List[ai_stage.Candidate] = []
+        seen: set = set()
+
+        def add(item: ai_stage.Candidate) -> None:
+            key = item.rgid or f"{item.title}|{item.artist}"
+            if key in seen:
+                return
+            seen.add(key)
+            candidates.append(item)
+
+        for query in queries:
+            for item in self._search_music_candidates(query):
+                add(item)
+        if album:
+            for item in self._mb_ws_releasegroup_candidates(album):
+                add(item)
+
+        # 补齐候选艺人别名：优先共享库，供 AI 归属校验与 prompt 证据
+        for item in candidates:
+            if item.aliases or not item.artist:
+                continue
+            record = self._alias_lookup(item.artist)
+            if record is not None:
+                item.aliases = list(record.aliases)[:8]
+
         logger.info(
             f"【音乐标签闸门】AI 候选 {len(candidates)} 个："
-            f"{', '.join(item.rgid for item in candidates[:5])}"
+            f"{', '.join(item.rgid for item in candidates[:8])}"
         )
-        return candidates[:5]
+        return candidates[:8]
 
-    def _mb_ws_candidates(self, artist: str, album: str) -> List[ai_stage.Candidate]:
-        """直接查询 MusicBrainz Web Service 的 release-group。"""
-        query = f'artist:"{artist}" AND releasegroup:"{album}"'
+    @staticmethod
+    def _search_music_candidates(query: str) -> List[ai_stage.Candidate]:
+        """用 MediaChain().search_music 按单个查询词检索候选。"""
+        if not query:
+            return []
+        candidates: List[ai_stage.Candidate] = []
+        try:
+            from app.chain.media import MediaChain  # type: ignore
+            from app.schemas.types import MUSIC_ENTITY_ALBUM  # type: ignore
+
+            infos = MediaChain().search_music(
+                query, limit=5, music_types={MUSIC_ENTITY_ALBUM}
+            )
+            for item in infos or []:
+                rgid = (
+                    getattr(item, "musicbrainz_release_group_id", None)
+                    or getattr(item, "media_id", None)
+                )
+                if not rgid:
+                    continue
+                artists = getattr(item, "artists", None) or []
+                artist = getattr(item, "artist", None) or (artists[0] if artists else None)
+                candidate = ai_stage.Candidate(
+                    rgid=str(rgid),
+                    title=getattr(item, "album", None) or getattr(item, "title", None),
+                    artist=artist,
+                    year=getattr(item, "year", None),
+                    track_count=getattr(item, "total_tracks", None),
+                    duration=getattr(item, "duration", None),
+                    source="MediaChain",
+                    aliases=list(getattr(item, "artist_aliases", None) or [])[:8],
+                )
+                if artist and not candidate.aliases:
+                    try:
+                        record = shared_aliases.lookup(artist)
+                    except Exception:
+                        record = None
+                    if record is not None:
+                        candidate.aliases = list(record.aliases)[:8]
+                candidates.append(candidate)
+        except Exception as error:
+            logger.warning(
+                f"【音乐标签闸门】MediaChain 搜索失败，改用 MusicBrainz WS"
+                f"（{error.__class__.__name__}）：{error}"
+            )
+        return candidates
+
+    def _mb_ws_releasegroup_candidates(self, album: str) -> List[ai_stage.Candidate]:
+        """MusicBrainz WS release-group 查询（只用专辑名，不拼艺人）。"""
+        if not album:
+            return []
+        escaped = album.replace("\\", "\\\\").replace('"', '\\"')
+        query = f'releasegroup:"{escaped}"'
         url = f"{_MB_WS_ROOT}/release-group?" + urllib.parse.urlencode({
             "query": query,
             "fmt": "json",
-            "limit": "5",
+            "limit": "8",
         })
         candidates: List[ai_stage.Candidate] = []
         try:
@@ -746,11 +914,13 @@ class MusicTagGuard(_PluginBase):
                     continue
                 credits = group.get("artist-credit") or []
                 credit_artist = None
+                credit_id = None
                 if credits and isinstance(credits[0], dict):
                     credit_artist = (
                         credits[0].get("name")
                         or (credits[0].get("artist") or {}).get("name")
                     )
+                    credit_id = (credits[0].get("artist") or {}).get("id")
                 track_count = None
                 releases = group.get("releases") or []
                 if releases and isinstance(releases[0], dict):
@@ -759,14 +929,24 @@ class MusicTagGuard(_PluginBase):
                 match = re.match(r"(\d{4})", str(group.get("first-release-date") or ""))
                 if match:
                     year = int(match.group(1))
-                candidates.append(ai_stage.Candidate(
+                candidate = ai_stage.Candidate(
                     rgid=str(rgid),
                     title=group.get("title"),
                     artist=credit_artist,
                     year=year,
                     track_count=track_count,
                     source="MusicBrainzWS",
-                ))
+                )
+                if credit_artist:
+                    record = self._alias_lookup(credit_artist)
+                    if record is None and credit_id:
+                        try:
+                            record = shared_aliases.lookup(credit_id)
+                        except Exception:
+                            record = None
+                    if record is not None:
+                        candidate.aliases = list(record.aliases)[:8]
+                candidates.append(candidate)
         except Exception as error:
             logger.warning(
                 f"【音乐标签闸门】MusicBrainz WS 搜索失败"
@@ -897,6 +1077,8 @@ class MusicTagGuard(_PluginBase):
                 self._state["ai_success"] = int(self._state.get("ai_success", 0)) + 1
             elif action == "AI失败":
                 self._state["ai_failed"] = int(self._state.get("ai_failed", 0)) + 1
+            elif action == "别名":
+                self._state["alias_hits"] = int(self._state.get("alias_hits", 0)) + 1
             recent = self._state.get("recent")
             if not isinstance(recent, list):
                 recent = []
@@ -941,6 +1123,7 @@ class MusicTagGuard(_PluginBase):
             "block_count": 0,
             "ai_success": 0,
             "ai_failed": 0,
+            "alias_hits": 0,
             "fingerprint_state": "unknown",
             "fingerprint_notified": "",
             "checked_at": "",
@@ -1024,8 +1207,10 @@ class MusicTagGuard(_PluginBase):
                         "style": "white-space: pre-line;",
                         "text": (
                             "在「没有 MusicBrainz 身份、准备使用本地标签整理」时加一道准入闸门："
-                            "校验封面、逐曲元数据与艺人脚本；不通过时先让原生专辑识别尝试，"
-                            "仍无身份则调用 MP 已配置的 LLM 从 MusicBrainz 候选补齐身份。\n"
+                            "校验封面、逐曲元数据与艺人脚本；可疑跨语言艺名先查共享别名库/MB，"
+                            "解析到主名即视为合规（如 우기 → YUQI）；仍不通过则让原生识别尝试，"
+                            "再调用 MP 已配置的 LLM 从 MusicBrainz 候选补齐身份。\n"
+                            "• 共享别名库：/config/music_artist_aliases.db（SQLite，与多源歌词共用）。\n"
                             "• 只写入内存 meta/info，不修改、不移动、不删除任何音频文件。\n"
                             "• AI 超时/异常/校验不通过一律放行，执行原始 local_tags，不做任何修改。\n"
                             "• dry_run 默认开启：只判定和记录，不改变整理结果。\n"
@@ -1040,6 +1225,17 @@ class MusicTagGuard(_PluginBase):
         rows.append(switch("ai_enabled", "启用 AI 阶段", "闸门不通过且原生识别无身份时调用 LLM"))
         rows.append(number("ai_timeout_seconds", "AI 超时（秒）", "超时直接放行", "1"))
         rows.append(number("min_confidence", "最低置信度", "低于该值视为 AI 失败并放行", "0.05"))
+        rows.append(switch(
+            "normalize_artist",
+            "别名归一化改写艺人",
+            "可疑艺人解析到主名时，把内存 artist/album_artist 改为主名（默认开）",
+        ))
+        rows.append(number(
+            "alias_mb_budget",
+            "MusicBrainz 每小时预算",
+            "跨进程共享计数；用尽后只查本地别名库（默认 30）",
+            "1",
+        ))
         rows.append(switch("notify", "发送通知", "按目录聚合，每类事件最多一条"))
         defaults = {
             "enabled": False,
@@ -1047,6 +1243,8 @@ class MusicTagGuard(_PluginBase):
             "ai_enabled": True,
             "ai_timeout_seconds": 30,
             "min_confidence": 0.75,
+            "normalize_artist": True,
+            "alias_mb_budget": shared_aliases.DEFAULT_MB_BUDGET,
             "notify": True,
         }
         return [{"component": "VForm", "content": rows}], defaults
@@ -1067,6 +1265,7 @@ class MusicTagGuard(_PluginBase):
         stats = [
             ("放行", state.get("pass_count", 0)),
             ("拦截", state.get("block_count", 0)),
+            ("别名命中", state.get("alias_hits", 0)),
             ("AI 成功", state.get("ai_success", 0)),
             ("AI 失败", state.get("ai_failed", 0)),
         ]
@@ -1075,7 +1274,7 @@ class MusicTagGuard(_PluginBase):
             "content": [
                 {
                     "component": "VCol",
-                    "props": {"cols": 6, "md": 3},
+                    "props": {"cols": 6, "md": 2},
                     "content": [{
                         "component": "VCard",
                         "props": {"variant": "tonal"},
@@ -1107,6 +1306,8 @@ class MusicTagGuard(_PluginBase):
                     {"component": "div", "text": f"源码指纹：{fingerprint_text}"},
                     {"component": "div", "text": f"dry-run：{'是' if getattr(self, '_dry_run', True) else '否'}"},
                     {"component": "div", "text": f"AI：{'启用' if getattr(self, '_ai_enabled', True) else '关闭'}（超时 {getattr(self, '_ai_timeout', 30):g}s，置信度 ≥ {getattr(self, '_min_confidence', 0.75):g}）"},
+                    {"component": "div", "text": f"别名归一化：{'开' if getattr(self, '_normalize_artist', True) else '关'}；MB 预算：{getattr(self, '_alias_mb_budget', 30)} 次/小时"},
+                    {"component": "div", "text": f"别名库：{shared_aliases.db_path()}"},
                     {"component": "div", "text": f"最近检查：{state.get('checked_at') or '暂无'}"},
                 ],
             }],
