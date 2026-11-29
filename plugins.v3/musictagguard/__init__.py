@@ -78,7 +78,7 @@ class MusicTagGuard(_PluginBase):
         "不合规时调用已配置的 LLM 从 MusicBrainz 候选补齐身份；只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.1.1"
+    plugin_version = "0.1.2"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -97,6 +97,7 @@ class MusicTagGuard(_PluginBase):
         self._notify_enabled = True
 
         self._patch_active = False
+        self._entry_logs = 0
         self._fingerprint_state = "unknown"
         self._fingerprint_detail = ""
 
@@ -127,6 +128,7 @@ class MusicTagGuard(_PluginBase):
         self._pending.clear()
         self._notified.clear()
         self._patch_active = False
+        self._entry_logs = 0
 
         global _ACTIVE
         if not self._enabled:
@@ -280,6 +282,17 @@ class MusicTagGuard(_PluginBase):
         """先执行原生逻辑，仅在即将返回 local_tags 时做目录判定。"""
         local_ctx = orig(*args, **kwargs)  # 原生异常照常抛出，保持宿主语义
         try:
+            # 诊断入口：确认该整理是否真的经过标签分支（每进程限量，避免刷屏）。
+            if self._entry_logs < 200:
+                self._entry_logs += 1
+                _fi, _fp, _fm = self._unpack_local_args(args, kwargs)
+                logger.info(
+                    "【音乐标签闸门】local 入口：%s media_id=%s status=%s",
+                    Path(str(_fp or getattr(_fi, "path", ""))).name,
+                    getattr(_fm, "media_id", None),
+                    ((getattr(local_ctx[1], "raw_data", None) or {}).get("recognition") or {}).get("status")
+                    if local_ctx else "none",
+                )
             if not self._enabled or local_ctx is None:
                 return local_ctx
             file_item, file_path, file_meta = self._unpack_local_args(args, kwargs)
