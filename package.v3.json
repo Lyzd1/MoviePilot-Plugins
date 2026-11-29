@@ -223,11 +223,12 @@
     "name": "音乐标签闸门",
     "description": "音乐整理走本地标签前加一道准入闸门：封面/元数据/艺人合规校验，不合规时调用已配置的 LLM 从 MusicBrainz 候选补齐身份；只改内存，不写源文件",
     "labels": "音乐",
-    "version": "0.1.2",
+    "version": "0.1.3",
     "author": "Lyzd1",
     "level": 1,
     "release": true,
     "history": {
+      "v0.1.3": "兼容宿主旧模块命名空间：同步补丁到 filter 等模块引用的 resolve_music_batch_file_context.__globals__，修复补丁显示已启用但实际未拦截",
       "v0.1.2": "增加 local 分支入口诊断日志（限量 200 行/进程），用于确认整理是否真的经过标签路径",
       "v0.1.1": "修复插件 reload 后包装函数仍读取旧模块 _ACTIVE、导致闸门静默失效的问题（改为从宿主模块读取当前实例）"
     }

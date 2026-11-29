@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import sys
 import inspect
 import json
 import os
@@ -78,7 +79,7 @@ class MusicTagGuard(_PluginBase):
         "不合规时调用已配置的 LLM 从 MusicBrainz 候选补齐身份；只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.1.2"
+    plugin_version = "0.1.3"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -253,6 +254,25 @@ class MusicTagGuard(_PluginBase):
         music_module._local_music_context = local_wrapper
         music_module._recognize_music_batch_file = recognize_wrapper
         music_module._musictagguard_installed = True
+
+        # 兼容宿主已绑定到旧模块对象的函数：filter 等模块在导入时保存了
+        # resolve_music_batch_file_context 的函数对象，其 __globals__ 可能属于
+        # 另一个 music 模块实例；只改 sys.modules 里那个会漏掉真实执行路径。
+        patched_globals = 0
+        for module in list(sys.modules.values()):
+            bound = getattr(module, "resolve_music_batch_file_context", None)
+            globals_dict = getattr(bound, "__globals__", None)
+            if not isinstance(globals_dict, dict):
+                continue
+            if "_local_music_context" not in globals_dict:
+                continue
+            if globals_dict.get("_local_music_context") is local_wrapper:
+                continue
+            globals_dict["_local_music_context"] = local_wrapper
+            globals_dict["_recognize_music_batch_file"] = recognize_wrapper
+            patched_globals += 1
+        if patched_globals:
+            logger.info(f"【音乐标签闸门】已同步补丁到 {patched_globals} 个旧模块命名空间")
         return True
 
     def _notify_fingerprint_mismatch(
