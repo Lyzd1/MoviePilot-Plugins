@@ -213,5 +213,17 @@
             "v1.0.1": "修正事件订阅：音乐音轨在宿主里属于「主要媒体文件」，实际触发的是 TransferComplete 而不是 AudioTransferComplete，改为两个事件都订阅（共用同一处理入口）",
             "v1.0.2": "事件入口增加 INFO 级诊断日志（收到事件 / 无可处理路径 / 非本地存储），便于确认宿主事件是否到达插件"
         }
+    },
+    "MusicTagGuard": {
+        "name": "音乐标签闸门",
+        "description": "音乐整理走本地标签前加一道准入闸门：封面/元数据/艺人合规校验，不合规时调用已配置的 LLM 从 MusicBrainz 候选补齐身份；只改内存，不写源文件",
+        "labels": "音乐",
+        "version": "0.1.0",
+        "author": "Lyzd1",
+        "level": 1,
+        "release": true,
+        "history": {
+            "v0.1.0": "首个版本：monkeypatch 宿主 _local_music_context（源码指纹校验）；目录级封面/元数据/艺人脚本判定；不通过时跳过 local_tags 让原生专辑识别先跑，仍无身份则调用 MP 已配置 LLM 从 MusicBrainz 候选选择身份；C 路径写 MB 身份与曲目、A 路径只写专辑级字段；AI 超时/异常/低置信一律放行且不做修改；默认 dry-run；只写内存，不写任何音频文件"
+        }
     }
 }

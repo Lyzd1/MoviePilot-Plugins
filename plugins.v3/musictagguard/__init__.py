@@ -1,0 +1,1096 @@
+# -*- coding: utf-8 -*-
+"""
+MusicTagGuard —— MoviePilot 音乐整理「无 MusicBrainz 身份」准入闸门。
+
+思路
+====
+宿主在音乐整理时，若文件没有 MusicBrainz 身份、但本地标签「看起来可用」，
+会直接走 ``_local_music_context`` 的 ``local_tags`` 快速通道。本插件在不改
+宿主任何文件的前提下 monkeypatch 该函数：
+
+1. 先照常执行原生逻辑，仅在「即将返回 local_tags 结果」时接管；
+2. 对当前文件所在目录（不递归）做封面 / 元数据 / 艺人合规判定；
+3. 不通过时返回 ``None``，让宿主原生的专辑目录识别先跑一次；
+4. 原生识别仍没有身份，再调用 MP 已配置的 LLM 从 MusicBrainz 候选里选身份，
+   只写入内存 meta/info（``media_source=musicbrainz``），**不写任何音频文件**；
+5. AI 超时、异常、输出不可解析、校验不通过 → 一律放行并执行原始 local_tags，
+   不做任何修改。
+
+安全边界
+========
+- 只在源码指纹与 ``source.sha256`` 完全一致时打补丁，否则禁用并通知一次；
+- 所有 import / 属性缺失 / 网络 / LLM 异常都被捕获，绝不让 MP 崩溃；
+- dry_run 默认开启：只判定和记录，完全不影响整理结果；
+- 不修改、不移动、不删除任何源文件。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import functools
+import inspect
+import json
+import os
+import queue
+import re
+import threading
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from app.sdk.logging import logger  # type: ignore
+from app.sdk.plugin import _PluginBase  # type: ignore
+
+try:  # 宿主通知类型；导入失败时通知降级为无 mtype
+    from app.schemas.types import NotificationType  # type: ignore
+except Exception:  # pragma: no cover - 依赖宿主版本
+    NotificationType = None  # type: ignore
+
+from . import ai as ai_stage
+from .gate import (
+    GateResult,
+    decision_for_gate,
+    gate_cache_key,
+    judge_directory,
+    now_text,
+)
+from .fingerprint import load_expected, verify_fingerprints
+
+_RECENT_LIMIT = 20
+_GATE_CACHE_LIMIT = 256
+_PENDING_LIMIT = 64
+
+# 当前生效的插件实例；补丁闭包通过它找到最新实例，避免插件重载后持有旧 self。
+_ACTIVE: Optional["MusicTagGuard"] = None
+
+_MB_WS_ROOT = "https://musicbrainz.org/ws/2"
+_MB_USER_AGENT = "MusicTagGuard/0.1.0 ( https://github.com/Lyzd1/MoviePilot-Plugins )"
+
+
+class MusicTagGuard(_PluginBase):
+    """音乐整理准入闸门：本地标签判定 + LLM 身份补齐（只改内存）。"""
+
+    plugin_name = "音乐标签闸门"
+    plugin_desc = (
+        "音乐整理走本地标签前加一道准入闸门：封面/元数据/艺人合规校验，"
+        "不合规时调用已配置的 LLM 从 MusicBrainz 候选补齐身份；只改内存，不写源文件"
+    )
+    plugin_icon = "Moviepilot_A.png"
+    plugin_version = "0.1.0"
+    plugin_author = "Lyzd1"
+    author_url = "https://github.com/Lyzd1"
+    plugin_config_prefix = "musictagguard_"
+    plugin_order = 28
+    auth_level = 1
+    plugin_label = "音乐"
+
+    def __init__(self) -> None:
+        """初始化配置与运行态，不触碰宿主。"""
+        super().__init__()
+        self._enabled = False
+        self._dry_run = True
+        self._ai_enabled = True
+        self._ai_timeout = 30.0
+        self._min_confidence = 0.75
+        self._notify_enabled = True
+
+        self._patch_active = False
+        self._fingerprint_state = "unknown"
+        self._fingerprint_detail = ""
+
+        self._lock = threading.Lock()
+        self._state: Dict[str, Any] = self._empty_state()
+
+        self._gate_cache: Dict[str, GateResult] = {}
+        self._ai_cache: Dict[str, ai_stage.AIStageResult] = {}
+        self._pending: Dict[Any, Dict[str, Any]] = {}
+        self._notified: set = set()
+
+    # ------------------------------------------------------------------ #
+    # 生命周期 / 配置
+    # ------------------------------------------------------------------ #
+    def init_plugin(self, config: Optional[Dict[str, Any]] = None) -> None:
+        """读取配置、恢复状态，并在源码指纹匹配时安装补丁。"""
+        config = config or {}
+        self._enabled = self._parse_bool(config.get("enabled"), False)
+        self._dry_run = self._parse_bool(config.get("dry_run"), True)
+        self._ai_enabled = self._parse_bool(config.get("ai_enabled"), True)
+        self._notify_enabled = self._parse_bool(config.get("notify"), True)
+        self._ai_timeout = self._parse_float(config.get("ai_timeout_seconds"), 30.0, 3.0, 300.0)
+        self._min_confidence = self._parse_float(config.get("min_confidence"), 0.75, 0.0, 1.0)
+
+        self._state = self._load_state()
+        self._gate_cache.clear()
+        self._ai_cache.clear()
+        self._pending.clear()
+        self._notified.clear()
+        self._patch_active = False
+
+        global _ACTIVE
+        if not self._enabled:
+            if _ACTIVE is self:
+                _ACTIVE = None
+            logger.info("【音乐标签闸门】插件未启用，闸门不生效")
+            return
+
+        try:
+            if self._install_patch():
+                _ACTIVE = self
+                self._patch_active = True
+                logger.info("【音乐标签闸门】闸门已启用 (源码指纹匹配)")
+            else:
+                if _ACTIVE is self:
+                    _ACTIVE = None
+                logger.warning("【音乐标签闸门】源码指纹不匹配，闸门未启用")
+        except Exception as error:  # 任何失败都不得影响 MP 启动
+            if _ACTIVE is self:
+                _ACTIVE = None
+            self._patch_active = False
+            self._fingerprint_state = "error"
+            self._fingerprint_detail = f"{error.__class__.__name__}: {error}"
+            logger.warning(f"【音乐标签闸门】安装补丁失败，闸门未启用：{error}")
+            self._notify_once(
+                "error",
+                "MusicTagGuard：闸门未启用",
+                f"安装补丁失败（{type(error).__name__}: {error}），已保持 MP 原生行为。",
+            )
+
+        self._persist_state()
+
+    def get_state(self) -> bool:
+        """返回插件总开关。"""
+        return self._enabled
+
+    def stop_service(self) -> None:
+        """插件停用时让补丁直接透传原生逻辑。"""
+        global _ACTIVE
+        if _ACTIVE is self:
+            _ACTIVE = None
+        self._patch_active = False
+        self._pending.clear()
+
+    @staticmethod
+    def _parse_bool(value: Any, default: bool) -> bool:
+        """宽松解析布尔配置。"""
+        if value is None:
+            return default
+        if isinstance(value, str):
+            return value.strip().lower() not in ("", "false", "0", "no", "off")
+        return bool(value)
+
+    @staticmethod
+    def _parse_float(value: Any, default: float, low: float, high: float) -> float:
+        """解析并夹取数值配置。"""
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return default
+        return max(low, min(high, number))
+
+    # ------------------------------------------------------------------ #
+    # 补丁安装 / 源码校验
+    # ------------------------------------------------------------------ #
+    def _install_patch(self) -> bool:
+        """校验源码指纹，一致则安装 monkeypatch。"""
+        from app.chain.transfer import music as music_module  # type: ignore
+
+        expected = load_expected(Path(__file__).with_name("source.sha256"))
+
+        # 已安装过补丁时，校验必须针对原生函数，而不是包装函数。
+        orig_local = getattr(music_module, "_musictagguard_orig_local", None)
+        orig_recognize = getattr(music_module, "_musictagguard_orig_recognize", None)
+        if orig_local is None:
+            orig_local = music_module._local_music_context
+        if orig_recognize is None:
+            orig_recognize = music_module._recognize_music_batch_file
+
+        def get_source(name: str) -> str:
+            target = orig_local if name == "_local_music_context" else orig_recognize
+            return inspect.getsource(target)
+
+        ok, actual, detail = verify_fingerprints(expected, get_source)
+        self._fingerprint_state = "matched" if ok else "mismatch"
+        self._fingerprint_detail = detail
+        if not ok:
+            logger.warning(f"【音乐标签闸门】源码指纹校验失败：{detail}")
+            self._notify_fingerprint_mismatch(detail, actual, expected)
+            return False
+
+        if getattr(music_module, "_musictagguard_installed", False):
+            return True
+
+        @functools.wraps(orig_local)
+        def local_wrapper(*args: Any, **kwargs: Any) -> Any:
+            plugin = _ACTIVE
+            if plugin is None:
+                return orig_local(*args, **kwargs)
+            return plugin._patched_local(orig_local, *args, **kwargs)
+
+        @functools.wraps(orig_recognize)
+        def recognize_wrapper(*args: Any, **kwargs: Any) -> Any:
+            plugin = _ACTIVE
+            if plugin is None:
+                return orig_recognize(*args, **kwargs)
+            return plugin._patched_recognize(orig_recognize, *args, **kwargs)
+
+        # 标记避免重复包装；同时保存原生函数供下次校验使用。
+        music_module._musictagguard_orig_local = orig_local
+        music_module._musictagguard_orig_recognize = orig_recognize
+        music_module._local_music_context = local_wrapper
+        music_module._recognize_music_batch_file = recognize_wrapper
+        music_module._musictagguard_installed = True
+        return True
+
+    def _notify_fingerprint_mismatch(
+        self,
+        detail: str,
+        actual: Dict[str, str],
+        expected: Dict[str, str],
+    ) -> None:
+        """只在指纹变化时通知一次。"""
+        signature = json.dumps(
+            {"actual": actual, "expected": expected}, sort_keys=True
+        )
+        if self._state.get("fingerprint_notified") == signature:
+            return
+        sent = self._notify(
+            "MusicTagGuard：MP 源码已变化，闸门未启用",
+            f"{detail}\n\n已保持 MP 原生行为，未做任何修改。",
+        )
+        if sent:
+            self._state["fingerprint_notified"] = signature
+            self._persist_state()
+
+    # ------------------------------------------------------------------ #
+    # 补丁入口一：local_tags 快捷通道
+    # ------------------------------------------------------------------ #
+    def _patched_local(self, orig: Any, *args: Any, **kwargs: Any) -> Any:
+        """先执行原生逻辑，仅在即将返回 local_tags 时做目录判定。"""
+        local_ctx = orig(*args, **kwargs)  # 原生异常照常抛出，保持宿主语义
+        try:
+            if not self._enabled or local_ctx is None:
+                return local_ctx
+            file_item, file_path, file_meta = self._unpack_local_args(args, kwargs)
+            if file_path is None:
+                file_path = getattr(file_item, "path", None)
+            meta, info = local_ctx
+            recognition = (getattr(info, "raw_data", None) or {}).get("recognition") or {}
+            if recognition.get("status") != "local_tags":
+                return local_ctx
+            if self._has_mb_identity(meta) or self._has_mb_identity(info):
+                return local_ctx
+
+            directory = (
+                Path(str(file_path)).parent
+                if file_path
+                else Path(str(getattr(file_item, "path", ""))).parent
+            )
+            gate = self._judge_cached(directory)
+            action = decision_for_gate(gate, self._dry_run)
+            if action == "pass":
+                if gate.passed:
+                    self._record(directory, "放行", gate.summary())
+                else:
+                    self._record(directory, "拦截", "dry-run，仅记录：" + gate.summary())
+                    self._notify_dir_once(
+                        directory,
+                        "dryrun",
+                        f"MusicTagGuard：闸门不通过（dry-run，仅记录）\n{gate.directory}",
+                        self._gate_notice_text(gate),
+                    )
+                return local_ctx
+
+            self._record(directory, "拦截", gate.summary())
+            self._notify_dir_once(
+                directory,
+                "blocked",
+                f"MusicTagGuard：闸门不通过，已尝试识别/AI\n{gate.directory}",
+                self._gate_notice_text(gate),
+            )
+            # 让原生专辑目录匹配跑一次：返回 None
+            self._remember_pending(file_item, file_path, directory, gate, local_ctx, file_meta)
+            return None
+        except Exception as error:  # 补丁自身绝不改变宿主行为
+            logger.warning(
+                f"【音乐标签闸门】local 判定异常，按原生结果放行"
+                f"（{error.__class__.__name__}）：{error}"
+            )
+            return local_ctx
+
+    @staticmethod
+    def _unpack_local_args(args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Tuple[Any, Any, Any]:
+        """兼容位置/关键字调用，取出 file_item、file_path、file_meta。"""
+        file_item = args[1] if len(args) > 1 else kwargs.get("file_item")
+        file_path = args[2] if len(args) > 2 else kwargs.get("file_path")
+        file_meta = args[4] if len(args) > 4 else kwargs.get("file_meta")
+        return file_item, file_path, file_meta
+
+    @staticmethod
+    def _detect_move_mode(args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> bool:
+        """
+        尽力检测本次整理是否为 move 模式。
+
+        宿主未把 transfer_type 传进音乐识别函数，这里先看对象属性，再沿调用栈
+        读取近几层局部变量（只读，失败即视为未知）。检测不到时不发警告。
+        """
+        owner = args[0] if args else kwargs.get("owner")
+        file_item = args[1] if len(args) > 1 else kwargs.get("file_item")
+        names = ("transfer_type", "requested_transfer_type", "resolved_transfer_type", "mode")
+        for target in (file_item, owner):
+            for name in names:
+                try:
+                    if str(getattr(target, name, "") or "").casefold() == "move":
+                        return True
+                except Exception:
+                    continue
+        frame = None
+        try:
+            frame = inspect.currentframe()
+            for _ in range(8):
+                frame = frame.f_back if frame is not None else None
+                if frame is None:
+                    break
+                for name in names:
+                    value = frame.f_locals.get(name)
+                    if str(value or "").casefold() == "move":
+                        return True
+        except Exception:
+            return False
+        finally:
+            del frame
+        return False
+
+    @staticmethod
+    def _file_key(owner: Any, file_item: Any) -> Any:
+        """取宿主文件键；失败时退回路径。"""
+        try:
+            key = owner._get_file_key(file_item)
+            if key is not None:
+                return key
+        except Exception:
+            pass
+        return str(getattr(file_item, "path", "") or id(file_item))
+
+    @staticmethod
+    def _has_mb_identity(obj: Any) -> bool:
+        """判断内存对象是否已有 MusicBrainz 身份。"""
+        if obj is None:
+            return False
+        for name in ("media_id", "musicbrainz_release_id", "musicbrainz_release_group_id"):
+            if getattr(obj, name, None):
+                return True
+        return str(getattr(obj, "media_source", "") or "").casefold() == "musicbrainz"
+
+    def _remember_pending(
+        self,
+        file_item: Any,
+        file_path: Any,
+        directory: Path,
+        gate: GateResult,
+        local_ctx: Any,
+        file_meta: Any,
+    ) -> None:
+        """记录「已跳过 local_tags」，供原生识别后的 AI 阶段取用。"""
+        with self._lock:
+            if len(self._pending) >= _PENDING_LIMIT:
+                self._pending.clear()
+            self._pending[(threading.get_ident(), id(file_item))] = {
+                "directory": directory,
+                "gate": gate,
+                "local_ctx": local_ctx,
+                "file_meta": file_meta,
+                "file_path": file_path,
+                "created": time.time(),
+            }
+
+    def _take_pending(self, file_item: Any) -> Optional[Dict[str, Any]]:
+        """取出并清除当前文件的 pending 记录。"""
+        with self._lock:
+            return self._pending.pop((threading.get_ident(), id(file_item)), None)
+
+    # ------------------------------------------------------------------ #
+    # 补丁入口二：原生识别之后
+    # ------------------------------------------------------------------ #
+    def _patched_recognize(self, orig: Any, *args: Any, **kwargs: Any) -> Any:
+        """原生识别后再决定：已获身份则保留；仍无身份则进入 AI 阶段。"""
+        result = orig(*args, **kwargs)
+        pending: Optional[Dict[str, Any]] = None
+        try:
+            file_item = args[1] if len(args) > 1 else kwargs.get("file_item")
+            pending = self._take_pending(file_item)
+            if pending is None:
+                return result
+            meta, info = result if isinstance(result, tuple) and len(result) == 2 else (None, None)
+            if self._has_mb_identity(meta) or self._has_mb_identity(info):
+                logger.info(
+                    f"【音乐标签闸门】原生识别已获得身份，保留："
+                    f"{Path(str(pending['file_path'])).name}"
+                )
+                return result
+            if not self._ai_enabled:
+                self._record(pending["directory"], "AI失败", "AI 未启用，已放行")
+                self._notify_dir_once(
+                    pending["directory"],
+                    "ai_failed",
+                    f"MusicTagGuard：AI 未启用，已放行 local_tags\n{pending['directory']}",
+                    "AI 阶段已关闭，保持原始 local_tags 行为，未做任何修改。",
+                )
+                return pending["local_ctx"]
+
+            landing, failure = self._run_ai_landing(pending, meta, info)
+            if landing is None or not landing.applied:
+                reason = failure or "AI 未产生可用身份"
+                self._record(pending["directory"], "AI失败", reason + "，已放行")
+                logger.warning(f"【音乐标签闸门】{reason}，已放行：{pending['directory']}")
+                self._notify_dir_once(
+                    pending["directory"],
+                    "ai_failed",
+                    f"MusicTagGuard：AI 超时/失败，已放行\n{pending['directory']}",
+                    f"原因：{reason}\n已执行原始 local_tags 逻辑，未做任何修改。",
+                )
+                return pending["local_ctx"]
+
+            ai_stage.apply_updates(meta, info, landing.updates)
+            if info is not None:
+                try:
+                    info.raw_data["recognition"] = {
+                        "status": "musicbrainz",
+                        "source": "musictagguard",
+                        "confidence": landing.confidence,
+                    }
+                except Exception:
+                    pass
+            target = landing.updates.get("media_id") or landing.updates.get("album") or ""
+            self._record(
+                pending["directory"],
+                "AI成功",
+                f"{landing.path} 路径；置信度 {landing.confidence:.2f}；目标 {target}",
+            )
+            logger.info(
+                f"【音乐标签闸门】AI 已修正（{landing.path}，置信度 "
+                f"{landing.confidence:.2f}）：{pending['directory']} → {target}"
+            )
+            self._notify_dir_once(
+                pending["directory"],
+                "ai_success",
+                f"MusicTagGuard：AI 已修正（{landing.path}）\n{pending['directory']}",
+                (
+                    f"置信度：{landing.confidence:.2f}\n"
+                    f"目标身份：{target}\n"
+                    f"写入字段：{', '.join(sorted(landing.updates))}\n"
+                    "仅写入内存 meta/info，未写任何音频文件。"
+                ),
+            )
+            if self._detect_move_mode(args, kwargs) and info is not None:
+                self._notify_dir_once(
+                    pending["directory"],
+                    "move",
+                    f"MusicTagGuard：move 模式风险提示\n{pending['directory']}",
+                    "本次整理为 move（移动）模式，身份修正可能影响做种目录的后续校验；"
+                    "插件本身不会移动或修改任何文件。",
+                )
+            return meta, (info if info is not None else pending["local_ctx"][1])
+        except Exception as error:
+            logger.warning(
+                f"【音乐标签闸门】识别后处理异常，按原生结果放行"
+                f"（{error.__class__.__name__}）：{error}"
+            )
+            if pending is not None:
+                return pending["local_ctx"]
+            return result
+
+    # ------------------------------------------------------------------ #
+    # 目录判定
+    # ------------------------------------------------------------------ #
+    def _judge_cached(self, directory: Path) -> GateResult:
+        """同一目录内容只判定一次（目录摘要变化时重新判定）。"""
+        key = gate_cache_key(directory)
+        cached = self._gate_cache.get(key)
+        if cached is not None:
+            return cached
+        result = judge_directory(directory)
+        with self._lock:
+            if len(self._gate_cache) >= _GATE_CACHE_LIMIT:
+                self._gate_cache.clear()
+            self._gate_cache[key] = result
+        logger.info(f"【音乐标签闸门】目录判定：{directory} → {result.summary()}")
+        return result
+
+    @staticmethod
+    def _gate_notice_text(gate: GateResult) -> str:
+        """闸门缺失项通知正文。"""
+        lines = [f"目录：{gate.directory}", f"结论：{gate.summary()}"]
+        if gate.missing:
+            lines.append(f"缺失项：{', '.join(str(item) for item in gate.missing)}")
+        lines.append("已先跳过 local_tags，尝试原生专辑识别。")
+        return "\n".join(lines)
+
+    # ------------------------------------------------------------------ #
+    # AI 阶段
+    # ------------------------------------------------------------------ #
+    def _run_ai_landing(
+        self,
+        pending: Dict[str, Any],
+        meta: Any,
+        info: Any,
+    ) -> Tuple[Optional[ai_stage.Landing], str]:
+        """按目录缓存 AI 决策，再按当前文件计算落地字段。"""
+        gate: GateResult = pending["gate"]
+        directory: Path = pending["directory"]
+        key = gate_cache_key(directory)
+        stage = self._ai_cache.get(key)
+        if stage is None:
+            directory_facts = self._directory_facts(gate)
+            candidates = self._collect_candidates(gate)
+            stage = ai_stage.decide_ai(
+                directory=str(directory),
+                directory_facts=directory_facts,
+                candidates=candidates,
+                ask_llm=self._ask_llm,
+                fetch_album=self._fetch_album,
+                verify_rgid=self._verify_rgid,
+                timeout=self._ai_timeout,
+                min_confidence=self._min_confidence,
+            )
+            with self._lock:
+                if len(self._ai_cache) >= _GATE_CACHE_LIMIT:
+                    self._ai_cache.clear()
+                self._ai_cache[key] = stage
+        if not stage.ok or stage.decision is None:
+            return None, stage.reason
+        file_facts = self._file_facts_for(pending["file_path"], gate)
+        landing = ai_stage.build_landing(
+            decision=stage.decision,
+            album=stage.album,
+            file_facts=file_facts,
+        )
+        if not landing.applied:
+            return None, landing.reason
+        return landing, ""
+
+    @staticmethod
+    def _directory_facts(gate: GateResult) -> Dict[str, Any]:
+        """构造给 LLM 的目录事实。"""
+        return {
+            "album": gate.album,
+            "album_artist": gate.album_artist,
+            "year": gate.tag_year or gate.directory_year,
+            "track_count": gate.track_count,
+            "duration": round(gate.total_duration, 1),
+            "files": [
+                {
+                    "name": Path(item.path).name,
+                    "title": item.title,
+                    "disc": item.disc,
+                    "track": item.track,
+                    "duration": round(item.duration, 1) if item.duration else None,
+                }
+                for item in gate.files
+            ],
+        }
+
+    @staticmethod
+    def _file_facts_for(file_path: Any, gate: GateResult) -> Dict[str, Any]:
+        """取当前文件在目录判定中的事实。"""
+        name = Path(str(file_path)).name
+        for item in gate.files:
+            if Path(item.path).name == name:
+                return {
+                    "title": item.title,
+                    "track": item.track,
+                    "disc": item.disc,
+                    "duration": item.duration,
+                }
+        return {}
+
+    def _collect_candidates(self, gate: GateResult) -> List[ai_stage.Candidate]:
+        """优先 MediaChain().search_music，失败则只用 MusicBrainz WS。"""
+        artist = gate.album_artist or next(
+            (item for item in gate.compliant_artists if "（" not in item), ""
+        )
+        album = gate.album or ""
+        query = f"{artist} {album}".strip()
+        candidates: List[ai_stage.Candidate] = []
+        if query:
+            try:
+                from app.chain.media import MediaChain  # type: ignore
+                from app.schemas.types import MUSIC_ENTITY_ALBUM  # type: ignore
+
+                infos = MediaChain().search_music(
+                    query, limit=5, music_types={MUSIC_ENTITY_ALBUM}
+                )
+                for item in infos or []:
+                    rgid = (
+                        getattr(item, "musicbrainz_release_group_id", None)
+                        or getattr(item, "media_id", None)
+                    )
+                    if not rgid:
+                        continue
+                    artists = getattr(item, "artists", None) or []
+                    candidates.append(ai_stage.Candidate(
+                        rgid=str(rgid),
+                        title=getattr(item, "album", None) or getattr(item, "title", None),
+                        artist=getattr(item, "artist", None) or (artists[0] if artists else None),
+                        year=getattr(item, "year", None),
+                        track_count=getattr(item, "total_tracks", None),
+                        duration=getattr(item, "duration", None),
+                        source="MediaChain",
+                    ))
+            except Exception as error:
+                logger.warning(
+                    f"【音乐标签闸门】MediaChain 搜索失败，改用 MusicBrainz WS"
+                    f"（{error.__class__.__name__}）：{error}"
+                )
+        if not candidates and artist and album:
+            candidates = self._mb_ws_candidates(artist, album)
+        logger.info(
+            f"【音乐标签闸门】AI 候选 {len(candidates)} 个："
+            f"{', '.join(item.rgid for item in candidates[:5])}"
+        )
+        return candidates[:5]
+
+    def _mb_ws_candidates(self, artist: str, album: str) -> List[ai_stage.Candidate]:
+        """直接查询 MusicBrainz Web Service 的 release-group。"""
+        query = f'artist:"{artist}" AND releasegroup:"{album}"'
+        url = f"{_MB_WS_ROOT}/release-group?" + urllib.parse.urlencode({
+            "query": query,
+            "fmt": "json",
+            "limit": "5",
+        })
+        candidates: List[ai_stage.Candidate] = []
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": _MB_USER_AGENT})
+            with urllib.request.urlopen(request, timeout=10) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            for group in payload.get("release-groups") or []:
+                rgid = group.get("id")
+                if not rgid:
+                    continue
+                credits = group.get("artist-credit") or []
+                credit_artist = None
+                if credits and isinstance(credits[0], dict):
+                    credit_artist = (
+                        credits[0].get("name")
+                        or (credits[0].get("artist") or {}).get("name")
+                    )
+                track_count = None
+                releases = group.get("releases") or []
+                if releases and isinstance(releases[0], dict):
+                    track_count = releases[0].get("track-count")
+                year = None
+                match = re.match(r"(\d{4})", str(group.get("first-release-date") or ""))
+                if match:
+                    year = int(match.group(1))
+                candidates.append(ai_stage.Candidate(
+                    rgid=str(rgid),
+                    title=group.get("title"),
+                    artist=credit_artist,
+                    year=year,
+                    track_count=track_count,
+                    source="MusicBrainzWS",
+                ))
+        except Exception as error:
+            logger.warning(
+                f"【音乐标签闸门】MusicBrainz WS 搜索失败"
+                f"（{error.__class__.__name__}）：{error}"
+            )
+        return candidates
+
+    def _fetch_album(self, rgid: str) -> Optional[ai_stage.AlbumDetail]:
+        """用 rgid 取专辑详情并转换为 AI 落地结构。"""
+        try:
+            from app.chain.media import MediaChain  # type: ignore
+            from app.schemas.types import MediaSource  # type: ignore
+
+            album = MediaChain().get_music_album(MediaSource.MusicBrainz, rgid)
+            if album is None:
+                return None
+            tracks = []
+            for item in getattr(album, "tracks", None) or []:
+                tracks.append(ai_stage.AlbumTrack(
+                    title=getattr(item, "title", None),
+                    artist=getattr(item, "artist", None),
+                    album_artist=getattr(item, "album_artist", None),
+                    disc_number=getattr(item, "disc_number", None),
+                    track_number=getattr(item, "track_number", None),
+                    duration=getattr(item, "duration", None),
+                    musicbrainz_release_track_id=getattr(item, "musicbrainz_release_track_id", None),
+                ))
+            return ai_stage.AlbumDetail(
+                rgid=rgid,
+                title=getattr(album, "title", None),
+                artist=getattr(album, "artist", None),
+                album_artist=getattr(album, "album_artist", None),
+                year=getattr(album, "year", None),
+                track_count=getattr(album, "total_tracks", None) or (len(tracks) or None),
+                duration=getattr(album, "duration", None),
+                musicbrainz_release_group_id=getattr(album, "musicbrainz_release_group_id", None),
+                tracks=tracks,
+            )
+        except Exception as error:
+            logger.warning(
+                f"【音乐标签闸门】获取专辑详情失败（{error.__class__.__name__}）：{error}"
+            )
+            return None
+
+    def _verify_rgid(self, rgid: str) -> bool:
+        """确认 rgid 在 MusicBrainz 存在。"""
+        url = f"{_MB_WS_ROOT}/release-group/{urllib.parse.quote(rgid)}?fmt=json"
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": _MB_USER_AGENT})
+            with urllib.request.urlopen(request, timeout=10) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            return bool(payload.get("id"))
+        except Exception:
+            return False
+
+    def _ask_llm(self, prompt: str, timeout: float) -> str:
+        """在独立线程里跑 asyncio.wait_for，避免阻塞宿主事件循环。"""
+        result_queue: "queue.Queue[Tuple[str, Any]]" = queue.Queue(maxsize=1)
+
+        def worker() -> None:
+            async def call() -> Any:
+                from app.agent.llm.helper import LLMHelper  # type: ignore
+
+                llm = await LLMHelper.get_llm()
+                try:
+                    return await asyncio.wait_for(llm.ainvoke(prompt), timeout=timeout)
+                finally:
+                    close = getattr(LLMHelper, "close_llm", None)
+                    if close is not None:
+                        try:
+                            await close(llm)
+                        except Exception:
+                            pass
+
+            try:
+                result_queue.put(("ok", asyncio.run(call())))
+            except BaseException as error:  # 线程内任何异常都回传
+                result_queue.put(("error", error))
+
+        thread = threading.Thread(target=worker, name="MusicTagGuardLLM", daemon=True)
+        thread.start()
+        thread.join(timeout=timeout + 5)
+        if thread.is_alive():
+            raise TimeoutError(f"LLM 调用超过 {timeout:g}s")
+        try:
+            kind, value = result_queue.get_nowait()
+        except queue.Empty as error:
+            raise RuntimeError("LLM 线程无返回") from error
+        if kind == "error":
+            if isinstance(value, TimeoutError):
+                raise TimeoutError(str(value))
+            raise value
+        return self._extract_llm_text(value)
+
+    @staticmethod
+    def _extract_llm_text(response: Any) -> str:
+        """提取 LLM 回复文本。"""
+        content = getattr(response, "content", response)
+        try:
+            from app.agent.llm.helper import LLMHelper  # type: ignore
+
+            extract = getattr(LLMHelper, "extract_text_content", None)
+            if extract is not None:
+                return str(extract(content) or "")
+        except Exception:
+            pass
+        if isinstance(content, list):
+            parts = []
+            for item in content:
+                if isinstance(item, dict):
+                    parts.append(str(item.get("text") or ""))
+                else:
+                    parts.append(str(getattr(item, "text", item)))
+            return "".join(parts)
+        return str(content or "")
+
+    # ------------------------------------------------------------------ #
+    # 记录 / 通知 / 状态
+    # ------------------------------------------------------------------ #
+    def _record(self, directory: Path | str, action: str, detail: str) -> None:
+        """更新统计与最近记录。"""
+        with self._lock:
+            if action == "放行":
+                self._state["pass_count"] = int(self._state.get("pass_count", 0)) + 1
+            elif action == "拦截":
+                self._state["block_count"] = int(self._state.get("block_count", 0)) + 1
+            elif action == "AI成功":
+                self._state["ai_success"] = int(self._state.get("ai_success", 0)) + 1
+            elif action == "AI失败":
+                self._state["ai_failed"] = int(self._state.get("ai_failed", 0)) + 1
+            recent = self._state.get("recent")
+            if not isinstance(recent, list):
+                recent = []
+            recent.insert(0, {
+                "time": now_text(),
+                "dir": str(directory),
+                "action": action,
+                "detail": detail,
+            })
+            self._state["recent"] = recent[:_RECENT_LIMIT]
+            self._state["checked_at"] = now_text()
+            self._state["fingerprint_state"] = self._fingerprint_state
+            self._persist_state()
+
+    def _notify_dir_once(self, directory: Path, kind: str, title: str, text: str) -> None:
+        """同一目录同一事件只通知一次。"""
+        key = (str(directory), kind)
+        with self._lock:
+            if key in self._notified:
+                return
+            self._notified.add(key)
+        self._notify(title, text)
+
+    def _notify(self, title: str, text: str) -> bool:
+        """经插件基类发 MP 原生通知；失败只记日志并返回 False。"""
+        if not self._notify_enabled:
+            return False
+        try:
+            if NotificationType is not None:
+                self.post_message(mtype=NotificationType.Plugin, title=title, text=text)
+            else:
+                self.post_message(title=title, text=text)
+            return True
+        except Exception as error:
+            logger.warning(f"【音乐标签闸门】发送通知失败：{error}")
+            return False
+
+    @staticmethod
+    def _empty_state() -> Dict[str, Any]:
+        return {
+            "pass_count": 0,
+            "block_count": 0,
+            "ai_success": 0,
+            "ai_failed": 0,
+            "fingerprint_state": "unknown",
+            "fingerprint_notified": "",
+            "checked_at": "",
+            "recent": [],
+        }
+
+    def _load_state(self) -> Dict[str, Any]:
+        try:
+            saved = self.get_data("state")
+        except Exception:
+            saved = None
+        state = self._empty_state()
+        if isinstance(saved, dict):
+            for key in state:
+                if key in saved:
+                    state[key] = saved[key]
+        if not isinstance(state.get("recent"), list):
+            state["recent"] = []
+        return state
+
+    def _persist_state(self) -> None:
+        try:
+            self.save_data("state", self._state)
+        except Exception as error:
+            logger.warning(f"【音乐标签闸门】保存运行状态失败：{error}")
+
+    # ------------------------------------------------------------------ #
+    # 配置表单 / 详情页
+    # ------------------------------------------------------------------ #
+    def get_form(self) -> Tuple[Optional[List[Dict[str, Any]]], Dict[str, Any]]:
+        """返回 Vuetify 配置表单与默认值。"""
+        def switch(model: str, label: str, hint: str) -> Dict[str, Any]:
+            return {
+                "component": "VRow",
+                "content": [{
+                    "component": "VCol",
+                    "props": {"cols": 12},
+                    "content": [{
+                        "component": "VSwitch",
+                        "props": {
+                            "model": model,
+                            "label": label,
+                            "hint": hint,
+                            "persistent-hint": True,
+                        },
+                    }],
+                }],
+            }
+
+        def number(model: str, label: str, hint: str, step: str) -> Dict[str, Any]:
+            return {
+                "component": "VRow",
+                "content": [{
+                    "component": "VCol",
+                    "props": {"cols": 12, "md": 6},
+                    "content": [{
+                        "component": "VTextField",
+                        "props": {
+                            "model": model,
+                            "label": label,
+                            "hint": hint,
+                            "persistent-hint": True,
+                            "type": "number",
+                            "step": step,
+                        },
+                    }],
+                }],
+            }
+
+        rows: List[Dict[str, Any]] = [{
+            "component": "VRow",
+            "content": [{
+                "component": "VCol",
+                "props": {"cols": 12},
+                "content": [{
+                    "component": "VAlert",
+                    "props": {
+                        "type": "info",
+                        "variant": "tonal",
+                        "class": "mb-2",
+                        "style": "white-space: pre-line;",
+                        "text": (
+                            "在「没有 MusicBrainz 身份、准备使用本地标签整理」时加一道准入闸门："
+                            "校验封面、逐曲元数据与艺人脚本；不通过时先让原生专辑识别尝试，"
+                            "仍无身份则调用 MP 已配置的 LLM 从 MusicBrainz 候选补齐身份。\n"
+                            "• 只写入内存 meta/info，不修改、不移动、不删除任何音频文件。\n"
+                            "• AI 超时/异常/校验不通过一律放行，执行原始 local_tags，不做任何修改。\n"
+                            "• dry_run 默认开启：只判定和记录，不改变整理结果。\n"
+                            "• move 模式下身份修正可能影响做种目录，请自行评估。"
+                        ),
+                    },
+                }],
+            }],
+        }]
+        rows.append(switch("enabled", "启用插件", "总开关；必须为开启且源码指纹匹配才打补丁"))
+        rows.append(switch("dry_run", "dry-run（只记录）", "默认开启；只判定与记录，不改变整理行为"))
+        rows.append(switch("ai_enabled", "启用 AI 阶段", "闸门不通过且原生识别无身份时调用 LLM"))
+        rows.append(number("ai_timeout_seconds", "AI 超时（秒）", "超时直接放行", "1"))
+        rows.append(number("min_confidence", "最低置信度", "低于该值视为 AI 失败并放行", "0.05"))
+        rows.append(switch("notify", "发送通知", "按目录聚合，每类事件最多一条"))
+        defaults = {
+            "enabled": False,
+            "dry_run": True,
+            "ai_enabled": True,
+            "ai_timeout_seconds": 30,
+            "min_confidence": 0.75,
+            "notify": True,
+        }
+        return [{"component": "VForm", "content": rows}], defaults
+
+    def get_page(self) -> List[Dict[str, Any]]:
+        """详情页：启用状态、指纹状态、统计与最近 20 条记录。"""
+        state = getattr(self, "_state", None)
+        state = state if isinstance(state, dict) else self._empty_state()
+        fingerprint_state = getattr(self, "_fingerprint_state", "unknown")
+        patch_active = bool(getattr(self, "_patch_active", False))
+        fingerprint_text = {
+            "matched": "匹配（闸门已启用）" if patch_active else "匹配（闸门未启用）",
+            "mismatch": "不匹配（闸门未启用）",
+            "error": "校验异常（闸门未启用）",
+            "unknown": "未知",
+        }.get(fingerprint_state, fingerprint_state)
+
+        stats = [
+            ("放行", state.get("pass_count", 0)),
+            ("拦截", state.get("block_count", 0)),
+            ("AI 成功", state.get("ai_success", 0)),
+            ("AI 失败", state.get("ai_failed", 0)),
+        ]
+        stat_row = {
+            "component": "VRow",
+            "content": [
+                {
+                    "component": "VCol",
+                    "props": {"cols": 6, "md": 3},
+                    "content": [{
+                        "component": "VCard",
+                        "props": {"variant": "tonal"},
+                        "content": [{
+                            "component": "VCardText",
+                            "content": [
+                                {"component": "div", "props": {"class": "text-caption"}, "text": label},
+                                {"component": "div", "props": {"class": "text-h6"}, "text": str(value)},
+                            ],
+                        }],
+                    }],
+                }
+                for label, value in stats
+            ],
+        }
+
+        status_card = {
+            "component": "VCard",
+            "props": {"class": "mb-2"},
+            "content": [{
+                "component": "VCardText",
+                "content": [
+                    {
+                        "component": "div",
+                        "props": {"class": "text-subtitle-1 font-weight-medium"},
+                        "text": "运行状态",
+                    },
+                    {"component": "div", "text": f"插件启用：{'是' if getattr(self, '_enabled', False) else '否'}"},
+                    {"component": "div", "text": f"源码指纹：{fingerprint_text}"},
+                    {"component": "div", "text": f"dry-run：{'是' if getattr(self, '_dry_run', True) else '否'}"},
+                    {"component": "div", "text": f"AI：{'启用' if getattr(self, '_ai_enabled', True) else '关闭'}（超时 {getattr(self, '_ai_timeout', 30):g}s，置信度 ≥ {getattr(self, '_min_confidence', 0.75):g}）"},
+                    {"component": "div", "text": f"最近检查：{state.get('checked_at') or '暂无'}"},
+                ],
+            }],
+        }
+
+        recent = state.get("recent")
+        recent = recent if isinstance(recent, list) else []
+        card_content: List[Dict[str, Any]] = [
+            {
+                "component": "div",
+                "props": {"class": "text-subtitle-1 font-weight-medium"},
+                "text": "最近 20 条判定记录",
+            },
+            {"component": "VDivider", "props": {"class": "my-2"}},
+        ]
+        if recent:
+            for index, entry in enumerate(recent):
+                if not isinstance(entry, dict):
+                    continue
+                if index:
+                    card_content.append({"component": "VDivider", "props": {"class": "my-2"}})
+                card_content.extend([
+                    {
+                        "component": "div",
+                        "props": {"class": "text-caption text-medium-emphasis"},
+                        "text": f"{entry.get('time', '')} · {entry.get('action', '')}",
+                    },
+                    {
+                        "component": "div",
+                        "props": {"class": "text-body-2"},
+                        "text": str(entry.get("dir") or ""),
+                    },
+                    {
+                        "component": "div",
+                        "props": {"class": "text-caption"},
+                        "text": str(entry.get("detail") or ""),
+                    },
+                ])
+        else:
+            card_content.append({
+                "component": "div",
+                "props": {"class": "text-caption text-medium-emphasis py-1"},
+                "text": "尚无记录：启用并发生音乐整理后会显示在这里。",
+            })
+
+        return [
+            status_card,
+            stat_row,
+            {
+                "component": "VCard",
+                "props": {"class": "mt-2"},
+                "content": [{"component": "VCardText", "content": card_content}],
+            },
+        ]
+
+    def get_api(self) -> List[Dict[str, Any]]:
+        """无外部 API。"""
+        return []
+
+    @staticmethod
+    def get_command() -> Optional[List[Dict[str, Any]]]:
+        """无远程命令。"""
+        return None

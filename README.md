@@ -47,6 +47,12 @@ https://raw.githubusercontent.com/Lyzd1/MoviePilot-Plugins/main/package.v2.json
 
 ### 音乐
 
+#### 音乐标签闸门 — MusicTagGuard
+- **版本**: v0.1.0
+- **功能**: 在「没有 MusicBrainz 身份、准备用本地标签整理」时做目录级准入判定（封面 / 逐曲元数据 / 艺人脚本）；不通过时先跳过 `local_tags` 让原生专辑识别重试，仍无身份则调用 MP 已配置的 LLM 从 MusicBrainz 候选选身份。
+- **标签**: `音乐`
+- **说明**: 通过源码指纹校验后 monkeypatch 宿主 `_local_music_context`；只写内存 meta/info，不写、不移动、不删除任何音频文件；AI 超时/异常/低置信一律放行且不做修改；默认 dry-run。
+
 #### 多源歌词 — MusicLyricsMulti
 - **版本**: v1.2.0
 - **功能**: 聚合网易云 / QQ 音乐 / 酷狗三源歌词，严格匹配（标题 + 艺人 + 时长）并按时间戳合并双语；只向宿主提供歌词候选，不写任何文件。
