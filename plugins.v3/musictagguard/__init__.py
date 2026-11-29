@@ -81,7 +81,7 @@ class MusicTagGuard(_PluginBase):
         "不合规时调用已配置的 LLM 从 MusicBrainz 候选补齐身份；只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.2.0"
+    plugin_version = "0.2.1"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"

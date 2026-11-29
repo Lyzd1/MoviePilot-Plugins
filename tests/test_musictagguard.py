@@ -294,6 +294,95 @@ class ResolveArtistTest(TempDBAware):
         self.assertEqual(len(calls), 1)
 
 
+class ManualMaintenanceTest(TempDBAware):
+    """共享库新增的手工维护 API：增 / 改 / 删 / 列表 / 按 id 直查。"""
+
+    def test_resolve_by_id_upserts_record(self):
+        calls = []
+
+        def fake(url, params, timeout):
+            calls.append((url, params))
+            return {
+                "id": "mb-yuqi",
+                "name": "YUQI",
+                "aliases": [{"name": "우기"}, {"name": "宋雨琦"}, {"name": "YUQI"}],
+            }
+
+        record = aliases_mod.resolve_by_id("mb-yuqi", path=self.db_path, fetch_json=fake)
+        self.assertIsNotNone(record)
+        self.assertEqual(record.primary_name, "YUQI")
+        self.assertEqual(record.mb_artist_id, "mb-yuqi")
+        self.assertIsNotNone(record.mb_checked_at)
+        self.assertEqual({entry["value"] for entry in record.alias_entries}, {"우기", "宋雨琦"})
+        self.assertEqual(calls[0][0].rsplit("/", 1)[-1], "mb-yuqi")
+        self.assertEqual(calls[0][1], {"inc": "aliases", "fmt": "json"})
+
+        # 失败/空 id 返回 None，不抛异常
+        self.assertIsNone(aliases_mod.resolve_by_id("", path=self.db_path, fetch_json=fake))
+
+        def broken(url, params, timeout):
+            raise RuntimeError("network down")
+
+        self.assertIsNone(
+            aliases_mod.resolve_by_id("mb-x", path=self.db_path, fetch_json=broken)
+        )
+
+    def test_add_update_remove_delete(self):
+        self.assertTrue(aliases_mod.add_alias("新歌手", "AliasA", "manual", path=self.db_path))
+        record = aliases_mod.lookup("AliasA", path=self.db_path)
+        self.assertEqual(record.primary_name, "新歌手")
+        self.assertEqual(record.alias_entries[0]["source"], "manual")
+
+        # 空参数 / 非法来源
+        self.assertFalse(aliases_mod.add_alias("", "x", path=self.db_path))
+        self.assertFalse(aliases_mod.add_alias("新歌手", "", path=self.db_path))
+        self.assertFalse(aliases_mod.add_alias("新歌手", "x", "bogus", path=self.db_path))
+
+        self.assertTrue(
+            aliases_mod.update_alias("新歌手", "AliasA", "AliasB", path=self.db_path)
+        )
+        self.assertIsNone(aliases_mod.lookup("AliasA", path=self.db_path))
+        self.assertEqual(aliases_mod.lookup("AliasB", path=self.db_path).primary_name, "新歌手")
+        self.assertFalse(
+            aliases_mod.update_alias("新歌手", "不存在", "x", path=self.db_path)
+        )
+
+        self.assertTrue(aliases_mod.remove_alias("新歌手", "AliasB", path=self.db_path))
+        self.assertIsNone(aliases_mod.lookup("AliasB", path=self.db_path))
+        self.assertFalse(aliases_mod.remove_alias("新歌手", "AliasB", path=self.db_path))
+
+        self.assertTrue(aliases_mod.delete_artist("新歌手", path=self.db_path))
+        self.assertIsNone(aliases_mod.lookup("新歌手", path=self.db_path))
+        self.assertFalse(aliases_mod.delete_artist("新歌手", path=self.db_path))
+
+    def test_update_alias_merges_duplicate_norm(self):
+        aliases_mod.upsert("Singer", None, ["One", "Two"], "manual", path=self.db_path)
+        # 把 One 改成 Two：同艺人内保持唯一（合并，不产生重复 norm）
+        self.assertTrue(
+            aliases_mod.update_alias("Singer", "One", "Two", path=self.db_path)
+        )
+        record = aliases_mod.lookup("Singer", path=self.db_path)
+        norms = [entry["norm"] for entry in record.alias_entries]
+        self.assertEqual(len(norms), len(set(norms)))
+        self.assertEqual({entry["value"] for entry in record.alias_entries}, {"Two"})
+
+    def test_list_records_sorted(self):
+        aliases_mod.add_alias("Zeta", "z", path=self.db_path)
+        aliases_mod.add_alias("alpha", "a", path=self.db_path)
+        records = aliases_mod.list_records(path=self.db_path)
+        self.assertEqual([item.primary_name for item in records], ["alpha", "Zeta"])
+
+    def test_functions_never_raise_on_broken_db(self):
+        blocker = os.path.join(self._tmp.name, "not-a-dir")
+        # 用文件占住父路径，让建库失败
+        with open(blocker, "w") as handle:
+            handle.write("x")
+        broken_path = os.path.join(blocker, "x.db")
+        self.assertIsNone(aliases_mod.resolve_by_id("mb", path=broken_path, fetch_json=lambda *a: {}))
+        self.assertFalse(aliases_mod.add_alias("a", "b", path=broken_path))
+        self.assertEqual(aliases_mod.list_records(path=broken_path), [])
+
+
 class GateTest(TempDBAware):
     def setUp(self):
         super().setUp()

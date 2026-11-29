@@ -927,3 +927,293 @@ def migrate_from_lyrics(
     if imported:
         logger.info(f"已从 MusicLyricsMulti 旧版别名库导入 {imported} 条记录")
     return imported
+
+
+# --------------------------------------------------------------------------- #
+# 按 MB id 直查（MusicLyricsMulti 的 artist_ids 优先链路）
+# --------------------------------------------------------------------------- #
+def resolve_by_id(
+    mb_artist_id: str,
+    *,
+    path: Optional[str] = None,
+    fetch_json: Optional[Callable[[str, Dict[str, Any], float], Any]] = None,
+    timeout: float = _MB_DEFAULT_TIMEOUT,
+) -> Optional[ArtistRecord]:
+    """
+    按 MusicBrainz artist id 直查 name + aliases 并写入共享库。
+
+    以 ``musicbrainz`` 来源 upsert，同时记录 ``mb_checked_at``（7 天缓存依据）。
+    空 id / 网络失败 / 响应异常一律返回 ``None`` 并记 warning，绝不抛异常。
+    """
+    mbid = str(mb_artist_id or "").strip()
+    if not mbid:
+        return None
+    params = {"inc": "aliases", "fmt": "json"}
+    payload, error = _fetch_with_retry(
+        f"{MB_WS_ROOT}/artist/{urllib.parse.quote(mbid)}",
+        params,
+        timeout,
+        fetch_json,
+    )
+    if not isinstance(payload, dict):
+        logger.info(f"MusicBrainz 按 id 查询失败（{mbid}）：{error or '响应格式异常'}")
+        return None
+    primary = str(payload.get("name") or "").strip()
+    if not primary:
+        logger.warning(f"MusicBrainz 按 id 查询缺少艺人名（{mbid}），跳过落库")
+        return None
+    alias_values = [
+        str(item.get("name") or "")
+        for item in payload.get("aliases") or []
+        if isinstance(item, dict)
+    ]
+    return upsert(
+        primary,
+        mbid,
+        _clean_aliases(primary, alias_values),
+        "musicbrainz",
+        path=path,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 手工维护（增 / 改 / 删 / 列表）
+# --------------------------------------------------------------------------- #
+def _safe_rollback(connection: sqlite3.Connection) -> None:
+    try:
+        connection.execute("ROLLBACK")
+    except Exception:
+        pass
+
+
+def _run_transaction(
+    operation: Callable[[sqlite3.Connection], Any],
+    path: Optional[str],
+    *,
+    attempts: int = 5,
+) -> Any:
+    """
+    在 ``BEGIN IMMEDIATE`` 事务内执行 ``operation``；``database is locked`` 退避重试。
+
+    打开连接/执行事务/提交任何异常都返回 ``None`` 并记 warning，绝不外抛。
+    """
+    try:
+        connection = conn(path)
+    except Exception as error:
+        logger.warning(f"打开别名库失败，跳过写入：{error}")
+        return None
+    try:
+        for attempt in range(attempts):
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                result = operation(connection)
+                connection.execute("COMMIT")
+                return result
+            except sqlite3.OperationalError as error:
+                _safe_rollback(connection)
+                if "locked" in str(error).lower() and attempt < attempts - 1:
+                    time.sleep(0.05 * (attempt + 1))
+                    continue
+                raise
+        return None
+    except Exception as error:
+        _safe_rollback(connection)
+        logger.warning(f"写入别名库失败：{error}")
+        return None
+    finally:
+        try:
+            connection.close()
+        except Exception:
+            pass
+
+
+def _find_artist_row(
+    connection: sqlite3.Connection,
+    primary: str,
+) -> Optional[sqlite3.Row]:
+    """按主名或别名整名匹配查找艺人行（不做子串包含）。"""
+    keys = name_keys(primary)
+    if not keys:
+        return None
+    placeholders = ",".join("?" for _ in keys)
+    params = sorted(keys)
+    row = connection.execute(
+        f"SELECT * FROM artists WHERE primary_norm IN ({placeholders}) ORDER BY id LIMIT 1",
+        params,
+    ).fetchone()
+    if row is not None:
+        return row
+    return connection.execute(
+        "SELECT DISTINCT a.* FROM aliases al JOIN artists a ON a.id = al.artist_id "
+        f"WHERE al.norm IN ({placeholders}) ORDER BY a.id LIMIT 1",
+        params,
+    ).fetchone()
+
+
+def add_alias(
+    primary: str,
+    value: str,
+    source: str = "manual",
+    *,
+    path: Optional[str] = None,
+) -> bool:
+    """给已知艺人（按主名或别名查找）加一个别名；找不到时新建记录。"""
+    primary = str(primary or "").strip()
+    value = str(value or "").strip()
+    source_name = str(source or "").strip().lower()
+    if not primary or not value or source_name not in SOURCE_PRIORITY:
+        return False
+    norm = normalize(value).strip(_EDGE_PUNCT)
+    if not norm:
+        return False
+    now = int(time.time())
+
+    def operation(connection: sqlite3.Connection) -> bool:
+        row = _find_artist_row(connection, primary)
+        name = str(row["primary_name"]) if row is not None else primary
+        mb_id = row["mb_artist_id"] if row is not None else None
+        _upsert_once(
+            connection,
+            name,
+            normalize(name).strip(_EDGE_PUNCT),
+            mb_id,
+            [value],
+            source_name,
+            now,
+        )
+        return True
+
+    return bool(_run_transaction(operation, path))
+
+
+def update_alias(
+    primary: str,
+    old_value: str,
+    new_value: str,
+    *,
+    path: Optional[str] = None,
+) -> bool:
+    """把某艺人的一个别名值改掉（同艺人内保持归一化唯一，来源升为 manual）。"""
+    primary = str(primary or "").strip()
+    old_value = str(old_value or "").strip()
+    new_value = str(new_value or "").strip()
+    old_norm = normalize(old_value).strip(_EDGE_PUNCT)
+    new_norm = normalize(new_value).strip(_EDGE_PUNCT)
+    if not primary or not old_norm or not new_norm:
+        return False
+    now = int(time.time())
+
+    def operation(connection: sqlite3.Connection) -> bool:
+        row = _find_artist_row(connection, primary)
+        if row is None:
+            return False
+        artist_id = int(row["id"])
+        target = connection.execute(
+            "SELECT id, value, norm FROM aliases WHERE artist_id=? AND norm=?",
+            (artist_id, old_norm),
+        ).fetchone()
+        if target is None:
+            return False
+        if new_norm == old_norm:
+            connection.execute(
+                "UPDATE aliases SET value=?, source='manual' WHERE id=?",
+                (new_value, target["id"]),
+            )
+        else:
+            clash = connection.execute(
+                "SELECT id FROM aliases WHERE artist_id=? AND norm=?",
+                (artist_id, new_norm),
+            ).fetchone()
+            if clash is not None:
+                # 新写法已存在：直接合并（删掉旧条目，保留已有条目）
+                connection.execute("DELETE FROM aliases WHERE id=?", (target["id"],))
+            else:
+                connection.execute(
+                    "UPDATE aliases SET value=?, norm=?, source='manual' WHERE id=?",
+                    (new_value, new_norm, target["id"]),
+                )
+        connection.execute(
+            "UPDATE artists SET updated_at=? WHERE id=?", (now, artist_id)
+        )
+        return True
+
+    return bool(_run_transaction(operation, path))
+
+
+def remove_alias(
+    primary: str,
+    value: str,
+    *,
+    path: Optional[str] = None,
+) -> bool:
+    """删除某艺人的一个别名；艺人或别名不存在时返回 False。"""
+    primary = str(primary or "").strip()
+    norm = normalize(value).strip(_EDGE_PUNCT)
+    if not primary or not norm:
+        return False
+    now = int(time.time())
+
+    def operation(connection: sqlite3.Connection) -> bool:
+        row = _find_artist_row(connection, primary)
+        if row is None:
+            return False
+        deleted = connection.execute(
+            "DELETE FROM aliases WHERE artist_id=? AND norm=?",
+            (int(row["id"]), norm),
+        ).rowcount
+        if not deleted:
+            return False
+        connection.execute(
+            "UPDATE artists SET updated_at=? WHERE id=?", (now, int(row["id"]))
+        )
+        return True
+
+    return bool(_run_transaction(operation, path))
+
+
+def delete_artist(
+    primary: str,
+    *,
+    path: Optional[str] = None,
+) -> bool:
+    """删除整条艺人记录及其全部别名（外键 ON DELETE CASCADE）。"""
+    primary = str(primary or "").strip()
+    if not primary:
+        return False
+
+    def operation(connection: sqlite3.Connection) -> bool:
+        row = _find_artist_row(connection, primary)
+        if row is None:
+            return False
+        # 显式先删别名，避免个别连接未开启 foreign_keys 时留下孤儿行
+        connection.execute(
+            "DELETE FROM aliases WHERE artist_id=?", (int(row["id"]),)
+        )
+        connection.execute("DELETE FROM artists WHERE id=?", (int(row["id"]),))
+        return True
+
+    return bool(_run_transaction(operation, path))
+
+
+def list_records(*, path: Optional[str] = None) -> List[ArtistRecord]:
+    """返回共享库中的全部艺人记录（按 primary_name 不区分大小写排序）。"""
+    try:
+        connection = conn(path)
+    except Exception as error:
+        logger.warning(f"打开别名库失败，返回空列表：{error}")
+        return []
+    try:
+        rows = connection.execute(
+            "SELECT * FROM artists ORDER BY primary_name"
+        ).fetchall()
+        records = [_row_to_record(connection, row) for row in rows]
+        records.sort(key=lambda item: item.primary_name.casefold())
+        return records
+    except Exception as error:
+        logger.warning(f"读取别名库列表失败，返回空列表：{error}")
+        return []
+    finally:
+        try:
+            connection.close()
+        except Exception:
+            pass
