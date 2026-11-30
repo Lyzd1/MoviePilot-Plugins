@@ -90,7 +90,7 @@ class MusicTagGuard(_PluginBase):
         "并在所有整理通道把艺人统一为 MusicBrainz 规范名；只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.4.3"
+    plugin_version = "0.4.4"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -1484,7 +1484,14 @@ class MusicTagGuard(_PluginBase):
         )
 
     def _fetch_album(self, rgid: str) -> Optional[ai_stage.AlbumDetail]:
-        """用 rgid 取专辑详情并转换为 AI 落地结构（宿主失败回退 WS）。"""
+        """用 rgid 取专辑详情并转换为 AI 落地结构。
+
+        先直连 WS（主站失败自动回退 beta），拿到曲目/时长后再考虑宿主详情；
+        宿主 MB 模块在 503 时耗时很长，WS 回退更快且字段足够做 AI 校验。
+        """
+        ws_detail = self._fetch_album_ws(rgid)
+        if ws_detail is not None and ws_detail.tracks:
+            return ws_detail
         album = None
         try:
             from app.chain.media import MediaChain  # type: ignore
@@ -1498,7 +1505,7 @@ class MusicTagGuard(_PluginBase):
             )
             album = None
         if album is None:
-            return self._fetch_album_ws(rgid)
+            return ws_detail
         try:
             tracks = []
             for item in getattr(album, "tracks", None) or []:
