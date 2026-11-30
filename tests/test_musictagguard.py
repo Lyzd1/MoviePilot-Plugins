@@ -1357,3 +1357,52 @@ class EnrichFailureTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class DisplayNameFallbackTest(unittest.TestCase):
+    """非中英规范名的显示名兜底（韩文/假名/西里尔）。"""
+
+    @staticmethod
+    def record(primary, aliases):
+        return SimpleNamespace(primary_name=primary, aliases=list(aliases))
+
+    def test_han_and_latin_primary_unchanged(self):
+        self.assertEqual(
+            aliases_mod.display_name(self.record("IU", ["아이유", "李知恩"])), "IU"
+        )
+        self.assertEqual(
+            aliases_mod.display_name(self.record("YUQI", ["宋雨琦", "우기"])), "YUQI"
+        )
+        self.assertEqual(
+            aliases_mod.display_name(self.record("林俊傑", ["JJ Lin"])), "林俊傑"
+        )
+
+    def test_hangul_primary_promotes_latin_alias(self):
+        rec = self.record("가인", ["Ga In", "Ga-In", "Gain", "Son Ga-in"])
+        self.assertEqual(aliases_mod.display_name(rec), "Ga In")
+
+    def test_zh_then_latin_prefers_chinese(self):
+        rec = self.record("최백호", ["Choi Baek-ho", "崔白虎"])
+        self.assertEqual(aliases_mod.display_name(rec, "zh_then_latin"), "崔白虎")
+        self.assertEqual(aliases_mod.display_name(rec, "latin_then_zh"), "Choi Baek-ho")
+
+    def test_no_readable_alias_keeps_primary(self):
+        self.assertEqual(aliases_mod.display_name(self.record("あいみょん", [])), "あいみょん")
+
+    def test_policy_none_keeps_primary(self):
+        rec = self.record("가인", ["Ga In"])
+        self.assertEqual(aliases_mod.display_name(rec, "none"), "가인")
+
+    def test_canonical_layer_uses_display_name(self):
+        rec = self.record("가인", ["Ga In", "Gain"])
+        meta = SimpleNamespace(artist="가인", album_artist="가인")
+        info = SimpleNamespace(artist="가인", album_artist="가인", artist_ids=[])
+        updates = canonical_mod.normalize_artist_fields(
+            meta,
+            info,
+            resolve_by_name=lambda name: rec,
+            resolve_by_id=lambda mbid: None,
+            is_collective=gate_mod.is_collective_artist,
+            name_policy="zh_then_latin",
+        )
+        self.assertEqual(updates, {"artist": "Ga In", "album_artist": "Ga In"})

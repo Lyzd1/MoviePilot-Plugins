@@ -172,6 +172,81 @@ def name_keys(value: object) -> Set[str]:
 
 
 # --------------------------------------------------------------------------- #
+# 显示名脚本兜底
+# --------------------------------------------------------------------------- #
+_HAN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+
+
+def has_han(text: object) -> bool:
+    """是否含汉字（含扩展 A / 兼容区）。"""
+    return bool(_HAN_RE.search(str(text or "")))
+
+
+def script_of(text: object) -> str:
+    """粗分文字脚本：han / latin / other（韩文、假名、西里尔等都归 other）。"""
+    value = str(text or "")
+    if has_han(value):
+        return "han"
+    letters = [char for char in value if char.isalpha()]
+    if letters and all(
+        unicodedata.name(char, "").startswith("LATIN") for char in letters
+    ):
+        return "latin"
+    return "other"
+
+
+def _zh_alias_key(value: str) -> tuple:
+    """中文别名排序：无括号优先、更短优先、字典序稳定。"""
+    return (1 if _ANY_BRACKET_RE.search(value) else 0, len(value), value)
+
+
+def _latin_alias_key(value: str) -> tuple:
+    """拉丁别名排序：带空格（更接近正式拼写）优先、更短优先、字典序稳定。"""
+    return (0 if " " in value.strip() else 1, len(value), value)
+
+
+def display_name(record: Optional["ArtistRecord"], policy: str = "zh_then_latin") -> str:
+    """
+    按脚本兜底规则计算显示名（纯函数、确定性、不落库）。
+
+    - 规范名是汉字/拉丁 → 原样返回（汉字后续由宿主繁→简）；
+    - 规范名是韩文/假名/西里尔等 → 按 ``policy`` 从别名里提升：
+      ``zh_then_latin``（默认，先中文后拉丁）/ ``latin_then_zh`` / ``none``；
+    - 没有可用别名 → 保留规范名。
+    """
+    if record is None:
+        return ""
+    primary = str(getattr(record, "primary_name", "") or "").strip()
+    if not primary:
+        return ""
+    mode = str(policy or "zh_then_latin").strip().casefold()
+    if mode not in {"zh_then_latin", "latin_then_zh"}:
+        return primary
+    if script_of(primary) in {"han", "latin"}:
+        return primary
+
+    aliases = [
+        str(item).strip()
+        for item in (getattr(record, "aliases", None) or [])
+        if str(item or "").strip() and str(item).strip() != primary
+    ]
+    zh_candidates = [item for item in aliases if has_han(item)]
+    latin_candidates = [
+        item for item in aliases
+        if script_of(item) == "latin" and len(item.strip()) >= 2
+    ]
+    groups = (
+        [(zh_candidates, _zh_alias_key), (latin_candidates, _latin_alias_key)]
+        if mode == "zh_then_latin"
+        else [(latin_candidates, _latin_alias_key), (zh_candidates, _zh_alias_key)]
+    )
+    for candidates, key in groups:
+        if candidates:
+            return sorted(candidates, key=key)[0]
+    return primary
+
+
+# --------------------------------------------------------------------------- #
 # 数据结构
 # --------------------------------------------------------------------------- #
 @dataclass

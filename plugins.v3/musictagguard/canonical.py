@@ -14,8 +14,10 @@ import re
 from typing import Any, Callable, Dict, List, Optional
 
 try:  # 插件包内导入
+    from .shared_aliases import display_name as _display_name
     from .shared_aliases import name_keys as _name_keys
 except ImportError:  # 直接以顶层模块导入（测试）  # pragma: no cover
+    from shared_aliases import display_name as _display_name  # type: ignore
     from shared_aliases import name_keys as _name_keys  # type: ignore
 
 try:
@@ -43,14 +45,18 @@ def _field_value(obj: Any, name: str) -> Optional[str]:
     return text if text.strip() else None
 
 
-def _primary_of(record: Any) -> Optional[str]:
-    """取 ArtistRecord（或 dict）的规范名。"""
+def _primary_of(record: Any, policy: str = "zh_then_latin") -> Optional[str]:
+    """取 ArtistRecord（或 dict）的显示名：非中英脚本时按别名兜底。"""
     if record is None:
         return None
     if isinstance(record, dict):
         value = record.get("primary_name")
     else:
-        value = getattr(record, "primary_name", None)
+        try:
+            value = _display_name(record, policy)
+        except Exception:
+            value = None
+        value = value or getattr(record, "primary_name", None)
     text = str(value or "").strip()
     return text or None
 
@@ -119,6 +125,7 @@ def _resolve_fragment(
     fragment: str,
     records: List[ArtistRecord],
     resolver: Optional[Resolver],
+    policy: str = "zh_then_latin",
 ) -> Optional[str]:
     """
     解析单个艺人片段，返回需要替换成的规范名（无需替换时返回 ``None``）。
@@ -133,7 +140,7 @@ def _resolve_fragment(
         record = _safe_resolve(resolver, fragment)
         if record is not None:
             records.append(record)
-    primary = _primary_of(record)
+    primary = _primary_of(record, policy)
     if not primary:
         return None
     if _name_keys(primary) == _name_keys(fragment):
@@ -167,6 +174,7 @@ def _resolve_tokenized(
     records: List[ArtistRecord],
     resolver: Optional[Resolver],
     is_collective: Callable[[str], bool],
+    policy: str = "zh_then_latin",
 ) -> "tuple[Optional[str], bool]":
     """
     豆瓣式空格串联串（如 ``李知恩 IU 아이유 IU``）整体解析。
@@ -190,7 +198,7 @@ def _resolve_tokenized(
             record = _safe_resolve(resolver, token)
             if record is not None:
                 records.append(record)
-        primary = _primary_of(record)
+        primary = _primary_of(record, policy)
         if primary:
             primaries.append(primary)
     if not primaries:
@@ -210,6 +218,7 @@ def _process_field(
     records: List[ArtistRecord],
     resolver: Optional[Resolver],
     is_collective: Callable[[str], bool],
+    policy: str = "zh_then_latin",
 ) -> Optional[str]:
     """处理单个字段，返回新值；无需改动返回 ``None``。"""
     if not value or not value.strip():
@@ -221,7 +230,7 @@ def _process_field(
     if len(segments) == 1 and _WS_RE.search(value.strip()):
         # 整串拆不出多段但含空白：先尝试豆瓣空格串联串。
         tokenized, block_fallback = _resolve_tokenized(
-            value, records, resolver, is_collective
+            value, records, resolver, is_collective, policy
         )
         if tokenized is not None:
             return tokenized
@@ -233,7 +242,7 @@ def _process_field(
     for separator, fragment in segments:
         replacement = fragment
         if fragment and not is_collective(fragment):
-            resolved = _resolve_fragment(fragment, records, resolver)
+            resolved = _resolve_fragment(fragment, records, resolver, policy)
             if resolved is not None:
                 replacement = resolved
         if replacement != fragment:
@@ -252,6 +261,7 @@ def normalize_artist_fields(
     resolve_by_name: Optional[Resolver],
     resolve_by_id: Optional[Resolver],
     is_collective: Callable[[str], bool],
+    name_policy: str = "zh_then_latin",
 ) -> Dict[str, str]:
     """
     计算需要写入的 ``{artist|album_artist: 新值}``；无命中返回 ``{}``。
@@ -261,6 +271,7 @@ def normalize_artist_fields(
     :param resolve_by_name: 按名字解析记录（失败返回 None）
     :param resolve_by_id: 按 MB artist id 解析记录（失败返回 None）
     :param is_collective: 合辑艺人判定（接口保留，供调用方注入）
+    :param name_policy: 非中英规范名的别名兜底策略（zh_then_latin / latin_then_zh / none）
     """
     collective: Callable[[str], bool] = (
         is_collective if callable(is_collective) else is_collective_artist
@@ -269,7 +280,7 @@ def normalize_artist_fields(
     records: List[ArtistRecord] = []
     for mbid in _artist_ids(info):
         record = _safe_resolve(resolve_by_id, mbid)
-        if record is not None and _primary_of(record):
+        if record is not None and _primary_of(record, name_policy):
             records.append(record)
 
     updates: Dict[str, str] = {}
@@ -277,7 +288,9 @@ def normalize_artist_fields(
         value = _field_value(meta, target) or _field_value(info, target)
         if not value:
             continue
-        new_value = _process_field(value, records, resolve_by_name, collective)
+        new_value = _process_field(
+            value, records, resolve_by_name, collective, name_policy
+        )
         if new_value is not None and new_value != value:
             updates[target] = new_value
     return updates
@@ -290,6 +303,7 @@ def artist_mapping(
     resolve_by_name: Optional[Resolver],
     resolve_by_id: Optional[Resolver],
     is_collective: Callable[[str], bool],
+    name_policy: str = "zh_then_latin",
 ) -> Dict[str, str]:
     """:func:`normalize_artist_fields` 的别名，供测试直接断言。"""
     return normalize_artist_fields(
@@ -298,4 +312,5 @@ def artist_mapping(
         resolve_by_name=resolve_by_name,
         resolve_by_id=resolve_by_id,
         is_collective=is_collective,
+        name_policy=name_policy,
     )

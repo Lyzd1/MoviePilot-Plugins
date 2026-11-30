@@ -39,6 +39,7 @@
 | `min_confidence` | `0.75` | AI 最低置信度，低于该值按 AI 失败放行。 |
 | `normalize_artist` | `true` | 可疑艺人解析到主名时，把内存 `artist/album_artist` 改为主名。 |
 | `canonical_artist` | `true` | 所有艺人（`artist`/`album_artist`）解析到 MusicBrainz 规范名时按段改写；**只写规范名原文，不做繁简转换**（如写 `林俊傑`，繁简交给宿主后续流程）。 |
+| `artist_name_fallback` | `zh_then_latin` | 当 MB 规范名是韩文/假名/西里尔时，从该艺人别名里提升显示名：`zh_then_latin`（先中文后拉丁）/ `latin_then_zh` / `none`（保留原文）。规范名为汉字或拉丁字母时不受影响。 |
 | `canonical_all_channels` | `true` | 统一层：在宿主最终落地函数（`_finalize_music_group_context`）里对所有整理通道（MB 身份 / 豆瓣 / 单曲 recording / 手动 / 自动）把 `artist` 与 `album_artist` 改写为 MusicBrainz 规范名，再按宿主 `MUSIC_METADATA_TO_SIMPLIFIED` 开关做繁→简；合辑跳过，失败保留原名。 |
 | `alias_mb_budget` | `30` | MusicBrainz 每小时查询预算（SQLite meta 表跨进程共享）；用尽后只查本地。 |
 | `enrich_missing_metadata` | `true` | 非 MB 命中时补全缺失的封面/年份/总碟数/碟号。 |
@@ -57,6 +58,21 @@
   手动整理 / 自动整理等所有通道；按 MB artist id 与名字整名解析，
   再按宿主 `MUSIC_METADATA_TO_SIMPLIFIED` 做繁→简。
 - 两者都关掉时完全保持宿主原样（不装统一层、不做别名改写）。
+
+### 非中英规范名的显示名兜底
+
+MusicBrainz 规范名并不总是汉字或拉丁字母，例如 `가인`、`박주원`、`양희은`、`오혁`、`최백호`。严格照搬会让韩文/假名目录进入媒体库，因此增加脚本兜底：
+
+1. 规范名是汉字 → 用规范名，再繁→简（`林俊傑`→`林俊杰`）；
+2. 规范名是拉丁字母 → 保持（`IU`、`YUQI`、`DEAN`）；
+3. 规范名是韩文/假名/西里尔 → 按 `artist_name_fallback` 从别名提升：
+   - `zh_then_latin`（默认）：优先中文别名（按 `zh_Hans > zh > zh_Hant` 近似排序），没有再用拉丁别名；
+   - `latin_then_zh`：优先拉丁别名，没有再用中文；
+   - `none`：保留 MB 规范名；
+4. 拉丁别名并列时：带空格的写法优先（`Ga In` 优于 `Gain`），再按更短、字典序，保证每次结果一致；
+5. 没有任何可用别名 → 保留规范名，不硬造英文名。
+
+兜底只影响显示名（标签/目录），MB 身份与别名数据不变。
 - 合辑艺人（Various Artists / VA / 群星 / 众艺人）始终跳过；
   解析失败、网络异常、无 ID 一律保留原值，绝不阻塞整理。
 

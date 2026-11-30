@@ -88,7 +88,7 @@ class MusicTagGuard(_PluginBase):
         "并在所有整理通道把艺人统一为 MusicBrainz 规范名；只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.3.4"
+    plugin_version = "0.4.0"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -108,6 +108,7 @@ class MusicTagGuard(_PluginBase):
         self._normalize_artist = True
         self._canonical_artist = True
         self._canonical_all = False
+        self._artist_name_policy = "zh_then_latin"
         self._alias_mb_budget = shared_aliases.DEFAULT_MB_BUDGET
         self._enrich_enabled = True
         self._enrich_sources = ["musicbrainz", "doubanmusic"]
@@ -145,6 +146,10 @@ class MusicTagGuard(_PluginBase):
         self._normalize_artist = self._parse_bool(config.get("normalize_artist"), True)
         self._canonical_artist = self._parse_bool(config.get("canonical_artist"), True)
         self._canonical_all = self._parse_bool(config.get("canonical_all_channels"), True)
+        policy = str(config.get("artist_name_fallback") or "zh_then_latin").strip().casefold()
+        self._artist_name_policy = (
+            policy if policy in {"zh_then_latin", "latin_then_zh", "none"} else "zh_then_latin"
+        )
         self._alias_mb_budget = int(
             self._parse_float(
                 config.get("alias_mb_budget"),
@@ -828,6 +833,7 @@ class MusicTagGuard(_PluginBase):
                 resolve_by_name=self._alias_lookup,
                 resolve_by_id=self._resolve_by_id_record,
                 is_collective=is_collective_artist,
+                name_policy=self._artist_name_policy,
             )
             if not updates:
                 return result
@@ -884,7 +890,7 @@ class MusicTagGuard(_PluginBase):
         cached = self._gate_cache.get(key)
         if cached is not None and self._cache_still_valid(cached):
             return cached
-        result = judge_directory(directory)
+        result = judge_directory(directory, display_policy=self._artist_name_policy)
         with self._lock:
             if len(self._gate_cache) >= _GATE_CACHE_LIMIT:
                 self._gate_cache.clear()
@@ -1706,6 +1712,28 @@ class MusicTagGuard(_PluginBase):
             "对所有整理通道（含 MB 身份/豆瓣/单曲/手动）把 artist 与 album_artist "
             "改写为 MusicBrainz 规范名，再按宿主开关转简体；合辑跳过，失败保留原名（默认开）",
         ))
+        rows.append({
+            "component": "VRow",
+            "content": [{
+                "component": "VCol",
+                "props": {"cols": 12, "md": 6},
+                "content": [{
+                    "component": "VSelect",
+                    "props": {
+                        "model": "artist_name_fallback",
+                        "label": "非中英规范名的显示名策略",
+                        "items": [
+                            {"title": "先中文，再英文", "value": "zh_then_latin"},
+                            {"title": "先英文，再中文", "value": "latin_then_zh"},
+                            {"title": "不兜底（保留 MB 原文）", "value": "none"},
+                        ],
+                        "hint": "MB 规范名是韩文/假名/西里尔时，从别名提升可读名；"
+                                "规范名为汉字或拉丁字母时不受影响（默认：先中文再英文）",
+                        "persistent-hint": True,
+                    },
+                }],
+            }],
+        })
         rows.append(number(
             "alias_mb_budget",
             "MusicBrainz 每小时预算",
@@ -1750,6 +1778,7 @@ class MusicTagGuard(_PluginBase):
             "normalize_artist": True,
             "canonical_artist": True,
             "canonical_all_channels": True,
+            "artist_name_fallback": "zh_then_latin",
             "alias_mb_budget": shared_aliases.DEFAULT_MB_BUDGET,
             "enrich_missing_metadata": True,
             "enrich_sources": "musicbrainz,doubanmusic",

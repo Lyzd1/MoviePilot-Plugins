@@ -452,6 +452,7 @@ def judge_directory(
     mb_verifier: Optional[Callable[[str, str], bool]] = None,
     cover_image_checker: Callable[[Path], bool] = has_cover_image,
     artist_resolver: Optional[Callable[[str], Any]] = None,
+    display_policy: str = "zh_then_latin",
 ) -> GateResult:
     """
     判定一个目录是否满足「无 MusicBrainz 身份时继续使用本地标签」的准入条件。
@@ -566,7 +567,16 @@ def judge_directory(
                 record = resolver(artist)
             except Exception:
                 record = None
-        primary = str(getattr(record, "primary_name", "") or "").strip() if record else ""
+        primary = ""
+        if record is not None:
+            try:
+                primary = str(
+                    _shared_aliases.display_name(record, display_policy) or ""
+                ).strip()
+            except Exception:
+                primary = ""
+            if not primary:
+                primary = str(getattr(record, "primary_name", "") or "").strip()
         if primary:
             # 解析到规范名（如 JJ Lin → 林俊傑、우기 → YUQI）视为合规并记录来源；
             # 仅大小写/空格差异（name_keys 相同）不记归一化，避免无意义改写与日志。
