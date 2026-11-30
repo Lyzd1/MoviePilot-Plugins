@@ -90,7 +90,7 @@ class MusicTagGuard(_PluginBase):
         "并在所有整理通道把艺人统一为 MusicBrainz 规范名；只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.4.4"
+    plugin_version = "0.4.5"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -1269,7 +1269,19 @@ class MusicTagGuard(_PluginBase):
 
         # WS 搜索结果常缺曲目数/总时长，预校验会因此淘汰正确候选；
         # 对前几个候选补一次专辑详情（宿主失败时走 WS 回退）。
-        for item in candidates[:3]:
+        # 按与目录标题的相似度优先补详情，避免正确候选排在搜索列表后面被漏掉。
+        if gate.track_count == 1 and gate.files:
+            target_title = gate.files[0].title or gate.album
+        else:
+            target_title = gate.album
+        ordered = sorted(
+            candidates,
+            key=lambda item: -ai_stage._title_similar(item.title, target_title),
+        )
+        filled = 0
+        for item in ordered:
+            if filled >= 5:
+                break
             if item.track_count is not None and item.duration is not None:
                 continue
             detail = self._fetch_album(item.rgid)
@@ -1277,6 +1289,7 @@ class MusicTagGuard(_PluginBase):
                 continue
             item.track_count = detail.track_count or item.track_count
             item.duration = detail.duration or item.duration
+            filled += 1
 
         logger.info(
             f"【音乐整理优化】AI 候选 {len(candidates)} 个："
