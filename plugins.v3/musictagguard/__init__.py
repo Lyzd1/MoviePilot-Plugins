@@ -81,7 +81,7 @@ class MusicTagGuard(_PluginBase):
         "不合规时调用已配置的 LLM 从 MusicBrainz 候选补齐身份；只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.2.4"
+    plugin_version = "0.2.5"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -684,17 +684,20 @@ class MusicTagGuard(_PluginBase):
         """
         with self._lock:
             first_hit = (str(directory), "alias") not in self._notified
-            if not first_hit:
-                return ""
         mapping = "，".join(
             f"{source} → {primary}（{gate.normalization_sources.get(source) or 'shared'}）"
             for source, primary in gate.normalized_artists.items()
         )
-        logger.info(f"【音乐标签闸门】别名归一化：{mapping}；目录 {directory}")
-        with self._lock:
-            self._state["alias_hits"] = int(self._state.get("alias_hits", 0)) + 1
-            self._notified.add((str(directory), "alias"))
-            self._persist_state()
+        if first_hit:
+            logger.info(f"【音乐标签闸门】别名归一化：{mapping}；目录 {directory}")
+            with self._lock:
+                self._state["alias_hits"] = int(self._state.get("alias_hits", 0)) + 1
+                self._notified.add((str(directory), "alias"))
+                self._persist_state()
+        else:
+            # 去重只用于日志/计数：同一目录再次整理时仍必须改写内存艺人字段，
+            # 否则第二次整理会退回原始（可疑）艺人名，目录分裂成简繁/多语言两份。
+            logger.debug(f"【音乐标签闸门】别名归一化（重复目录，静默执行）：{mapping}；目录 {directory}")
         if self._normalize_artist and not self._dry_run:
             fields = {
                 "artist": getattr(meta, "artist", None) or getattr(info, "artist", None),
@@ -702,7 +705,7 @@ class MusicTagGuard(_PluginBase):
                 or getattr(info, "album_artist", None),
             }
             updates = apply_artist_normalization(fields, gate.normalized_artists)
-            if updates and first_hit:
+            if updates:
                 ai_stage.apply_updates(meta, info, updates)
                 logger.info(
                     f"【音乐标签闸门】已改写内存艺人字段：{updates}；目录 {directory}"

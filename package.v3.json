@@ -230,11 +230,12 @@
     "name": "音乐标签闸门",
     "description": "音乐整理走本地标签前加一道准入闸门：封面/元数据/艺人合规校验，不合规时调用已配置的 LLM 从 MusicBrainz 候选补齐身份；只改内存，不写源文件",
     "labels": "音乐",
-    "version": "0.2.4",
+    "version": "0.2.5",
     "author": "Lyzd1",
     "level": 1,
     "release": true,
     "history": {
+      "v0.2.5": "修复同一目录第二次整理不再做别名归一化：目录级去重（_notified）原先把 early-return 放在内存改写之前，导致首次整理改名为 YUQI、第二次退回韩文艺人并生成重复目录；现在去重只作用于日志/计数/state，内存 artist/album_artist 改写每次整理都执行（apply_artist_normalization 本身幂等）",
       "v0.2.1": "共享别名库补充 resolve_by_id（按 MB artist id 直查）、add/update/remove_alias、delete_artist、list_records，供 MusicLyricsMulti 复用同一 SQLite",
       "v0.2.0": "共享别名库改为 SQLite（/config/music_artist_aliases.db，WAL + BEGIN IMMEDIATE，多进程安全）；可疑跨语言艺人先查别名库/MB，解析到主名即放行并归一化；AI 候选只按专辑/曲名检索，按曲目数/时长/别名归属严格校验；新增 normalize_artist、alias_mb_budget 配置与别名命中统计",
       "v0.1.4": "增加看门狗线程：每 20 秒检查补丁是否仍在宿主模块上，丢失则自动重装；修复补丁被宿主模块重置后静默失效",
