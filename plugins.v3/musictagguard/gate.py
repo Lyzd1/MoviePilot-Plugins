@@ -151,6 +151,25 @@ def artist_is_compliant(artist: str) -> bool:
     return not only_suspicious_script(text)
 
 
+#: 合辑类艺人：不解析、不改写（规范化后整名相等）
+_COLLECTIVE_ARTIST_KEYS = frozenset({
+    "various artists",
+    "various",
+    "va",
+    "群星",
+    "众艺人",
+    "众星",
+})
+
+
+def is_collective_artist(name: str) -> bool:
+    """是否为合辑类艺人（Various Artists / VA / 群星 / 众艺人 等）。"""
+    text = _shared_aliases.normalize(name)
+    if text in _COLLECTIVE_ARTIST_KEYS:
+        return True
+    return bool(_name_keys(name) & _COLLECTIVE_ARTIST_KEYS)
+
+
 def _normalize_title(text: str) -> str:
     """标题归一：统一连字符、大小写折叠，只保留字母数字与汉字。"""
     value = unicodedata.normalize("NFKC", text or "")
@@ -337,16 +356,40 @@ def _distinct_artists(facts_list: Sequence[AudioFacts]) -> List[str]:
     return seen
 
 
+#: 多艺人分隔符：保留两侧空白与分隔符原文（大小写不敏感）。
+#: 单字符分隔符允许无空格（`, `、`/`、`&` 等）；单词分隔符要求两侧空白，
+#: 避免把 `With You` 之类的词内片段误拆。
+_ARTIST_SEPARATOR_RE = re.compile(
+    r"(\s*[,，/&;；、]\s*|\s(?:feat\.|ft\.|with)\s)",
+    re.IGNORECASE,
+)
+
+
+def split_artist_field(value: str) -> List[Tuple[str, str]]:
+    """
+    按多艺人分隔符把字段切为 ``(分隔符, 片段)`` 序列。
+
+    第一段的分隔符为空串；其余段保留其前面的分隔符原文（含两侧空白），
+    因此 ``"".join(sep + frag for sep, frag in segments)`` 可原样还原。
+    """
+    parts = _ARTIST_SEPARATOR_RE.split(value or "")
+    segments: List[Tuple[str, str]] = [("", parts[0])]
+    for index in range(1, len(parts), 2):
+        segments.append((parts[index], parts[index + 1] if index + 1 < len(parts) else ""))
+    return segments
+
+
 def apply_artist_normalization(
     fields: Dict[str, Any],
     normalized_artists: Dict[str, str],
 ) -> Dict[str, str]:
     """
-    把「可疑艺人 → 主名」映射应用到 artist / album_artist 字段。
+    把「原始艺人 → 规范名」映射按段应用到 artist / album_artist 字段。
 
-    只有字段的整名集合与某个已归一化原始名有交集时才替换（禁子串包含）；
+    字段先按多艺人分隔符切段，每段用 ``name_keys`` 与映射做整名匹配
+    （禁子串包含）：命中段替换为规范名，未命中段与分隔符原样保留。
     ``fields`` 可以是 dict，也可以像 :class:`AudioFacts` 那样用属性读取。
-    返回需要写入的字段更新。
+    返回需要写入的字段更新（无命中或替换后不变时不返回）。
     """
     if not normalized_artists:
         return {}
@@ -355,13 +398,24 @@ def apply_artist_normalization(
         value = fields.get(target) if isinstance(fields, dict) else getattr(fields, target, None)
         if not value:
             continue
-        value_keys = _name_keys(value)
-        if not value_keys:
-            continue
-        for original, primary in normalized_artists.items():
-            if _name_keys(original) & value_keys:
-                updates[target] = primary
-                break
+        rebuilt: List[str] = []
+        changed = False
+        for separator, fragment in split_artist_field(value):
+            replacement: Optional[str] = None
+            fragment_keys = _name_keys(fragment)
+            if fragment_keys:
+                for original, primary in normalized_artists.items():
+                    if _name_keys(original) & fragment_keys:
+                        replacement = primary
+                        break
+            if replacement is not None and replacement != fragment:
+                rebuilt.append(separator + replacement)
+                changed = True
+            else:
+                rebuilt.append(separator + fragment)
+        new_value = "".join(rebuilt)
+        if changed and new_value != value:
+            updates[target] = new_value
     return updates
 
 
@@ -380,7 +434,8 @@ def judge_directory(
     :param reader: 标签读取器（测试可注入）
     :param mb_verifier: 旧版「艺人+专辑」MB 复核器（保留兼容；仅在未提供 resolver 时使用）
     :param cover_image_checker: 目录封面图检测器
-    :param artist_resolver: 可疑艺人解析器，默认 ``shared_aliases.resolve_artist``
+    :param artist_resolver: 艺名解析器（对非合辑类艺人均调用），
+        默认 ``shared_aliases.resolve_artist``
     """
     dir_path = Path(directory)
     result = GateResult(directory=str(dir_path))
@@ -441,17 +496,23 @@ def judge_directory(
     else:
         result.metadata_ok = True
 
-    # C. 艺人合规：含汉字/拉丁 → 合规；仅韩文/假名/西里尔 → 先查共享别名库/MB
+    # C. 艺人合规：含汉字/拉丁 → 合规；仅韩文/假名/西里尔 → 可疑需复核。
+    # 所有非合辑类艺人都无条件解析一次（resolve_artist 先查本地库，命中不发 MB 请求），
+    # 命中规范名即记录归一化；合规艺人的解析失败不影响放行。
     resolver = artist_resolver
     if resolver is None and mb_verifier is None:
         resolver = _shared_aliases.resolve_artist
     artists = _distinct_artists(facts_list)
     result.artist_ok = False
     for artist in artists:
-        if artist_is_compliant(artist):
+        if is_collective_artist(artist):
+            # 合辑类艺人（Various Artists / 群星 等）不解析、不改写
             result.compliant_artists.append(artist)
             continue
-        result.suspicious_artists.append(artist)
+
+        compliant = artist_is_compliant(artist)
+        if not compliant:
+            result.suspicious_artists.append(artist)
 
         record = None
         if resolver is not None:
@@ -461,13 +522,26 @@ def judge_directory(
                 record = None
         primary = str(getattr(record, "primary_name", "") or "").strip() if record else ""
         if primary:
-            # 解析到主名（如 우기 → YUQI）视为合规，并记录归一化来源
+            # 解析到规范名（如 JJ Lin → 林俊傑、우기 → YUQI）视为合规并记录来源；
+            # 仅大小写/空格差异（name_keys 相同）不记归一化，避免无意义改写与日志。
             source = str(getattr(record, "matched_source", "") or "") or "shared"
-            result.normalized_artists[artist] = primary
-            result.normalization_sources[artist] = source
-            result.compliant_artists.append(f"{artist} → {primary}（{source}）")
+            same_name = _name_keys(primary) == _name_keys(artist)
+            if not same_name:
+                result.normalized_artists[artist] = primary
+                result.normalization_sources[artist] = source
+            if compliant:
+                result.compliant_artists.append(
+                    artist if same_name else f"{artist} → {primary}（{source}）"
+                )
+            else:
+                result.compliant_artists.append(f"{artist} → {primary}（{source}）")
             continue
 
+        if compliant:
+            result.compliant_artists.append(artist)
+            continue
+
+        # 可疑且未解析到：保留旧版「艺人+专辑」MB 复核作为最后兜底
         verified = False
         if resolver is None and mb_verifier is not None and result.album:
             try:
@@ -490,6 +564,15 @@ def judge_directory(
         result.has_audio and result.cover_ok and result.metadata_ok and result.artist_ok
     )
     return result
+
+
+def artist_normalization_enabled(
+    normalize_artist: bool,
+    canonical_artist: bool,
+    dry_run: bool,
+) -> bool:
+    """是否把别名/规范名映射写入内存艺人字段（三项必须全部满足）。"""
+    return bool(normalize_artist and canonical_artist and not dry_run)
 
 
 def decision_for_gate(result: GateResult, dry_run: bool) -> str:

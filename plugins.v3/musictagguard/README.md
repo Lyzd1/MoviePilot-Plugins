@@ -37,6 +37,7 @@
 | `ai_timeout_seconds` | `30` | LLM 超时秒数，超时直接放行。 |
 | `min_confidence` | `0.75` | AI 最低置信度，低于该值按 AI 失败放行。 |
 | `normalize_artist` | `true` | 可疑艺人解析到主名时，把内存 `artist/album_artist` 改为主名。 |
+| `canonical_artist` | `true` | 所有艺人（`artist`/`album_artist`）解析到 MusicBrainz 规范名时按段改写；**只写规范名原文，不做繁简转换**（如写 `林俊傑`，繁简交给宿主后续流程）。 |
 | `alias_mb_budget` | `30` | MusicBrainz 每小时查询预算（SQLite meta 表跨进程共享）；用尽后只查本地。 |
 | `notify` | `true` | 是否发送 MP 原生通知；按目录聚合，每类事件最多一条。 |
 
@@ -96,15 +97,21 @@
 - 含汉字（繁简均可）→ 合规，如 `優里`、`宋雨琦`；
 - 含拉丁字母 → 合规，如 `Adele`、`YUQI (宋雨琦)`；
 - **仅**由韩文 / 假名 / 西里尔字母组成 → 可疑；
-- 可疑时 `resolve_artist(name)`：
+- 合辑类（`Various Artists` / `Various` / `VA` / `群星` / `众艺人` 等）→ 直接合规，不解析、不改写；
+- 除合辑类外，**所有艺人**（合规与可疑都一样）都会调用 `resolve_artist(name)` 解析一次：
   1. 先查共享别名库（任意写法命中）；
   2. 未命中 → MusicBrainz `alias:"<name>" OR artist:"<name>"`；
   3. 给了 `title_hint` 仍未命中 → MB recording 查 artist-credit 再拉 aliases；
   4. 候选必须 score 最高且与查询名**整名相等**（禁子串包含）；
   5. 命中后写入共享库（来源 `musicbrainz`）；
-- 解析到主名（如 `우기 → YUQI`）→ **视为合规**，记录「别名归一化」，
-  并在 `normalize_artist=true` 且非 dry-run 时把内存 `artist/album_artist` 改为主名；
-- 解析不到 / MB 失败 → 不合规，进入 AI 阶段；整体不抛异常。
+- 解析到规范名（如 `JJ Lin → 林俊傑`、`우기 → YUQI`）→ **视为合规**，记录「别名归一化」，
+  并在 `normalize_artist=true`、`canonical_artist=true` 且非 dry-run 时把内存
+  `artist/album_artist` 按段改写为规范名；
+- 规范名只写 MB 原文，**不做繁简转换**（写 `林俊傑`，繁简由宿主后续流程处理）；
+- 多艺人字段（`JJ Lin (林俊杰), MOE (消除联萌)`）按 `,，/&;；、`、` feat. `、` ft. `、` with `
+  切段后**逐段替换**：命中段写规范名，未命中段与分隔符原样保留；
+- 合规艺人解析不到 / MB 失败 → 仍按合规放行（不影响 `artist_ok`/`passed`）；
+  仅可疑艺人解析不到才判不合规进入 AI 阶段；整体不抛异常。
 - MB 查询 503/超时按 1s/2s/4s 退避重试，最多 3 次；每小时预算默认 30 次，用尽只查本地。
 
 ### 结果
@@ -162,7 +169,7 @@
 6. move 模式风险提示（确实执行了 AI 修正时）。
 
 `dry_run` 下只发送第 2/3 类（标注「仅记录」），不发送 AI 相关通知；
-别名归一化只在非 dry-run 时改写内存字段。
+别名归一化只在非 dry-run 且 `normalize_artist` / `canonical_artist` 均开启时改写内存字段。
 
 ---
 

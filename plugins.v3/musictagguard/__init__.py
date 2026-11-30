@@ -54,6 +54,7 @@ from . import shared_aliases
 from .gate import (
     GateResult,
     apply_artist_normalization,
+    artist_normalization_enabled,
     decision_for_gate,
     gate_cache_key,
     judge_directory,
@@ -81,7 +82,7 @@ class MusicTagGuard(_PluginBase):
         "不合规时调用已配置的 LLM 从 MusicBrainz 候选补齐身份；只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.2.5"
+    plugin_version = "0.2.6"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -99,6 +100,7 @@ class MusicTagGuard(_PluginBase):
         self._min_confidence = 0.75
         self._notify_enabled = True
         self._normalize_artist = True
+        self._canonical_artist = True
         self._alias_mb_budget = shared_aliases.DEFAULT_MB_BUDGET
 
         self._patch_active = False
@@ -128,6 +130,7 @@ class MusicTagGuard(_PluginBase):
         self._ai_timeout = self._parse_float(config.get("ai_timeout_seconds"), 30.0, 3.0, 300.0)
         self._min_confidence = self._parse_float(config.get("min_confidence"), 0.75, 0.0, 1.0)
         self._normalize_artist = self._parse_bool(config.get("normalize_artist"), True)
+        self._canonical_artist = self._parse_bool(config.get("canonical_artist"), True)
         self._alias_mb_budget = int(
             self._parse_float(
                 config.get("alias_mb_budget"),
@@ -677,7 +680,7 @@ class MusicTagGuard(_PluginBase):
         meta: Any,
         info: Any,
     ) -> str:
-        """记录别名命中，并在非 dry-run 时把内存 artist/album_artist 改为主名。
+        """记录别名命中，并在非 dry-run 时把内存 artist/album_artist 改为规范名。
 
         返回首次命中的映射文本（同一目录重复调用返回空串），由调用方并入同一条
         放行/拦截记录，避免 UI 上出现两条“同目录”记录。
@@ -698,7 +701,9 @@ class MusicTagGuard(_PluginBase):
             # 去重只用于日志/计数：同一目录再次整理时仍必须改写内存艺人字段，
             # 否则第二次整理会退回原始（可疑）艺人名，目录分裂成简繁/多语言两份。
             logger.debug(f"【音乐标签闸门】别名归一化（重复目录，静默执行）：{mapping}；目录 {directory}")
-        if self._normalize_artist and not self._dry_run:
+        if artist_normalization_enabled(
+            self._normalize_artist, self._canonical_artist, self._dry_run
+        ):
             fields = {
                 "artist": getattr(meta, "artist", None) or getattr(info, "artist", None),
                 "album_artist": getattr(meta, "album_artist", None)
@@ -1257,6 +1262,11 @@ class MusicTagGuard(_PluginBase):
             "别名归一化改写艺人",
             "可疑艺人解析到主名时，把内存 artist/album_artist 改为主名（默认开）",
         ))
+        rows.append(switch(
+            "canonical_artist",
+            "使用 MusicBrainz 规范名改写艺人",
+            "所有艺人解析到 MB 规范名时按段改写 artist/album_artist；只写规范名原文，不做繁简转换（默认开）",
+        ))
         rows.append(number(
             "alias_mb_budget",
             "MusicBrainz 每小时预算",
@@ -1271,6 +1281,7 @@ class MusicTagGuard(_PluginBase):
             "ai_timeout_seconds": 30,
             "min_confidence": 0.75,
             "normalize_artist": True,
+            "canonical_artist": True,
             "alias_mb_budget": shared_aliases.DEFAULT_MB_BUDGET,
             "notify": True,
         }
@@ -1333,7 +1344,7 @@ class MusicTagGuard(_PluginBase):
                     {"component": "div", "text": f"源码指纹：{fingerprint_text}"},
                     {"component": "div", "text": f"dry-run：{'是' if getattr(self, '_dry_run', True) else '否'}"},
                     {"component": "div", "text": f"AI：{'启用' if getattr(self, '_ai_enabled', True) else '关闭'}（超时 {getattr(self, '_ai_timeout', 30):g}s，置信度 ≥ {getattr(self, '_min_confidence', 0.75):g}）"},
-                    {"component": "div", "text": f"别名归一化：{'开' if getattr(self, '_normalize_artist', True) else '关'}；MB 预算：{getattr(self, '_alias_mb_budget', 30)} 次/小时"},
+                    {"component": "div", "text": f"别名归一化：{'开' if getattr(self, '_normalize_artist', True) else '关'}；规范名改写：{'开' if getattr(self, '_canonical_artist', True) else '关'}；MB 预算：{getattr(self, '_alias_mb_budget', 30)} 次/小时"},
                     {"component": "div", "text": f"别名库：{shared_aliases.db_path()}"},
                     {"component": "div", "text": f"最近检查：{state.get('checked_at') or '暂无'}"},
                 ],

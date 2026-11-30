@@ -383,7 +383,9 @@ class ManualMaintenanceTest(TempDBAware):
         self.assertEqual(aliases_mod.list_records(path=broken_path), [])
 
 
-class GateTest(TempDBAware):
+class GateFixture(TempDBAware):
+    """判定测试的公共临时目录与注入器（不含用例）。"""
+
     def setUp(self):
         super().setUp()
         self.tmp = tempfile.TemporaryDirectory()
@@ -404,6 +406,8 @@ class GateTest(TempDBAware):
             **kwargs,
         )
 
+
+class GateTest(GateFixture):
     def test_pass_with_embedded_cover(self):
         result = self.judge({
             "01.flac": complete_facts(track=1),
@@ -554,6 +558,152 @@ class GateTest(TempDBAware):
         self.assertFalse(failed.passed)
         self.assertEqual(gate_mod.decision_for_gate(failed, dry_run=True), "pass")
         self.assertEqual(gate_mod.decision_for_gate(failed, dry_run=False), "skip_local")
+
+
+def artist_record(primary, source="musicbrainz", aliases=None):
+    """构造一个解析结果记录，供 gate/apply 测试注入。"""
+    return aliases_mod.ArtistRecord(
+        id=1,
+        primary_name=primary,
+        primary_norm=aliases_mod.normalize(primary),
+        aliases=list(aliases or []),
+        matched_source=source,
+    )
+
+
+class CanonicalArtistTest(unittest.TestCase):
+    """按段替换的纯函数测试（不联网、不依赖宿主）。"""
+
+    def test_compliant_artist_is_rewritten(self):
+        updates = gate_mod.apply_artist_normalization(
+            {"artist": "JJ Lin (林俊杰)", "album_artist": "JJ Lin"},
+            {"JJ Lin (林俊杰)": "林俊傑", "JJ Lin": "林俊傑"},
+        )
+        self.assertEqual(updates, {"artist": "林俊傑", "album_artist": "林俊傑"})
+
+    def test_multi_artist_replaces_only_resolved_segment(self):
+        updates = gate_mod.apply_artist_normalization(
+            {"artist": "JJ Lin (林俊杰), MOE (消除联萌)"},
+            {"JJ Lin (林俊杰)": "林俊傑"},
+        )
+        self.assertEqual(updates, {"artist": "林俊傑, MOE (消除联萌)"})
+        # 未命中任何段时不产生 update
+        self.assertEqual(
+            gate_mod.apply_artist_normalization(
+                {"artist": "JJ Lin (林俊杰)"}, {"Other": "X"}
+            ),
+            {},
+        )
+
+    def test_album_artist_slash_separator_preserved(self):
+        updates = gate_mod.apply_artist_normalization(
+            {"album_artist": "JJ Lin / MOE (消除联萌)"},
+            {"JJ Lin": "林俊傑"},
+        )
+        self.assertEqual(updates, {"album_artist": "林俊傑 / MOE (消除联萌)"})
+
+    def test_split_preserves_separators_roundtrip(self):
+        value = "A & B feat. C, D、E / F; G with H"
+        segments = gate_mod.split_artist_field(value)
+        self.assertEqual("".join(sep + frag for sep, frag in segments), value)
+        self.assertEqual([frag for _sep, frag in segments], ["A", "B", "C", "D", "E", "F", "G", "H"])
+
+    def test_canonical_switch_condition(self):
+        self.assertTrue(gate_mod.artist_normalization_enabled(True, True, False))
+        self.assertFalse(gate_mod.artist_normalization_enabled(True, False, False))
+        self.assertFalse(gate_mod.artist_normalization_enabled(False, True, False))
+        self.assertFalse(gate_mod.artist_normalization_enabled(True, True, True))
+
+
+class CanonicalArtistGateTest(GateFixture):
+    """判定阶段对所有艺人解析、合辑跳过、失败保留的集成测试。"""
+
+    def test_compliant_artist_resolved_and_normalized(self):
+        def resolver(name):
+            return artist_record("林俊傑") if "JJ Lin" in name else None
+
+        result = self.judge(
+            {
+                "01.flac": complete_facts(
+                    track=1, artists=["JJ Lin (林俊杰)"], album_artist="JJ Lin"
+                ),
+                "02.flac": complete_facts(
+                    track=2, artists=["JJ Lin (林俊杰)"], album_artist="JJ Lin"
+                ),
+            },
+            artist_resolver=resolver,
+        )
+        self.assertTrue(result.passed, result.summary())
+        self.assertTrue(result.artist_ok)
+        self.assertEqual(
+            result.normalized_artists,
+            {"JJ Lin": "林俊傑", "JJ Lin (林俊杰)": "林俊傑"},
+        )
+        self.assertEqual(result.suspicious_artists, [])
+
+    def test_collective_artists_are_skipped(self):
+        calls = []
+
+        def resolver(name):
+            calls.append(name)
+            return artist_record("X")
+
+        result = self.judge(
+            {
+                "01.flac": complete_facts(
+                    track=1, artists=["Various Artists"], album_artist="Various Artists"
+                ),
+                "02.flac": complete_facts(track=2, artists=["群星"], album_artist="群星"),
+            },
+            artist_resolver=resolver,
+        )
+        self.assertTrue(result.passed, result.summary())
+        self.assertEqual(calls, [])
+        self.assertEqual(result.normalized_artists, {})
+        self.assertTrue(gate_mod.is_collective_artist("VA"))
+        self.assertTrue(gate_mod.is_collective_artist("众艺人"))
+        self.assertFalse(gate_mod.is_collective_artist("Vault"))
+
+    def test_same_canonical_name_produces_no_update(self):
+        result = self.judge(
+            {
+                "01.flac": complete_facts(track=1, artists=["IU"], album_artist="IU"),
+                "02.flac": complete_facts(track=2, artists=["IU"], album_artist="IU"),
+            },
+            artist_resolver=lambda name: artist_record("IU"),
+        )
+        self.assertTrue(result.passed, result.summary())
+        self.assertEqual(result.normalized_artists, {})
+        self.assertEqual(
+            gate_mod.apply_artist_normalization({"artist": "IU"}, result.normalized_artists),
+            {},
+        )
+
+    def test_resolver_failure_keeps_original_and_compliance(self):
+        def broken(name):
+            raise RuntimeError("mb down")
+
+        compliant = self.judge(
+            {
+                "01.flac": complete_facts(track=1, artists=["JJ Lin"], album_artist="JJ Lin"),
+                "02.flac": complete_facts(track=2, artists=["JJ Lin"], album_artist="JJ Lin"),
+            },
+            artist_resolver=broken,
+        )
+        self.assertTrue(compliant.artist_ok)
+        self.assertTrue(compliant.passed)
+        self.assertEqual(compliant.normalized_artists, {})
+
+        suspicious = self.judge(
+            {
+                "01.flac": complete_facts(track=1, artists=["우기"], album_artist="우기"),
+                "02.flac": complete_facts(track=2, artists=["우기"], album_artist="우기"),
+            },
+            artist_resolver=lambda name: None,
+        )
+        self.assertFalse(suspicious.artist_ok)
+        self.assertFalse(suspicious.passed)
+        self.assertEqual(suspicious.normalized_artists, {})
 
 
 class AITest(TempDBAware):
