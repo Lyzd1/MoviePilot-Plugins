@@ -256,6 +256,17 @@ def _disc_map(album: Any, gate_files: Sequence[Any]) -> Dict[str, int]:
         matches = [
             item for item in tracks if _get(item, "track_number") == track
         ]
+        if len(matches) > 1:
+            # 多碟时曲号会重排：再用时长（±3s）缩小到唯一一张碟。
+            duration = _track_duration(facts)
+            if duration:
+                narrowed = [
+                    item for item in matches
+                    if _track_duration(item) is not None
+                    and abs((_track_duration(item) or 0.0) - duration) <= 3.0
+                ]
+                if narrowed:
+                    matches = narrowed
         discs = {
             _get(item, "disc_number") for item in matches if _get(item, "disc_number")
         }

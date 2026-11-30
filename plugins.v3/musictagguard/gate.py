@@ -525,7 +525,11 @@ def judge_directory(
     # B2. 多碟判定：有 CD1/Disc1 子目录，或标签里出现 ≥2 个不同碟号。
     # 仅在多碟目录里要求 disc / total_discs，避免把所有单碟专辑判成缺失。
     disc_values = {facts.disc for facts in facts_list if facts.disc is not None}
-    multi_disc = has_disc_subdirs(dir_path) or len(disc_values) >= 2
+    multi_disc = (
+        has_disc_subdirs(dir_path)
+        or bool(_DISC_SUBDIR_RE.match(dir_path.name.strip()))
+        or len(disc_values) >= 2
+    )
     if multi_disc:
         disc_missing = any(facts.disc is None for facts in facts_list)
         total_missing = all(facts.total_discs is None for facts in facts_list)
