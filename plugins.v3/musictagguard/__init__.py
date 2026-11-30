@@ -952,10 +952,35 @@ class MusicTagGuard(_PluginBase):
             sources=self._enrich_sources,
         )
 
+    @staticmethod
+    def _proxy_config() -> Any:
+        """取宿主运行时代理配置（与 MusicBrainz 模块使用同一来源）。"""
+        try:
+            from app.runtime.settings import get_runtime_setting  # type: ignore
+
+            return get_runtime_setting("PROXY") or None
+        except Exception:
+            return None
+
     def _http_json(self, url: str) -> Any:
         """GET JSON（MusicBrainz / TheAudioDB），失败返回 None。"""
+        headers = {"User-Agent": _MB_USER_AGENT, "Accept": "application/json"}
+        proxies = self._proxy_config()
+        for attempt in range(2):
+            try:
+                import requests  # type: ignore
+
+                response = requests.get(
+                    url, headers=headers, timeout=self._enrich_timeout, proxies=proxies
+                )
+                if response.status_code == 200:
+                    return response.json()
+            except Exception:
+                pass
+            if attempt == 0:
+                time.sleep(1.0)
         try:
-            request = urllib.request.Request(url, headers={"User-Agent": _MB_USER_AGENT})
+            request = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(request, timeout=self._enrich_timeout) as response:
                 return json.loads(response.read().decode("utf-8"))
         except Exception:
@@ -963,10 +988,23 @@ class MusicTagGuard(_PluginBase):
 
     def _http_head_ok(self, url: str) -> bool:
         """HEAD 检查封面 URL 是否可用（跟随重定向，超时 8s）。"""
+        headers = {"User-Agent": _MB_USER_AGENT}
+        proxies = self._proxy_config()
         try:
-            request = urllib.request.Request(
-                url, method="HEAD", headers={"User-Agent": _MB_USER_AGENT}
+            import requests  # type: ignore
+
+            response = requests.head(
+                url,
+                headers=headers,
+                timeout=8,
+                allow_redirects=True,
+                proxies=proxies,
             )
+            return 200 <= int(response.status_code) < 300
+        except Exception:
+            pass
+        try:
+            request = urllib.request.Request(url, method="HEAD", headers=headers)
             with urllib.request.urlopen(request, timeout=8) as response:
                 return 200 <= int(getattr(response, "status", 0)) < 300
         except Exception:
