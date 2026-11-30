@@ -90,7 +90,7 @@ class MusicTagGuard(_PluginBase):
         "并在所有整理通道把艺人统一为 MusicBrainz 规范名；只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.4.2"
+    plugin_version = "0.4.3"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -1267,6 +1267,17 @@ class MusicTagGuard(_PluginBase):
             if record is not None:
                 item.aliases = list(record.aliases)[:8]
 
+        # WS 搜索结果常缺曲目数/总时长，预校验会因此淘汰正确候选；
+        # 对前几个候选补一次专辑详情（宿主失败时走 WS 回退）。
+        for item in candidates[:3]:
+            if item.track_count is not None and item.duration is not None:
+                continue
+            detail = self._fetch_album(item.rgid)
+            if detail is None:
+                continue
+            item.track_count = detail.track_count or item.track_count
+            item.duration = detail.duration or item.duration
+
         logger.info(
             f"【音乐整理优化】AI 候选 {len(candidates)} 个："
             f"{', '.join(item.rgid for item in candidates[:8])}"
@@ -1394,15 +1405,101 @@ class MusicTagGuard(_PluginBase):
             )
         return candidates
 
+    def _mb_ws_json(self, path: str) -> Any:
+        """MusicBrainz WS GET（主站失败自动回退 beta）。"""
+        for root in _MB_WS_ROOTS:
+            url = f"{root}{path}"
+            try:
+                request = urllib.request.Request(
+                    url, headers={"User-Agent": _MB_USER_AGENT}
+                )
+                with urllib.request.urlopen(request, timeout=12) as response:
+                    payload = json.loads(response.read().decode("utf-8"))
+                if payload:
+                    return payload
+            except Exception:
+                continue
+        return None
+
+    def _fetch_album_ws(self, rgid: str) -> Optional[ai_stage.AlbumDetail]:
+        """宿主专辑详情不可用时，直接用 WS release-group + release 组装。"""
+        group = self._mb_ws_json(
+            f"/release-group/{urllib.parse.quote(rgid)}"
+            "?inc=artist-credits+releases&fmt=json"
+        )
+        if not isinstance(group, dict) or not group.get("id"):
+            return None
+        credits = group.get("artist-credit") or []
+        credit_artist = None
+        if credits and isinstance(credits[0], dict):
+            credit_artist = (
+                credits[0].get("name")
+                or (credits[0].get("artist") or {}).get("name")
+            )
+        releases = group.get("releases") or []
+        release = releases[0] if releases and isinstance(releases[0], dict) else None
+        tracks: List[ai_stage.AlbumTrack] = []
+        release_id = None
+        if release:
+            release_id = release.get("id")
+            detail = self._mb_ws_json(
+                f"/release/{urllib.parse.quote(str(release_id))}"
+                "?inc=recordings+artist-credits&fmt=json"
+            )
+            if isinstance(detail, dict):
+                for media in detail.get("media") or []:
+                    disc_number = media.get("position")
+                    for track in media.get("tracks") or []:
+                        length = track.get("length")
+                        track_credits = track.get("artist-credit") or []
+                        track_artist = None
+                        if track_credits and isinstance(track_credits[0], dict):
+                            track_artist = (
+                                track_credits[0].get("name")
+                                or (track_credits[0].get("artist") or {}).get("name")
+                            )
+                        tracks.append(ai_stage.AlbumTrack(
+                            title=track.get("title"),
+                            artist=track_artist or credit_artist,
+                            album_artist=credit_artist,
+                            disc_number=disc_number,
+                            track_number=track.get("position") or track.get("number"),
+                            duration=(float(length) / 1000.0) if length else None,
+                            musicbrainz_release_track_id=track.get("id"),
+                        ))
+        total = sum(item.duration or 0.0 for item in tracks) or None
+        year_text = str(group.get("first-release-date") or "")
+        return ai_stage.AlbumDetail(
+            rgid=rgid,
+            title=group.get("title"),
+            artist=credit_artist,
+            album_artist=credit_artist,
+            year=int(year_text[:4]) if year_text[:4].isdigit() else None,
+            track_count=len(tracks) or None,
+            duration=total,
+            musicbrainz_release_group_id=group.get("id"),
+            musicbrainz_release_id=release_id,
+            cover_url=None,
+            tracks=tracks,
+        )
+
     def _fetch_album(self, rgid: str) -> Optional[ai_stage.AlbumDetail]:
-        """用 rgid 取专辑详情并转换为 AI 落地结构。"""
+        """用 rgid 取专辑详情并转换为 AI 落地结构（宿主失败回退 WS）。"""
+        album = None
         try:
             from app.chain.media import MediaChain  # type: ignore
             from app.schemas.types import MediaSource  # type: ignore
 
             album = MediaChain().get_music_album(MediaSource.MusicBrainz, rgid)
-            if album is None:
-                return None
+        except Exception as error:
+            logger.info(
+                f"【音乐整理优化】宿主专辑详情不可用，尝试 WS 回退"
+                f"（{error.__class__.__name__}）：{rgid}"
+            )
+            album = None
+        if album is None:
+            return self._fetch_album_ws(rgid)
+        try:
             tracks = []
             for item in getattr(album, "tracks", None) or []:
                 tracks.append(ai_stage.AlbumTrack(
