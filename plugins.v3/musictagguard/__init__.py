@@ -88,7 +88,7 @@ class MusicTagGuard(_PluginBase):
         "并在所有整理通道把艺人统一为 MusicBrainz 规范名；只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.3.3"
+    plugin_version = "0.3.4"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -862,11 +862,27 @@ class MusicTagGuard(_PluginBase):
     # ------------------------------------------------------------------ #
     # 目录判定
     # ------------------------------------------------------------------ #
+    def _cache_still_valid(self, cached: GateResult) -> bool:
+        """缓存里的规范名映射是否仍然存在于共享库（记录被删则失效重判）。"""
+        if not cached.normalized_artists:
+            return True
+        try:
+            for primary in cached.normalized_artists.values():
+                if shared_aliases.lookup(primary) is None:
+                    logger.info(
+                        f"【音乐标签闸门】规范名记录已不存在，重新判定目录：{cached.directory}"
+                    )
+                    return False
+        except Exception:
+            # 库不可读时不阻塞整理，按缓存继续
+            return True
+        return True
+
     def _judge_cached(self, directory: Path) -> GateResult:
-        """同一目录内容只判定一次（目录摘要变化时重新判定）。"""
+        """同一目录内容只判定一次（目录摘要变化、或规范名记录被删时重新判定）。"""
         key = gate_cache_key(directory)
         cached = self._gate_cache.get(key)
-        if cached is not None:
+        if cached is not None and self._cache_still_valid(cached):
             return cached
         result = judge_directory(directory)
         with self._lock:
