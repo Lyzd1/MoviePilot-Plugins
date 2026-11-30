@@ -10,6 +10,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import inspect
+import json
 import threading
 import time
 from pathlib import Path
@@ -20,6 +23,7 @@ from app.sdk.logging import logger  # type: ignore
 from app.sdk.plugin import _PluginBase  # type: ignore
 
 from .aliases import DEFAULT_MB_BUDGET, AliasStore
+from .fingerprint import load_expected, verify_fingerprints
 from .cache import TTLCache
 from .httpclient import DeadlineExceeded, HttpClient
 from .lrc import TRANSLATION_MODES, build_lyrics, is_bilingual_lyrics
@@ -90,7 +94,7 @@ class MusicLyricsMulti(_PluginBase):
     plugin_name = "多源歌词"
     plugin_desc = "聚合网易云、QQ 音乐、酷狗歌词，严格匹配并支持双语合并"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.4.4"
+    plugin_version = "1.4.5"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musiclyricsmulti_"
@@ -119,6 +123,8 @@ class MusicLyricsMulti(_PluginBase):
         self._warned_missing_duration = False
         self._lyric_cache = TTLCache(_LYRIC_CACHE_SIZE, _LYRIC_CACHE_TTL)
         self._query_cache = TTLCache(_QUERY_CACHE_SIZE, _QUERY_CACHE_TTL)
+        self._fingerprint_ok = False
+        self._fingerprint_detail = "尚未校验"
 
     # ------------------------------------------------------------------ #
     # 生命周期 / 配置
@@ -160,6 +166,8 @@ class MusicLyricsMulti(_PluginBase):
         if old_http is not None:
             old_http.close()
 
+        self._verify_host_contract()
+
         if not self._providers:
             logger.warning("【多源歌词】未启用任何歌词源，插件将返回空结果")
         else:
@@ -170,6 +178,61 @@ class MusicLyricsMulti(_PluginBase):
                 f"间隔={self._request_interval:g}s，超时={self._timeout}s，"
                 f"最多候选={self._max_candidates}"
             )
+
+    # ------------------------------------------------------------------ #
+    # 宿主歌词契约指纹
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _host_sources() -> Dict[str, Any]:
+        """取需要校验的宿主符号：数据结构 + 调用插件的两个入口。"""
+        from app.chain.lyrics import LyricsChain  # type: ignore
+        from app.domain.context import MusicLyrics  # type: ignore
+
+        return {
+            "MusicLyrics": MusicLyrics,
+            "get_music_lyrics": LyricsChain.get_music_lyrics,
+            "get_music_lyrics_candidates": LyricsChain.get_music_lyrics_candidates,
+        }
+
+    def _verify_host_contract(self) -> None:
+        """校验宿主歌词契约；不一致则拒绝接管，保持 MP 原生行为。"""
+        expected = load_expected(Path(__file__).with_name("source.sha256"))
+        try:
+            sources = self._host_sources()
+            ok, _actual, detail = verify_fingerprints(
+                expected, lambda name: inspect.getsource(sources[name])
+            )
+        except Exception as error:
+            ok, detail = False, f"无法读取宿主源码（{error.__class__.__name__}: {error}）"
+        self._fingerprint_ok = ok
+        self._fingerprint_detail = detail or "一致"
+        if ok:
+            logger.info("【多源歌词】宿主歌词契约校验通过，插件接管歌词")
+            return
+        logger.warning(f"【多源歌词】宿主歌词源码已变化，拒绝接管：{detail}")
+        self._notify_fingerprint_once(self._fingerprint_detail)
+
+    def _notify_fingerprint_once(self, detail: str) -> None:
+        """只发这一条通知；同一指纹只发一次。"""
+        signature = hashlib.sha256(detail.encode("utf-8")).hexdigest()
+        try:
+            previous = self.get_data("fingerprint_notified")
+        except Exception:
+            previous = None
+        if previous == signature:
+            return
+        try:
+            self.post_message(
+                title="多源歌词：MP 歌词源码已变化，插件未启用",
+                text=f"{detail}\n\n已拒绝打补丁，保持 MP 原生行为。",
+            )
+        except Exception as error:
+            logger.warning(f"【多源歌词】发送源码变化通知失败：{error}")
+            return
+        try:
+            self.save_data("fingerprint_notified", signature)
+        except Exception:
+            pass
 
     def get_state(self) -> bool:
         """返回插件总开关状态。"""
@@ -241,6 +304,8 @@ class MusicLyricsMulti(_PluginBase):
         :param music: MetaMusic 或 MusicInfo
         :return: 最佳候选；没有可信结果时返回 None
         """
+        if not self._fingerprint_ok:
+            return None
         candidates = self.music_lyrics_candidates(music)
         if not candidates:
             return None
@@ -255,7 +320,7 @@ class MusicLyricsMulti(_PluginBase):
         :param music: MetaMusic 或 MusicInfo
         :return: 按匹配分降序、源优先级升序排列的候选列表
         """
-        if not self._enabled:
+        if not self._enabled or not self._fingerprint_ok:
             return []
         if not self._providers:
             return []
