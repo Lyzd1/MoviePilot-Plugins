@@ -88,7 +88,7 @@ class MusicTagGuard(_PluginBase):
         "并在所有整理通道把艺人统一为 MusicBrainz 规范名；只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.3.1"
+    plugin_version = "0.3.2"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -963,22 +963,23 @@ class MusicTagGuard(_PluginBase):
             return None
 
     def _http_json(self, url: str) -> Any:
-        """GET JSON（MusicBrainz / TheAudioDB），失败返回 None。"""
+        """GET JSON（MusicBrainz / TheAudioDB）：先直连，再走宿主代理；失败返回 None。"""
         headers = {"User-Agent": _MB_USER_AGENT, "Accept": "application/json"}
         proxies = self._proxy_config()
-        for attempt in range(2):
+        attempts: List[Any] = [None]
+        if proxies:
+            attempts.append(proxies)
+        for proxy in attempts:
             try:
                 import requests  # type: ignore
 
                 response = requests.get(
-                    url, headers=headers, timeout=self._enrich_timeout, proxies=proxies
+                    url, headers=headers, timeout=self._enrich_timeout, proxies=proxy
                 )
                 if response.status_code == 200:
                     return response.json()
             except Exception:
                 pass
-            if attempt == 0:
-                time.sleep(1.0)
         try:
             request = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(request, timeout=self._enrich_timeout) as response:
@@ -987,22 +988,27 @@ class MusicTagGuard(_PluginBase):
             return None
 
     def _http_head_ok(self, url: str) -> bool:
-        """HEAD 检查封面 URL 是否可用（跟随重定向，超时 8s）。"""
+        """HEAD 检查封面 URL 是否可用（直连优先，失败再走代理，跟随重定向）。"""
         headers = {"User-Agent": _MB_USER_AGENT}
         proxies = self._proxy_config()
-        try:
-            import requests  # type: ignore
+        attempts: List[Any] = [None]
+        if proxies:
+            attempts.append(proxies)
+        for proxy in attempts:
+            try:
+                import requests  # type: ignore
 
-            response = requests.head(
-                url,
-                headers=headers,
-                timeout=8,
-                allow_redirects=True,
-                proxies=proxies,
-            )
-            return 200 <= int(response.status_code) < 300
-        except Exception:
-            pass
+                response = requests.head(
+                    url,
+                    headers=headers,
+                    timeout=8,
+                    allow_redirects=True,
+                    proxies=proxy,
+                )
+                if 200 <= int(response.status_code) < 300:
+                    return True
+            except Exception:
+                pass
         try:
             request = urllib.request.Request(url, method="HEAD", headers=headers)
             with urllib.request.urlopen(request, timeout=8) as response:
