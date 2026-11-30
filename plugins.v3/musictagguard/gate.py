@@ -68,7 +68,10 @@ class AudioFacts:
     artists: List[str] = field(default_factory=list)
     album_artist: Optional[str] = None
     track: Optional[int] = None
-    disc: int = 1
+    #: 碟号；标签缺失时为 None（由 P2 多碟判定/补全使用）
+    disc: Optional[int] = None
+    #: 总碟数（DISCTOTAL / TOTALDISCS / DISC_TOTAL）
+    total_discs: Optional[int] = None
     year: Optional[int] = None
     has_cover: bool = False
     duration: Optional[float] = None
@@ -296,7 +299,12 @@ def read_audio_tags(path: str) -> AudioFacts:
         facts.artists = [artist] if artist else []
         facts.album_artist = _first(tags.get("albumartist")) or _first(tags.get("album artist"))
         facts.track = _parse_int(tags.get("tracknumber")) or _parse_int(tags.get("track"))
-        facts.disc = _parse_int(tags.get("discnumber")) or _parse_int(tags.get("disc")) or 1
+        facts.disc = _parse_int(tags.get("discnumber")) or _parse_int(tags.get("disc"))
+        facts.total_discs = (
+            _parse_int(tags.get("disctotal"))
+            or _parse_int(tags.get("totaldiscs"))
+            or _parse_int(tags.get("disc_total"))
+        )
         facts.year = _parse_year(tags.get("date")) or _parse_year(tags.get("year"))
     except Exception:
         return facts
@@ -332,6 +340,23 @@ def directory_year(directory: Path) -> Optional[int]:
     """从目录名提取年份（仅作辅助，不能单独满足年份要求）。"""
     match = re.search(r"((?:19|20)\d{2})", directory.name)
     return int(match.group(1)) if match else None
+
+
+#: 多碟子目录名：CD1 / Disc 2 / 碟03 / DISK1 等（大小写不敏感）
+_DISC_SUBDIR_RE = re.compile(r"^(?:cd|disc|disk|碟)\s*\d+$", re.IGNORECASE)
+
+
+def has_disc_subdirs(directory: Path) -> bool:
+    """目录内是否存在 CD1/Disc1/碟1/DISK1 之类的多碟子目录。"""
+    try:
+        for entry in directory.iterdir():
+            if not entry.is_dir():
+                continue
+            if _DISC_SUBDIR_RE.match(entry.name.strip()):
+                return True
+    except OSError:
+        return False
+    return False
 
 
 def directory_digest(files: Sequence[Path]) -> str:
@@ -496,6 +521,22 @@ def judge_directory(
             result.missing.extend(album_level_missing)
     else:
         result.metadata_ok = True
+
+    # B2. 多碟判定：有 CD1/Disc1 子目录，或标签里出现 ≥2 个不同碟号。
+    # 仅在多碟目录里要求 disc / total_discs，避免把所有单碟专辑判成缺失。
+    disc_values = {facts.disc for facts in facts_list if facts.disc is not None}
+    multi_disc = has_disc_subdirs(dir_path) or len(disc_values) >= 2
+    if multi_disc:
+        disc_missing = any(facts.disc is None for facts in facts_list)
+        total_missing = all(facts.total_discs is None for facts in facts_list)
+        if disc_missing:
+            result.missing.append("disc")
+            result.reasons.append("多碟目录缺少碟号")
+        if total_missing:
+            result.missing.append("total_discs")
+            result.reasons.append("多碟目录缺少总碟数")
+        if disc_missing or total_missing:
+            result.metadata_ok = False
 
     # C. 艺人合规：含汉字/拉丁 → 合规；仅韩文/假名/西里尔 → 可疑需复核。
     # 所有非合辑类艺人都无条件解析一次（resolve_artist 先查本地库，命中不发 MB 请求），

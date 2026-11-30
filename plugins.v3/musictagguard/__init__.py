@@ -51,7 +51,9 @@ except Exception:  # pragma: no cover - 依赖宿主版本
 
 from . import ai as ai_stage
 from . import canonical
+from . import enrich as enrich_stage
 from . import shared_aliases
+from .enrich import Enricher, select_updates
 from .gate import (
     GateResult,
     apply_artist_normalization,
@@ -107,6 +109,11 @@ class MusicTagGuard(_PluginBase):
         self._canonical_artist = True
         self._canonical_all = False
         self._alias_mb_budget = shared_aliases.DEFAULT_MB_BUDGET
+        self._enrich_enabled = True
+        self._enrich_sources = ["musicbrainz", "doubanmusic"]
+        self._enrich_timeout = 12.0
+        self._enrich_min_track_match = 0.7
+        self._enrich_ai_min_confidence = 0.5
 
         self._patch_active = False
         self._entry_dirs: set = set()
@@ -119,6 +126,7 @@ class MusicTagGuard(_PluginBase):
 
         self._gate_cache: Dict[str, GateResult] = {}
         self._ai_cache: Dict[str, ai_stage.AIStageResult] = {}
+        self._enrich_cache: Dict[str, Optional[enrich_stage.EnrichResult]] = {}
         self._pending: Dict[Any, Dict[str, Any]] = {}
         self._notified: set = set()
 
@@ -145,11 +153,30 @@ class MusicTagGuard(_PluginBase):
                 1000,
             )
         )
+        self._enrich_enabled = self._parse_bool(config.get("enrich_missing_metadata"), True)
+        raw_sources = config.get("enrich_sources")
+        if isinstance(raw_sources, (list, tuple)):
+            source_items = [str(item) for item in raw_sources]
+        else:
+            source_items = str(raw_sources or "musicbrainz,doubanmusic").split(",")
+        self._enrich_sources = [
+            item.strip().casefold() for item in source_items if item.strip()
+        ] or ["musicbrainz", "doubanmusic"]
+        self._enrich_timeout = self._parse_float(
+            config.get("enrich_timeout_seconds"), 12.0, 3.0, 60.0
+        )
+        self._enrich_min_track_match = self._parse_float(
+            config.get("enrich_min_track_match"), 0.7, 0.0, 1.0
+        )
+        self._enrich_ai_min_confidence = self._parse_float(
+            config.get("enrich_ai_min_confidence"), 0.5, 0.0, 1.0
+        )
         self._init_alias_store()
 
         self._state = self._load_state()
         self._gate_cache.clear()
         self._ai_cache.clear()
+        self._enrich_cache.clear()
         self._pending.clear()
         self._notified.clear()
         self._patch_active = False
@@ -615,6 +642,27 @@ class MusicTagGuard(_PluginBase):
             if pending is None:
                 return result
             meta, info = result if isinstance(result, tuple) and len(result) == 2 else (None, None)
+            # 元数据补全：即使原生识别已拿到 MB 身份，也先补 CAA 封面/年份/碟号，
+            # 因此必须放在下面 _has_mb_identity 提前返回之前。
+            if meta is not None:
+                try:
+                    enrich_updates = self._enrich_directory(
+                        pending["gate"],
+                        pending["directory"],
+                        meta,
+                        info,
+                        file_path=pending.get("file_path"),
+                    )
+                    if enrich_updates:
+                        ai_stage.apply_updates(meta, info, enrich_updates)
+                        # 后续 AI 失败分支会回退到 pending["local_ctx"]，
+                        # 必须把补全后的 meta/info 同步进去，否则补全结果丢失。
+                        pending["local_ctx"] = (meta, info)
+                except Exception as error:
+                    logger.warning(
+                        f"【音乐标签闸门】元数据补全异常，保留原样"
+                        f"（{error.__class__.__name__}）：{error}"
+                    )
             if self._has_mb_identity(meta) or self._has_mb_identity(info):
                 logger.info(
                     f"【音乐标签闸门】原生识别已获得身份，保留："
@@ -884,6 +932,141 @@ class MusicTagGuard(_PluginBase):
                     f"【音乐标签闸门】已改写内存艺人字段：{updates}；目录 {directory}"
                 )
         return mapping
+
+    # ------------------------------------------------------------------ #
+    # 元数据补全（封面 / 年份 / 碟号）
+    # ------------------------------------------------------------------ #
+    def _build_enricher(self) -> Enricher:
+        """按当前配置组装注入式 Enricher。"""
+        return Enricher(
+            fetch_json=self._http_json,
+            fetch_album_detail=self._fetch_album,
+            head_ok=self._http_head_ok,
+            search_music=self._search_douban_music,
+            ask_llm=self._ask_llm,
+            aliases=self._alias_names_for,
+            cache=self._enrich_cache,
+            timeout=self._enrich_timeout,
+            min_track_match=self._enrich_min_track_match,
+            ai_min_confidence=self._enrich_ai_min_confidence,
+            sources=self._enrich_sources,
+        )
+
+    def _http_json(self, url: str) -> Any:
+        """GET JSON（MusicBrainz / TheAudioDB），失败返回 None。"""
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": _MB_USER_AGENT})
+            with urllib.request.urlopen(request, timeout=self._enrich_timeout) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except Exception:
+            return None
+
+    def _http_head_ok(self, url: str) -> bool:
+        """HEAD 检查封面 URL 是否可用（跟随重定向，超时 8s）。"""
+        try:
+            request = urllib.request.Request(
+                url, method="HEAD", headers={"User-Agent": _MB_USER_AGENT}
+            )
+            with urllib.request.urlopen(request, timeout=8) as response:
+                return 200 <= int(getattr(response, "status", 0)) < 300
+        except Exception:
+            return False
+
+    @staticmethod
+    def _search_douban_music(query: str) -> List[Any]:
+        """按专辑+艺人检索豆瓣音乐专辑（失败返回空）。"""
+        if not query:
+            return []
+        try:
+            from app.chain.media import MediaChain  # type: ignore
+            from app.schemas.types import MUSIC_ENTITY_ALBUM, MediaSource  # type: ignore
+
+            return list(MediaChain().search_music(
+                query,
+                limit=5,
+                media_source={MediaSource.DoubanMusic},
+                music_types={MUSIC_ENTITY_ALBUM},
+            ) or [])
+        except Exception as error:
+            logger.warning(f"【音乐标签闸门】豆瓣音乐搜索失败（{error.__class__.__name__}）：{error}")
+            return []
+
+    def _enrich_directory(
+        self,
+        gate: GateResult,
+        directory: Path,
+        meta: Any,
+        info: Any,
+        *,
+        file_path: Any = None,
+    ) -> Dict[str, Any]:
+        """触发条件满足时补全缺失元数据；只返回需要写入的字段，失败返回空。"""
+        try:
+            if not enrich_stage.needs_enrichment(gate, self._enrich_enabled):
+                return {}
+            path = Path(str(directory))
+            result = enrich_stage.enrich_directory(
+                gate,
+                path,
+                meta,
+                info,
+                enabled=True,
+                enricher_factory=self._build_enricher,
+            )
+            if result is None or not result.updates:
+                return {}
+
+            file_path = file_path or getattr(meta, "path", None) or getattr(info, "path", None)
+            file_name = Path(str(file_path)).name if file_path else None
+            file_facts = None
+            if file_name:
+                for item in gate.files:
+                    if Path(item.path).name == file_name:
+                        file_facts = item
+                        break
+            updates = select_updates(
+                result.updates,
+                meta,
+                info,
+                file_name=file_name,
+                file_facts=file_facts,
+                cover_ok=gate.cover_ok,
+            )
+            if not updates:
+                return {}
+
+            fields = ", ".join(sorted(key for key in updates if key != "disc_numbers"))
+            detail = f"{fields} 来自 {result.source}"
+            if result.evidence:
+                detail += f"（{result.evidence}）"
+            logger.info(f"【音乐标签闸门】元数据补全：{detail}；目录 {path}")
+            if self._dry_run:
+                self._record(path, "补全", "dry-run，仅记录：" + detail)
+                self._notify_dir_once(
+                    path,
+                    "enrich",
+                    f"MusicTagGuard：可补全元数据（dry-run，仅记录）\n{path}",
+                    f"补到字段：{fields}\n来源：{result.source}\n"
+                    + (f"证据：{result.evidence}\n" if result.evidence else "")
+                    + "dry-run 下不写入内存，仅记录。",
+                )
+                return {}
+            self._record(path, "补全", detail)
+            self._notify_dir_once(
+                path,
+                "enrich",
+                f"MusicTagGuard：已补全元数据\n{path}",
+                f"补到字段：{fields}\n来源：{result.source}\n"
+                + (f"证据：{result.evidence}\n" if result.evidence else "")
+                + "仅写入内存 meta/info；封面由宿主 music_poster/with_cover 下载嵌入。",
+            )
+            return updates
+        except Exception as error:
+            logger.warning(
+                f"【音乐标签闸门】元数据补全流程异常，保留原样"
+                f"（{error.__class__.__name__}）：{error}"
+            )
+            return {}
 
     # ------------------------------------------------------------------ #
     # AI 阶段
@@ -1161,6 +1344,10 @@ class MusicTagGuard(_PluginBase):
                 duration=getattr(album, "duration", None),
                 musicbrainz_release_group_id=getattr(album, "musicbrainz_release_group_id", None),
                 tracks=tracks,
+                cover_url=getattr(album, "cover_url", None),
+                release_date=getattr(album, "release_date", None),
+                total_discs=getattr(album, "total_discs", None),
+                musicbrainz_release_id=getattr(album, "musicbrainz_release_id", None),
             )
         except Exception as error:
             logger.warning(
@@ -1373,6 +1560,24 @@ class MusicTagGuard(_PluginBase):
                 }],
             }
 
+        def text_field(model: str, label: str, hint: str) -> Dict[str, Any]:
+            return {
+                "component": "VRow",
+                "content": [{
+                    "component": "VCol",
+                    "props": {"cols": 12, "md": 6},
+                    "content": [{
+                        "component": "VTextField",
+                        "props": {
+                            "model": model,
+                            "label": label,
+                            "hint": hint,
+                            "persistent-hint": True,
+                        },
+                    }],
+                }],
+            }
+
         def number(model: str, label: str, hint: str, step: str) -> Dict[str, Any]:
             return {
                 "component": "VRow",
@@ -1447,6 +1652,34 @@ class MusicTagGuard(_PluginBase):
             "跨进程共享计数；用尽后只查本地别名库（默认 30）",
             "1",
         ))
+        rows.append(switch(
+            "enrich_missing_metadata",
+            "补全缺失元数据",
+            "非 MusicBrainz 命中时按来源顺序补封面/年份/总碟数/碟号，只补空不覆盖（默认开）",
+        ))
+        rows.append(text_field(
+            "enrich_sources",
+            "补全来源顺序",
+            "逗号分隔：musicbrainz,doubanmusic,theaudiodb（默认前两个；TheAudioDB 可选放最后）",
+        ))
+        rows.append(number(
+            "enrich_timeout_seconds",
+            "补全超时（秒）",
+            "单次网络请求超时，范围 3-60（默认 12）",
+            "1",
+        ))
+        rows.append(number(
+            "enrich_min_track_match",
+            "补全最低曲目匹配",
+            "曲目数匹配比例门槛，低于该值不采纳候选（默认 0.7）",
+            "0.05",
+        ))
+        rows.append(number(
+            "enrich_ai_min_confidence",
+            "补全 AI 最低置信度",
+            "候选并列时 AI 裁决的最低置信度（默认 0.5）",
+            "0.05",
+        ))
         rows.append(switch("notify", "发送通知", "按目录聚合，每类事件最多一条"))
         defaults = {
             "enabled": False,
@@ -1458,6 +1691,11 @@ class MusicTagGuard(_PluginBase):
             "canonical_artist": True,
             "canonical_all_channels": True,
             "alias_mb_budget": shared_aliases.DEFAULT_MB_BUDGET,
+            "enrich_missing_metadata": True,
+            "enrich_sources": "musicbrainz,doubanmusic",
+            "enrich_timeout_seconds": 12,
+            "enrich_min_track_match": 0.7,
+            "enrich_ai_min_confidence": 0.5,
             "notify": True,
         }
         return [{"component": "VForm", "content": rows}], defaults
@@ -1520,6 +1758,7 @@ class MusicTagGuard(_PluginBase):
                     {"component": "div", "text": f"dry-run：{'是' if getattr(self, '_dry_run', True) else '否'}"},
                     {"component": "div", "text": f"AI：{'启用' if getattr(self, '_ai_enabled', True) else '关闭'}（超时 {getattr(self, '_ai_timeout', 30):g}s，置信度 ≥ {getattr(self, '_min_confidence', 0.75):g}）"},
                     {"component": "div", "text": f"别名归一化：{'开' if getattr(self, '_normalize_artist', True) else '关'}；规范名改写：{'开' if getattr(self, '_canonical_artist', True) else '关'}；全通道统一：{'开' if getattr(self, '_canonical_all', False) else '关'}；MB 预算：{getattr(self, '_alias_mb_budget', 30)} 次/小时"},
+                    {"component": "div", "text": f"元数据补全：{'开' if getattr(self, '_enrich_enabled', True) else '关'}（来源 {','.join(getattr(self, '_enrich_sources', ['musicbrainz', 'doubanmusic']))}，超时 {getattr(self, '_enrich_timeout', 12):g}s）"},
                     {"component": "div", "text": f"别名库：{shared_aliases.db_path()}"},
                     {"component": "div", "text": f"最近检查：{state.get('checked_at') or '暂无'}"},
                 ],

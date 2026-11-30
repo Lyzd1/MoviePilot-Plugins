@@ -65,6 +65,11 @@ class AlbumDetail:
     duration: Optional[float] = None
     musicbrainz_release_group_id: Optional[str] = None
     tracks: List[AlbumTrack] = field(default_factory=list)
+    #: 以下字段供 P2 元数据补全使用（宿主专辑详情有则带出）
+    cover_url: Optional[str] = None
+    release_date: Optional[str] = None
+    total_discs: Optional[int] = None
+    musicbrainz_release_id: Optional[str] = None
 
 
 @dataclass

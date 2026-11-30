@@ -19,6 +19,7 @@ sys.path.insert(0, str(PLUGIN_DIR))
 
 import ai as ai_stage  # noqa: E402
 import canonical as canonical_mod  # noqa: E402
+import enrich as enrich_mod  # noqa: E402
 import fingerprint as fingerprint_mod  # noqa: E402
 import gate as gate_mod  # noqa: E402
 import shared_aliases as aliases_mod  # noqa: E402
@@ -1159,6 +1160,199 @@ class AITest(TempDBAware):
         self.assertFalse(stage.ok)
         # 失败时调用方不会调用 build_landing/apply_updates
         self.assertEqual((meta.artist, meta.album_artist), before)
+
+
+def enrich_gate(**overrides):
+    """构造补全所需的目录事实（GateResult 兼容的属性集合）。"""
+    data = {
+        "album": "Album",
+        "album_artist": "Adele",
+        "tag_year": None,
+        "track_count": 10,
+        "total_duration": 600.0,
+        "files": [],
+        "missing": [],
+        "cover_ok": True,
+        "directory_year": None,
+        "normalized_artists": {},
+    }
+    data.update(overrides)
+    return SimpleNamespace(**data)
+
+
+class EnrichScoreTest(unittest.TestCase):
+    def test_score_identical_is_high(self):
+        gate = enrich_gate(track_count=10, total_duration=600.0, files=[])
+        candidate = enrich_mod.EnrichCandidate(
+            rgid="rg", track_count=10, duration=600.0
+        )
+        self.assertAlmostEqual(enrich_mod.score_candidate(gate, candidate), 0.7)
+
+    def test_score_one_track_and_six_percent_is_low(self):
+        gate = enrich_gate(track_count=10, total_duration=600.0, files=[])
+        candidate = enrich_mod.EnrichCandidate(
+            rgid="rg", track_count=9, duration=636.0
+        )
+        self.assertAlmostEqual(enrich_mod.score_candidate(gate, candidate), 0.2)
+
+    def test_best_candidate_unique_lead(self):
+        gate = enrich_gate()
+        first = enrich_mod.EnrichCandidate(rgid="a", track_count=10)
+        second = enrich_mod.EnrichCandidate(rgid="b", track_count=10)
+        with mock.patch.object(enrich_mod, "score_candidate", side_effect=[0.80, 0.50]):
+            best, tied = enrich_mod.best_candidate([first, second], gate)
+        self.assertIs(best, first)
+        self.assertEqual([item.rgid for item in tied], ["a"])
+
+    def test_best_candidate_close_scores_are_tied_for_ai(self):
+        gate = enrich_gate()
+        first = enrich_mod.EnrichCandidate(rgid="a", track_count=10)
+        second = enrich_mod.EnrichCandidate(rgid="b", track_count=10)
+        with mock.patch.object(enrich_mod, "score_candidate", side_effect=[0.62, 0.60]):
+            best, tied = enrich_mod.best_candidate([first, second], gate)
+        self.assertIs(best, first)
+        self.assertEqual({item.rgid for item in tied}, {"a", "b"})
+
+    def test_accepts_requires_score_and_track_match(self):
+        gate = enrich_gate(track_count=10)
+        poor = enrich_mod.EnrichCandidate(rgid="a", track_count=5)
+        with mock.patch.object(enrich_mod, "score_candidate", return_value=0.5):
+            self.assertFalse(enrich_mod.accepts(poor, gate))
+        good = enrich_mod.EnrichCandidate(rgid="b", track_count=8)
+        with mock.patch.object(enrich_mod, "score_candidate", return_value=0.8):
+            self.assertTrue(enrich_mod.accepts(good, gate))
+            self.assertFalse(enrich_mod.accepts(poor, gate))
+
+
+class EnrichMappingTest(unittest.TestCase):
+    def test_updates_from_album_only_fills_missing(self):
+        album = SimpleNamespace(
+            year=1999,
+            release_date="1999-01-01",
+            track_count=4,
+            total_discs=2,
+            cover_url="https://cover/front.jpg",
+            tracks=[
+                SimpleNamespace(track_number=1, disc_number=1, duration=200.0),
+                SimpleNamespace(track_number=2, disc_number=2, duration=210.0),
+            ],
+        )
+        files = [
+            AudioFacts(path="/m/01.flac", year=2020, disc=None, track=1),
+            AudioFacts(path="/m/02.flac", year=2020, disc=None, track=2),
+            AudioFacts(path="/m/03.flac", year=2020, disc=1, track=3),
+        ]
+        updates = enrich_mod.updates_from_album(album, files)
+        # 已有 year → 不覆盖
+        self.assertNotIn("year", updates)
+        self.assertEqual(updates["cover_url"], "https://cover/front.jpg")
+        self.assertEqual(updates["release_date"], "1999-01-01")
+        self.assertEqual(updates["total_tracks"], 4)
+        self.assertEqual(updates["total_discs"], 2)
+        # 仅原 disc 为空的文件按曲序写碟号
+        self.assertEqual(updates["disc_numbers"], {"01.flac": 1, "02.flac": 2})
+
+    def test_cover_url_for_order(self):
+        urls = enrich_mod.cover_url_for("rg-1", "rel-1")
+        self.assertEqual(len(urls), 2)
+        self.assertTrue(urls[0].endswith("/release-group/rg-1/front-500"))
+        self.assertTrue(urls[1].endswith("/release/rel-1/front-500"))
+        self.assertEqual(
+            enrich_mod.cover_url_for("rg-1"),
+            ["https://coverartarchive.org/release-group/rg-1/front-500"],
+        )
+
+    def test_updates_from_douban(self):
+        info = SimpleNamespace(cover_url="https://douban/cover.jpg", year=2021)
+        self.assertEqual(
+            enrich_mod.updates_from_douban(info),
+            {"cover_url": "https://douban/cover.jpg", "year": 2021},
+        )
+
+
+class MultiDiscGateTest(unittest.TestCase):
+    def _judge(self, directory, facts_by_name):
+        return gate_mod.judge_directory(
+            directory,
+            reader=make_reader(facts_by_name),
+            mb_verifier=lambda artist, album: False,
+            cover_image_checker=lambda path: False,
+        )
+
+    def test_multi_disc_directory_reports_missing_disc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for name in ("01.flac", "02.flac"):
+                (directory / name).write_bytes(b"fake")
+            (directory / "CD1").mkdir()
+            result = self._judge(directory, {
+                "01.flac": complete_facts(track=1, disc=None, total_discs=None),
+                "02.flac": complete_facts(track=2, disc=None, total_discs=None),
+            })
+        self.assertIn("disc", result.missing)
+        self.assertIn("total_discs", result.missing)
+        self.assertFalse(result.metadata_ok)
+        self.assertIn("多碟目录缺少碟号", "；".join(result.reasons))
+
+    def test_single_disc_directory_does_not_require_disc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for name in ("01.flac", "02.flac"):
+                (directory / name).write_bytes(b"fake")
+            result = self._judge(directory, {
+                "01.flac": complete_facts(track=1, disc=None, total_discs=None),
+                "02.flac": complete_facts(track=2, disc=None, total_discs=None),
+            })
+        self.assertNotIn("disc", result.missing)
+        self.assertTrue(result.metadata_ok)
+
+
+class EnrichTriggerTest(unittest.TestCase):
+    def test_no_missing_does_not_call_enricher(self):
+        factory = mock.Mock()
+        gate = enrich_gate(missing=[], cover_ok=True)
+        result = enrich_mod.enrich_directory(
+            gate, Path("/nonexistent"), None, None,
+            enabled=True, enricher_factory=factory,
+        )
+        self.assertIsNone(result)
+        factory.assert_not_called()
+
+    def test_disabled_does_not_call_enricher(self):
+        factory = mock.Mock()
+        gate = enrich_gate(missing=["cover"], cover_ok=False)
+        result = enrich_mod.enrich_directory(
+            gate, Path("/nonexistent"), None, None,
+            enabled=False, enricher_factory=factory,
+        )
+        self.assertIsNone(result)
+        factory.assert_not_called()
+
+
+class EnrichFailureTest(unittest.TestCase):
+    def test_all_fetchers_raise_returns_none(self):
+        def boom(*args, **kwargs):
+            raise RuntimeError("network down")
+
+        enricher = enrich_mod.Enricher(
+            fetch_json=boom,
+            fetch_album_detail=boom,
+            head_ok=boom,
+            search_music=boom,
+            ask_llm=boom,
+            cache={},
+            timeout=1.0,
+            mb_interval=0.0,
+        )
+        gate = enrich_gate(
+            missing=["cover", "year（标签）"],
+            cover_ok=False,
+            files=[AudioFacts(path="/m/01.flac", track=1, duration=200.0)],
+        )
+        meta = SimpleNamespace(cover_url=None, year=None, path="/m/01.flac")
+        info = SimpleNamespace(cover_url=None, year=None, path="/m/01.flac")
+        result = enricher.enrich(gate, Path("/nonexistent/dir"), meta, info)
+        self.assertIsNone(result)
 
 
 if __name__ == "__main__":

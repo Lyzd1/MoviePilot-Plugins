@@ -41,6 +41,11 @@
 | `canonical_artist` | `true` | 所有艺人（`artist`/`album_artist`）解析到 MusicBrainz 规范名时按段改写；**只写规范名原文，不做繁简转换**（如写 `林俊傑`，繁简交给宿主后续流程）。 |
 | `canonical_all_channels` | `true` | 统一层：在宿主最终落地函数（`_finalize_music_group_context`）里对所有整理通道（MB 身份 / 豆瓣 / 单曲 recording / 手动 / 自动）把 `artist` 与 `album_artist` 改写为 MusicBrainz 规范名，再按宿主 `MUSIC_METADATA_TO_SIMPLIFIED` 开关做繁→简；合辑跳过，失败保留原名。 |
 | `alias_mb_budget` | `30` | MusicBrainz 每小时查询预算（SQLite meta 表跨进程共享）；用尽后只查本地。 |
+| `enrich_missing_metadata` | `true` | 非 MB 命中时补全缺失的封面/年份/总碟数/碟号。 |
+| `enrich_sources` | `musicbrainz,doubanmusic` | 补全来源顺序；可选 `theaudiodb` 放最后。 |
+| `enrich_timeout_seconds` | `12` | 单次补全网络请求超时（3–60s）。 |
+| `enrich_min_track_match` | `0.7` | 采纳 MB 候选所需的最低曲目匹配比例。 |
+| `enrich_ai_min_confidence` | `0.5` | 候选并列时 AI 裁决的最低置信度。 |
 | `notify` | `true` | 是否发送 MP 原生通知；按目录聚合，每类事件最多一条。 |
 
 ### 两个「规范名」开关的关系
@@ -101,9 +106,12 @@
 
 ### B. 元数据（按专辑聚合）
 
-- 每个音频必须有 `title`、`album`、`track`（`disc` 缺省视为 1）；
+- 每个音频必须有 `title`、`album`、`track`；
 - 专辑级必须有 `album` 或 `album_artist`；
 - 专辑级必须有**标签里的** `year`。目录名年份只作为辅助信息，**不能单独满足**；
+- **多碟目录**（存在 `CD1/Disc1/碟1/DISK1` 之类子目录，或标签出现 ≥2 个不同碟号）：
+  任一文件缺 `disc` → 记 `disc`；所有文件缺 `total_discs`（`DISCTOTAL`/`TOTALDISCS`/`DISC_TOTAL`）→ 记 `total_discs`。
+  单碟目录**不要求** `disc`，避免误伤；
 - 艺人：`album_artist` 或 `artists` 至少一个合规（见 C）。
 
 ### C. 艺人合规
@@ -173,6 +181,45 @@
 
 ---
 
+## 元数据补全（封面 / 年份 / 总碟数 / 碟号）
+
+用于非 MusicBrainz 命中（`local_tags` 或豆瓣身份）时补齐缺失元数据，**只补空、不覆盖**。
+
+**触发条件**（`enrich_missing_metadata` 开启且满足任一）：
+
+- 目录判定 `missing` 含 `cover` / `year（标签）` / `total_discs` / `disc`；
+- 或 `cover_ok` 为 `False`。
+
+**来源顺序**（前一级成功即停止；`enrich_sources` 可裁剪，TheAudioDB 可选放最后）：
+
+1. **MusicBrainz 自查**
+   - 已有 `musicbrainz_release_group_id` / `musicbrainz_release_id` / `media_id`
+     身份 → 直接取专辑详情；
+   - 无身份 → 按 `releasegroup:"<album>" AND artist:"<artist>"` 搜索，取前 5 个，
+     按曲目数 / 总时长 / 按曲序时长打分：
+     - 最高分与第二名差 ≥ 0.15 且 `accepts()`（默认分数 ≥ 0.55、曲目匹配 ≥ 0.7）→ 直接采纳；
+     - 多个候选分数接近（差 < 0.1）→ 复用现有 AI 阶段裁决，**只选候选、不编造数据**，
+       最低置信度 `enrich_ai_min_confidence`（默认 0.5）；
+   - 仍缺封面 → 依次 HEAD `coverartarchive.org/release-group/<rgid>/front-500`、
+     `/release/<release_id>/front-500`，**200 才写入**。
+2. **豆瓣音乐兜底**：MB 无可用结果 / CAA 无封面 / 仍缺年份时，
+   `MediaChain().search_music("<album> <artist>", media_source=DoubanMusic)`，
+   专辑名归一化后完全相等或互相包含、且曲目数一致（若豆瓣提供）→ 取 `cover_url` / `year`。
+3. **TheAudioDB（可选）**：仅在前面都没有封面时尝试。
+
+**写回字段**（仅当 meta/info 原值为空）：
+
+- `cover_url`、`year`、`release_date`、`total_tracks`、`total_discs`；
+- 逐文件 `disc_number`（仅原 `disc` 为空且 MB 曲目能唯一匹配到碟号）。
+
+**失败行为**：所有网络调用带超时（默认 12s）并捕获异常，失败返回 `None`、保留原样、
+不阻塞整理；同一目录只查一次（失败也缓存空结果）；MB WS 请求遵守 1 req/s。
+
+**封面落地**：插件只写 `cover_url`，不下载图片；由宿主 `music_poster` / `with_cover`
+负责下载与嵌入。`dry_run` 下只记录、不写入内存。
+
+---
+
 ## 通知（每目录每类事件最多一次）
 
 1. 源码指纹不匹配，闸门未启用（仅在指纹变化时通知一次）；
@@ -180,7 +227,8 @@
 3. 闸门不通过，已尝试识别 / AI（附缺失项）；
 4. AI 身份已修正（C 或 A，附置信度与目标身份）；
 5. AI 超时 / 失败，已放行（附原因）；
-6. move 模式风险提示（确实执行了 AI 修正时）。
+6. move 模式风险提示（确实执行了 AI 修正时）；
+7. 元数据补全（附补到的字段与来源；dry-run 标注「仅记录」）。
 
 `dry_run` 下只发送第 2/3 类（标注「仅记录」），不发送 AI 相关通知；
 别名归一化只在非 dry-run 且 `normalize_artist` / `canonical_artist` 均开启时改写内存字段。
