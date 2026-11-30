@@ -228,13 +228,14 @@
   },
   "MusicTagGuard": {
     "name": "音乐标签闸门",
-    "description": "音乐整理走本地标签前加一道准入闸门：封面/元数据/艺人合规校验，不合规时调用已配置的 LLM 从 MusicBrainz 候选补齐身份；只改内存，不写源文件",
+    "description": "音乐整理走本地标签前加一道准入闸门：封面/元数据/艺人合规校验，不合规时调用已配置的 LLM 从 MusicBrainz 候选补齐身份；并在所有整理通道把艺人统一为 MusicBrainz 规范名；只改内存，不写源文件",
     "labels": "音乐",
-    "version": "0.2.6",
+    "version": "0.3.0",
     "author": "Lyzd1",
     "level": 1,
     "release": true,
     "history": {
+      "v0.3.0": "新增艺人规范名统一层：包装宿主 _finalize_music_group_context，在写标签/生成目录名之前对所有整理通道（本地标签/MB 身份/豆瓣身份/单曲/手动/自动）把 artist 与 album_artist 统一为 MusicBrainz 规范名（artist.name），再按宿主 MUSIC_METADATA_TO_SIMPLIFIED 逐段转简体；按 MB artist id 直查优先、名字整名解析；豆瓣空格串联串仅在全部命中同一位艺人时收拢；合辑跳过、无 ID/解析失败/网络异常一律保留原值；resolve_by_id 增加 7 天本地缓存；源码指纹扩为三个函数；新增 canonical_all_channels 开关（默认开）",
       "v0.2.6": "全部艺人按 MusicBrainz 规范名改写：判定阶段对所有非合辑类艺人（artist/album_artist）无条件解析一次，命中规范名即改写内存字段（JJ Lin → 林俊傑），不再只限可疑艺人；多艺人字段按分隔符切段后逐段替换，未命中段与分隔符原样保留；Various Artists/群星 等直接跳过；只写 MB 规范名原文，不做繁简转换，解析失败/busy 一律保留原名；新增 canonical_artist 开关（默认开）",
       "v0.2.5": "修复同一目录第二次整理不再做别名归一化：目录级去重（_notified）原先把 early-return 放在内存改写之前，导致首次整理改名为 YUQI、第二次退回韩文艺人并生成重复目录；现在去重只作用于日志/计数/state，内存 artist/album_artist 改写每次整理都执行（apply_artist_normalization 本身幂等）",
       "v0.2.1": "共享别名库补充 resolve_by_id（按 MB artist id 直查）、add/update/remove_alias、delete_artist、list_records，供 MusicLyricsMulti 复用同一 SQLite",

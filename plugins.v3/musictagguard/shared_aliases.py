@@ -30,7 +30,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 logger = logging.getLogger("musictagguard.shared_aliases")
@@ -47,10 +47,12 @@ DEFAULT_MB_BUDGET = 30
 _MB_WINDOW_SECONDS = 3600
 
 MB_WS_ROOT = "https://musicbrainz.org/ws/2"
-MB_USER_AGENT = "MusicTagGuard/0.2.0 ( https://github.com/Lyzd1/MoviePilot-Plugins )"
+MB_USER_AGENT = "MusicTagGuard/0.3.0 ( https://github.com/Lyzd1/MoviePilot-Plugins )"
 _MB_DEFAULT_TIMEOUT = 5.0
 #: 503/超时退避：1s/2s/4s，最多重试 3 次
 _MB_RETRY_DELAYS = (1.0, 2.0, 4.0)
+#: 按 MB id 直查的本地缓存有效期（mb_checked_at 在 7 天内直接复用）
+_MB_CACHE_SECONDS = 7 * 24 * 3600
 
 #: 迁移标记（导入 musiclyricsmulti 旧版 JSON 后写 meta）
 MIGRATION_META_KEY = "migrated_from_lyrics"
@@ -329,6 +331,40 @@ def _pick_artist_row(
             best_priority = priority
             best_row = row
     return best_row
+
+
+def lookup_by_mb_id(
+    mb_artist_id: object, *, path: Optional[str] = None
+) -> Optional[ArtistRecord]:
+    """
+    按 MusicBrainz artist id 查本地共享库（不访问网络）。
+
+    任何错误都返回 ``None`` 并记 warning，绝不抛异常。
+    """
+    mbid = str(mb_artist_id or "").strip()
+    if not mbid:
+        return None
+    try:
+        connection = conn(path)
+    except Exception as error:  # 读失败不影响整理
+        logger.warning(f"打开别名库失败，按未命中处理：{error}")
+        return None
+    try:
+        row = connection.execute(
+            "SELECT * FROM artists WHERE mb_artist_id=? ORDER BY id LIMIT 1",
+            (mbid,),
+        ).fetchone()
+        if row is None:
+            return None
+        return _row_to_record(connection, row)
+    except Exception as error:
+        logger.warning(f"读取别名库失败，按未命中处理：{error}")
+        return None
+    finally:
+        try:
+            connection.close()
+        except Exception:
+            pass
 
 
 def lookup(name: object, *, path: Optional[str] = None) -> Optional[ArtistRecord]:
@@ -948,6 +984,15 @@ def resolve_by_id(
     mbid = str(mb_artist_id or "").strip()
     if not mbid:
         return None
+    # 本地缓存：7 天内查过的 MB id 直接复用，避免每个文件都请求 MusicBrainz。
+    cached = lookup_by_mb_id(mbid, path=path)
+    if cached is not None and cached.mb_checked_at:
+        try:
+            fresh = int(time.time()) - int(cached.mb_checked_at) <= _MB_CACHE_SECONDS
+        except (TypeError, ValueError):
+            fresh = False
+        if fresh:
+            return replace(cached, matched_source="cache")
     params = {"inc": "aliases", "fmt": "json"}
     payload, error = _fetch_with_retry(
         f"{MB_WS_ROOT}/artist/{urllib.parse.quote(mbid)}",

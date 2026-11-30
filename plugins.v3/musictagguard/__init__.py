@@ -50,6 +50,7 @@ except Exception:  # pragma: no cover - 依赖宿主版本
     NotificationType = None  # type: ignore
 
 from . import ai as ai_stage
+from . import canonical
 from . import shared_aliases
 from .gate import (
     GateResult,
@@ -57,10 +58,12 @@ from .gate import (
     artist_normalization_enabled,
     decision_for_gate,
     gate_cache_key,
+    is_collective_artist,
     judge_directory,
     now_text,
+    split_artist_field,
 )
-from .fingerprint import load_expected, verify_fingerprints
+from .fingerprint import UNVERIFIED_HASH, load_expected, verify_fingerprints
 
 _RECENT_LIMIT = 20
 _GATE_CACHE_LIMIT = 256
@@ -70,7 +73,7 @@ _PENDING_LIMIT = 64
 _ACTIVE: Optional["MusicTagGuard"] = None
 
 _MB_WS_ROOT = "https://musicbrainz.org/ws/2"
-_MB_USER_AGENT = "MusicTagGuard/0.2.0 ( https://github.com/Lyzd1/MoviePilot-Plugins )"
+_MB_USER_AGENT = "MusicTagGuard/0.3.0 ( https://github.com/Lyzd1/MoviePilot-Plugins )"
 
 
 class MusicTagGuard(_PluginBase):
@@ -79,10 +82,11 @@ class MusicTagGuard(_PluginBase):
     plugin_name = "音乐标签闸门"
     plugin_desc = (
         "音乐整理走本地标签前加一道准入闸门：封面/元数据/艺人合规校验，"
-        "不合规时调用已配置的 LLM 从 MusicBrainz 候选补齐身份；只改内存，不写源文件"
+        "不合规时调用已配置的 LLM 从 MusicBrainz 候选补齐身份；"
+        "并在所有整理通道把艺人统一为 MusicBrainz 规范名；只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.2.6"
+    plugin_version = "0.3.0"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -101,6 +105,7 @@ class MusicTagGuard(_PluginBase):
         self._notify_enabled = True
         self._normalize_artist = True
         self._canonical_artist = True
+        self._canonical_all = False
         self._alias_mb_budget = shared_aliases.DEFAULT_MB_BUDGET
 
         self._patch_active = False
@@ -131,6 +136,7 @@ class MusicTagGuard(_PluginBase):
         self._min_confidence = self._parse_float(config.get("min_confidence"), 0.75, 0.0, 1.0)
         self._normalize_artist = self._parse_bool(config.get("normalize_artist"), True)
         self._canonical_artist = self._parse_bool(config.get("canonical_artist"), True)
+        self._canonical_all = self._parse_bool(config.get("canonical_all_channels"), True)
         self._alias_mb_budget = int(
             self._parse_float(
                 config.get("alias_mb_budget"),
@@ -293,17 +299,31 @@ class MusicTagGuard(_PluginBase):
         from app.chain.transfer import music as music_module  # type: ignore
 
         expected = load_expected(Path(__file__).with_name("source.sha256"))
+        finalize_unverified = (
+            expected.get("_finalize_music_group_context") == UNVERIFIED_HASH
+        )
 
         # 已安装过补丁时，校验必须针对原生函数，而不是包装函数。
         orig_local = getattr(music_module, "_musictagguard_orig_local", None)
         orig_recognize = getattr(music_module, "_musictagguard_orig_recognize", None)
+        orig_finalize = getattr(music_module, "_musictagguard_orig_finalize", None)
         if orig_local is None:
             orig_local = music_module._local_music_context
         if orig_recognize is None:
             orig_recognize = music_module._recognize_music_batch_file
+        if orig_finalize is None:
+            orig_finalize = music_module._finalize_music_group_context
+
+        targets = {
+            "_local_music_context": orig_local,
+            "_recognize_music_batch_file": orig_recognize,
+            "_finalize_music_group_context": orig_finalize,
+        }
 
         def get_source(name: str) -> str:
-            target = orig_local if name == "_local_music_context" else orig_recognize
+            target = targets.get(name)
+            if target is None:
+                raise AttributeError(name)
             return inspect.getsource(target)
 
         ok, actual, detail = verify_fingerprints(expected, get_source)
@@ -315,33 +335,63 @@ class MusicTagGuard(_PluginBase):
             return False
 
         current_local = getattr(music_module, "_local_music_context", None)
-        if getattr(current_local, "__musictagguard__", False):
+        current_recognize = getattr(music_module, "_recognize_music_batch_file", None)
+        current_finalize = getattr(music_module, "_finalize_music_group_context", None)
+        local_patched = bool(getattr(current_local, "__musictagguard__", False))
+        recognize_patched = bool(getattr(current_recognize, "__musictagguard__", False))
+        finalize_patched = bool(getattr(current_finalize, "__musictagguard__", False))
+        if local_patched and recognize_patched and finalize_patched:
             return True
+        if finalize_unverified:
+            logger.warning(
+                "【音乐标签闸门】_finalize_music_group_context 指纹尚未生成，"
+                "已跳过源码校验并安装统一层；请在 MP 容器内按 README 生成后填入 source.sha256"
+            )
 
-        @functools.wraps(orig_local)
-        def local_wrapper(*args: Any, **kwargs: Any) -> Any:
-            # 从宿主模块读取当前实例：插件 reload 会重建本模块，
-            # 闭包里的 _ACTIVE 会停留在旧实例（旧配置），导致闸门静默失效。
-            plugin = getattr(music_module, "_musictagguard_active", None)
-            if plugin is None:
-                return orig_local(*args, **kwargs)
-            return plugin._patched_local(orig_local, *args, **kwargs)
+        local_wrapper = current_local
+        recognize_wrapper = current_recognize
+        finalize_wrapper = current_finalize
 
-        @functools.wraps(orig_recognize)
-        def recognize_wrapper(*args: Any, **kwargs: Any) -> Any:
-            plugin = getattr(music_module, "_musictagguard_active", None)
-            if plugin is None:
-                return orig_recognize(*args, **kwargs)
-            return plugin._patched_recognize(orig_recognize, *args, **kwargs)
+        if not local_patched:
+            @functools.wraps(orig_local)
+            def local_wrapper(*args: Any, **kwargs: Any) -> Any:  # type: ignore[misc]
+                # 从宿主模块读取当前实例：插件 reload 会重建本模块，
+                # 闭包里的 _ACTIVE 会停留在旧实例（旧配置），导致闸门静默失效。
+                plugin = getattr(music_module, "_musictagguard_active", None)
+                if plugin is None:
+                    return orig_local(*args, **kwargs)
+                return plugin._patched_local(orig_local, *args, **kwargs)
 
-        # 标记避免重复包装；同时保存原生函数供下次校验使用。
+            setattr(local_wrapper, "__musictagguard__", True)
+            music_module._local_music_context = local_wrapper
+
+        if not recognize_patched:
+            @functools.wraps(orig_recognize)
+            def recognize_wrapper(*args: Any, **kwargs: Any) -> Any:  # type: ignore[misc]
+                plugin = getattr(music_module, "_musictagguard_active", None)
+                if plugin is None:
+                    return orig_recognize(*args, **kwargs)
+                return plugin._patched_recognize(orig_recognize, *args, **kwargs)
+
+            setattr(recognize_wrapper, "__musictagguard__", True)
+            music_module._recognize_music_batch_file = recognize_wrapper
+
+        if not finalize_patched:
+            @functools.wraps(orig_finalize)
+            def finalize_wrapper(*args: Any, **kwargs: Any) -> Any:  # type: ignore[misc]
+                plugin = getattr(music_module, "_musictagguard_active", None)
+                if plugin is None:
+                    return orig_finalize(*args, **kwargs)
+                return plugin._patched_finalize(orig_finalize, *args, **kwargs)
+
+            setattr(finalize_wrapper, "__musictagguard__", True)
+            music_module._finalize_music_group_context = finalize_wrapper
+
+        # 保存原生函数供下次校验使用。
         music_module._musictagguard_orig_local = orig_local
         music_module._musictagguard_orig_recognize = orig_recognize
-        music_module._local_music_context = local_wrapper
-        music_module._recognize_music_batch_file = recognize_wrapper
+        music_module._musictagguard_orig_finalize = orig_finalize
         music_module._musictagguard_installed = True
-        setattr(local_wrapper, "__musictagguard__", True)
-        setattr(recognize_wrapper, "__musictagguard__", True)
 
         # 兼容宿主已绑定到旧模块对象的函数：filter 等模块在导入时保存了
         # resolve_music_batch_file_context 的函数对象，其 __globals__ 可能属于
@@ -354,10 +404,13 @@ class MusicTagGuard(_PluginBase):
                 continue
             if "_local_music_context" not in globals_dict:
                 continue
-            if globals_dict.get("_local_music_context") is local_wrapper:
-                continue
             globals_dict["_local_music_context"] = local_wrapper
             globals_dict["_recognize_music_batch_file"] = recognize_wrapper
+            if (
+                "_finalize_music_group_context" in globals_dict
+                and getattr(finalize_wrapper, "__musictagguard__", False)
+            ):
+                globals_dict["_finalize_music_group_context"] = finalize_wrapper
             patched_globals += 1
         if patched_globals:
             logger.info(f"【音乐标签闸门】已同步补丁到 {patched_globals} 个旧模块命名空间")
@@ -641,6 +694,121 @@ class MusicTagGuard(_PluginBase):
             )
             if pending is not None:
                 return pending["local_ctx"]
+            return result
+
+    # ------------------------------------------------------------------ #
+    # 补丁入口三：最终落地（所有整理通道）
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _recognition_blocked(info: Any) -> bool:
+        """宿主识别是否处于阻断态（失败/被拦截时不做规范名改写）。"""
+        raw = getattr(info, "raw_data", None)
+        status = ""
+        if isinstance(raw, dict):
+            recognition = raw.get("recognition") or {}
+            if isinstance(recognition, dict):
+                status = str(recognition.get("status") or "")
+        if not status:
+            return False
+        try:
+            from app.chain.transfer.music import (  # type: ignore
+                BLOCKING_MUSIC_RECOGNITION_STATES as states,
+            )
+        except Exception:
+            states = None
+        if states:
+            try:
+                return status in states
+            except TypeError:
+                pass
+        return status.casefold() in ("failed", "blocked")
+
+    @staticmethod
+    def _finalize_directory(args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Path:
+        """取本次落地文件所在目录（item.path 的父目录）。"""
+        item = args[2] if len(args) > 2 else kwargs.get("item")
+        path = str(getattr(item, "path", "") or "")
+        return Path(path).parent if path else Path("")
+
+    @staticmethod
+    def _resolve_by_id_record(mbid: str) -> Any:
+        """按 MB artist id 查规范名（共享库缓存 + 网络），异常按未命中。"""
+        try:
+            return shared_aliases.resolve_by_id(mbid)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _simplify_enabled() -> bool:
+        """宿主是否开启「元数据繁转简」。"""
+        try:
+            from app.sdk.config import settings  # type: ignore
+
+            return bool(getattr(settings, "MUSIC_METADATA_TO_SIMPLIFIED", False))
+        except Exception:
+            return False
+
+    @staticmethod
+    def _simplify_value(value: str) -> str:
+        """对艺人字段逐段做繁→简（保留分隔符）；失败原样返回。"""
+        try:
+            from app.foundation.text import convert  # type: ignore
+        except Exception:
+            return value
+        try:
+            pieces: List[str] = []
+            for separator, fragment in split_artist_field(value):
+                pieces.append(separator + str(convert(fragment, "zh-hans")))
+            return "".join(pieces)
+        except Exception:
+            return value
+
+    def _patched_finalize(self, orig: Any, *args: Any, **kwargs: Any) -> Any:
+        """最终落地后统一 artist/album_artist 为 MusicBrainz 规范名。"""
+        result = orig(*args, **kwargs)  # 原生异常照常抛出
+        try:
+            if not self._enabled or not self._canonical_all:
+                return result
+            if not isinstance(result, tuple) or len(result) != 2:
+                return result
+            meta, info = result
+            if self._recognition_blocked(info):
+                return result
+            updates = canonical.normalize_artist_fields(
+                meta,
+                info,
+                resolve_by_name=self._alias_lookup,
+                resolve_by_id=self._resolve_by_id_record,
+                is_collective=is_collective_artist,
+            )
+            if not updates:
+                return result
+
+            final_updates = dict(updates)
+            if self._simplify_enabled():
+                for key, value in updates.items():
+                    converted = self._simplify_value(value)
+                    if converted and converted != value:
+                        final_updates[key] = converted
+            ai_stage.apply_updates(meta, info, final_updates)
+
+            directory = self._finalize_directory(args, kwargs)
+            mapping = "，".join(f"{key}: {value}" for key, value in final_updates.items())
+            key_notified = (str(directory), "canonical")
+            with self._lock:
+                first_hit = key_notified not in self._notified
+                if first_hit:
+                    self._notified.add(key_notified)
+            if first_hit:
+                logger.info(f"【音乐标签闸门】规范名统一：{mapping}；目录 {directory}")
+            else:
+                logger.debug(f"【音乐标签闸门】规范名统一（重复目录）：{mapping}；目录 {directory}")
+            return result
+        except Exception as error:  # 补丁自身绝不改变宿主行为
+            logger.warning(
+                f"【音乐标签闸门】规范名统一异常，保留原值"
+                f"（{error.__class__.__name__}）：{error}"
+            )
             return result
 
     # ------------------------------------------------------------------ #
@@ -1267,6 +1435,12 @@ class MusicTagGuard(_PluginBase):
             "使用 MusicBrainz 规范名改写艺人",
             "所有艺人解析到 MB 规范名时按段改写 artist/album_artist；只写规范名原文，不做繁简转换（默认开）",
         ))
+        rows.append(switch(
+            "canonical_all_channels",
+            "统一所有通道的艺人规范名",
+            "对所有整理通道（含 MB 身份/豆瓣/单曲/手动）把 artist 与 album_artist "
+            "改写为 MusicBrainz 规范名，再按宿主开关转简体；合辑跳过，失败保留原名（默认开）",
+        ))
         rows.append(number(
             "alias_mb_budget",
             "MusicBrainz 每小时预算",
@@ -1282,6 +1456,7 @@ class MusicTagGuard(_PluginBase):
             "min_confidence": 0.75,
             "normalize_artist": True,
             "canonical_artist": True,
+            "canonical_all_channels": True,
             "alias_mb_budget": shared_aliases.DEFAULT_MB_BUDGET,
             "notify": True,
         }
@@ -1344,7 +1519,7 @@ class MusicTagGuard(_PluginBase):
                     {"component": "div", "text": f"源码指纹：{fingerprint_text}"},
                     {"component": "div", "text": f"dry-run：{'是' if getattr(self, '_dry_run', True) else '否'}"},
                     {"component": "div", "text": f"AI：{'启用' if getattr(self, '_ai_enabled', True) else '关闭'}（超时 {getattr(self, '_ai_timeout', 30):g}s，置信度 ≥ {getattr(self, '_min_confidence', 0.75):g}）"},
-                    {"component": "div", "text": f"别名归一化：{'开' if getattr(self, '_normalize_artist', True) else '关'}；规范名改写：{'开' if getattr(self, '_canonical_artist', True) else '关'}；MB 预算：{getattr(self, '_alias_mb_budget', 30)} 次/小时"},
+                    {"component": "div", "text": f"别名归一化：{'开' if getattr(self, '_normalize_artist', True) else '关'}；规范名改写：{'开' if getattr(self, '_canonical_artist', True) else '关'}；全通道统一：{'开' if getattr(self, '_canonical_all', False) else '关'}；MB 预算：{getattr(self, '_alias_mb_budget', 30)} 次/小时"},
                     {"component": "div", "text": f"别名库：{shared_aliases.db_path()}"},
                     {"component": "div", "text": f"最近检查：{state.get('checked_at') or '暂无'}"},
                 ],

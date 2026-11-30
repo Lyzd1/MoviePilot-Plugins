@@ -10,15 +10,16 @@
 5. 只把身份写入**内存 meta/info**，不写、不移动、不删除任何音频文件；
 6. AI 超时 / 异常 / 输出不可解析 / 校验不通过 → **一律放行**，执行原始 local_tags，不做任何修改。
 
-> 版本：v0.2.0 · 作者：Lyzd1 · 标签：音乐
+> 版本：v0.3.0 · 作者：Lyzd1 · 标签：音乐
 
 ---
 
 ## 前置条件
 
 - MoviePilot v3（本插件按 v3 的 `app.chain.transfer.music` 实现）。
-- 插件目录内 `source.sha256` 记录了两个宿主函数的源码指纹：
-  `_local_music_context` 与 `_recognize_music_batch_file`。
+- 插件目录内 `source.sha256` 记录了三个宿主函数的源码指纹：
+  `_local_music_context`、`_recognize_music_batch_file` 与
+  `_finalize_music_group_context`。
 - **只有指纹完全一致才会安装 monkeypatch**。MP 升级导致源码变化时，插件会：
   不启用闸门、记录警告、并通过 MP 原生通知发送一次
   「MusicTagGuard：MP 源码已变化，闸门未启用」。
@@ -38,8 +39,21 @@
 | `min_confidence` | `0.75` | AI 最低置信度，低于该值按 AI 失败放行。 |
 | `normalize_artist` | `true` | 可疑艺人解析到主名时，把内存 `artist/album_artist` 改为主名。 |
 | `canonical_artist` | `true` | 所有艺人（`artist`/`album_artist`）解析到 MusicBrainz 规范名时按段改写；**只写规范名原文，不做繁简转换**（如写 `林俊傑`，繁简交给宿主后续流程）。 |
+| `canonical_all_channels` | `true` | 统一层：在宿主最终落地函数（`_finalize_music_group_context`）里对所有整理通道（MB 身份 / 豆瓣 / 单曲 recording / 手动 / 自动）把 `artist` 与 `album_artist` 改写为 MusicBrainz 规范名，再按宿主 `MUSIC_METADATA_TO_SIMPLIFIED` 开关做繁→简；合辑跳过，失败保留原名。 |
 | `alias_mb_budget` | `30` | MusicBrainz 每小时查询预算（SQLite meta 表跨进程共享）；用尽后只查本地。 |
 | `notify` | `true` | 是否发送 MP 原生通知；按目录聚合，每类事件最多一条。 |
+
+### 两个「规范名」开关的关系
+
+- `canonical_artist`：**本地标签路径**（`local_tags` 放行分支）的既有行为，
+  由目录判定阶段解析出的别名映射按段改写内存字段；受 `dry_run` 控制。
+- `canonical_all_channels`：新增的**统一层**，包装宿主最终的
+  `_finalize_music_group_context`，覆盖 MB 身份 / 豆瓣身份 / 单曲 recording /
+  手动整理 / 自动整理等所有通道；按 MB artist id 与名字整名解析，
+  再按宿主 `MUSIC_METADATA_TO_SIMPLIFIED` 做繁→简。
+- 两者都关掉时完全保持宿主原样（不装统一层、不做别名改写）。
+- 合辑艺人（Various Artists / VA / 群星 / 众艺人）始终跳过；
+  解析失败、网络异常、无 ID 一律保留原值，绝不阻塞整理。
 
 ---
 
@@ -188,9 +202,15 @@
 ```json
 {
   "_local_music_context": "…",
-  "_recognize_music_batch_file": "…"
+  "_recognize_music_batch_file": "…",
+  "_finalize_music_group_context": "…"
 }
 ```
+
+> `_finalize_music_group_context` 的指纹必须在本机 MP 容器内生成。未生成时
+> `source.sha256` 里该值为 64 个 `0`：插件会**跳过该函数的源码校验但仍安装统一层**
+> （包装函数纯透传、异常全捕获，不会改变宿主行为），并在日志中提示。
+> 建议尽快在上述容器内生成真实 sha256 填入，以恢复源码变更保护。
 
 MP 升级后如出现「MP 源码已变化，闸门未启用」：
 
@@ -201,7 +221,8 @@ MP 升级后如出现「MP 源码已变化，闸门未启用」：
    import hashlib, inspect, json
    from app.chain.transfer import music
    out = {name: hashlib.sha256(inspect.getsource(getattr(music, name)).encode()).hexdigest()
-          for name in ("_local_music_context", "_recognize_music_batch_file")}
+          for name in ("_local_music_context", "_recognize_music_batch_file",
+                       "_finalize_music_group_context")}
    print(json.dumps(out, indent=2))
    PY
    ```

@@ -159,6 +159,7 @@ _COLLECTIVE_ARTIST_KEYS = frozenset({
     "群星",
     "众艺人",
     "众星",
+    "合辑",
 })
 
 

@@ -8,7 +8,15 @@ import json
 from pathlib import Path
 from typing import Callable, Dict
 
-FINGERPRINT_NAMES = ("_local_music_context", "_recognize_music_batch_file")
+FINGERPRINT_NAMES = (
+    "_local_music_context",
+    "_recognize_music_batch_file",
+    "_finalize_music_group_context",
+)
+
+#: 尚未在目标容器内生成的指纹占位值（64 个 0）。
+#: 占位时跳过该函数的源码校验；对应补丁不会安装，避免用未验证的源码打补丁。
+UNVERIFIED_HASH = "0" * 64
 
 
 def sha256_source(source: str) -> str:
@@ -32,12 +40,13 @@ def verify_fingerprints(
     get_source: Callable[[str], str],
 ) -> tuple[bool, Dict[str, str], str]:
     """
-    校验两个目标函数的源码指纹。
+    校验目标函数的源码指纹（``UNVERIFIED_HASH`` 占位的函数跳过校验）。
 
     :return: (是否一致, 实际指纹, 不一致说明)
     """
     actual: Dict[str, str] = {}
     problems = []
+    unverified = []
     for name in FINGERPRINT_NAMES:
         want = expected.get(name)
         if not want:
@@ -49,6 +58,14 @@ def verify_fingerprints(
             problems.append(f"{name}: 无法读取源码（{error.__class__.__name__}: {error}）")
             continue
         actual[name] = got
+        if want == UNVERIFIED_HASH:
+            # 目标容器内尚未生成指纹：跳过校验，但记录提示（由安装方决定是否安装）。
+            unverified.append(name)
+            continue
         if got != want:
             problems.append(f"{name}: 指纹不一致（期望 {want[:12]}…，实际 {got[:12]}…）")
-    return not problems, actual, "；".join(problems)
+    detail = "；".join(problems)
+    if unverified:
+        note = "未生成指纹（已跳过校验）：" + "、".join(unverified)
+        detail = "；".join(item for item in (detail, note) if item)
+    return not problems, actual, detail

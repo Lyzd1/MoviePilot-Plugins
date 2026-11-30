@@ -11,12 +11,14 @@ import unittest
 import urllib.error
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1] / "plugins.v3" / "musictagguard"
 sys.path.insert(0, str(PLUGIN_DIR))
 
 import ai as ai_stage  # noqa: E402
+import canonical as canonical_mod  # noqa: E402
 import fingerprint as fingerprint_mod  # noqa: E402
 import gate as gate_mod  # noqa: E402
 import shared_aliases as aliases_mod  # noqa: E402
@@ -80,21 +82,47 @@ class FingerprintTest(unittest.TestCase):
         expected = {
             "_local_music_context": fingerprint_mod.sha256_source("def a(): pass"),
             "_recognize_music_batch_file": fingerprint_mod.sha256_source("def b(): pass"),
+            "_finalize_music_group_context": fingerprint_mod.sha256_source("def c(): pass"),
         }
-        sources = {"_local_music_context": "def a(): pass", "_recognize_music_batch_file": "def b(): pass"}
+        sources = {
+            "_local_music_context": "def a(): pass",
+            "_recognize_music_batch_file": "def b(): pass",
+            "_finalize_music_group_context": "def c(): pass",
+        }
         ok, actual, detail = fingerprint_mod.verify_fingerprints(expected, sources.get)
         self.assertTrue(ok, detail)
         self.assertEqual(actual["_local_music_context"], expected["_local_music_context"])
+        self.assertEqual(len(fingerprint_mod.FINGERPRINT_NAMES), 3)
 
     def test_mismatch(self):
         expected = {
             "_local_music_context": fingerprint_mod.sha256_source("def a(): pass"),
             "_recognize_music_batch_file": fingerprint_mod.sha256_source("def b(): pass"),
+            "_finalize_music_group_context": fingerprint_mod.sha256_source("def c(): pass"),
         }
-        sources = {"_local_music_context": "def a(): pass", "_recognize_music_batch_file": "def changed(): pass"}
+        sources = {
+            "_local_music_context": "def a(): pass",
+            "_recognize_music_batch_file": "def changed(): pass",
+            "_finalize_music_group_context": "def c(): pass",
+        }
         ok, _actual, detail = fingerprint_mod.verify_fingerprints(expected, sources.get)
         self.assertFalse(ok)
         self.assertIn("_recognize_music_batch_file", detail)
+
+    def test_unverified_hash_is_skipped(self):
+        expected = {
+            "_local_music_context": fingerprint_mod.sha256_source("def a(): pass"),
+            "_recognize_music_batch_file": fingerprint_mod.sha256_source("def b(): pass"),
+            "_finalize_music_group_context": fingerprint_mod.UNVERIFIED_HASH,
+        }
+        sources = {
+            "_local_music_context": "def a(): pass",
+            "_recognize_music_batch_file": "def b(): pass",
+            "_finalize_music_group_context": "def whatever(): pass",
+        }
+        ok, _actual, detail = fingerprint_mod.verify_fingerprints(expected, sources.get)
+        self.assertTrue(ok, detail)
+        self.assertIn("未生成指纹", detail)
 
     def test_shipped_fingerprint_file_is_complete(self):
         expected = fingerprint_mod.load_expected(PLUGIN_DIR / "source.sha256")
@@ -326,6 +354,29 @@ class ManualMaintenanceTest(TempDBAware):
         self.assertIsNone(
             aliases_mod.resolve_by_id("mb-x", path=self.db_path, fetch_json=broken)
         )
+
+    def test_resolve_by_id_uses_local_cache(self):
+        calls = []
+
+        def fake(url, params, timeout):
+            calls.append((url, params))
+            return {"id": "mb-yuqi", "name": "YUQI", "aliases": [{"name": "우기"}]}
+
+        first = aliases_mod.resolve_by_id("mb-yuqi", path=self.db_path, fetch_json=fake)
+        self.assertEqual(first.primary_name, "YUQI")
+        self.assertEqual(len(calls), 1)
+
+        # 7 天内再次直查不再请求 MusicBrainz
+        second = aliases_mod.resolve_by_id("mb-yuqi", path=self.db_path, fetch_json=fake)
+        self.assertEqual(second.primary_name, "YUQI")
+        self.assertEqual(second.mb_artist_id, "mb-yuqi")
+        self.assertEqual(second.matched_source, "cache")
+        self.assertEqual(len(calls), 1)
+
+        # lookup_by_mb_id 也可直接读缓存
+        cached = aliases_mod.lookup_by_mb_id("mb-yuqi", path=self.db_path)
+        self.assertEqual(cached.primary_name, "YUQI")
+        self.assertEqual({entry["value"] for entry in cached.alias_entries}, {"우기"})
 
     def test_add_update_remove_delete(self):
         self.assertTrue(aliases_mod.add_alias("新歌手", "AliasA", "manual", path=self.db_path))
@@ -613,6 +664,136 @@ class CanonicalArtistTest(unittest.TestCase):
         self.assertFalse(gate_mod.artist_normalization_enabled(True, False, False))
         self.assertFalse(gate_mod.artist_normalization_enabled(False, True, False))
         self.assertFalse(gate_mod.artist_normalization_enabled(True, True, True))
+
+
+class CanonicalNormalizeTest(unittest.TestCase):
+    """规范名统一层（注入假 resolver，不联网、不依赖宿主）。"""
+
+    @staticmethod
+    def _meta(artist=None, album_artist=None):
+        return SimpleNamespace(artist=artist, album_artist=album_artist)
+
+    @staticmethod
+    def _info(artist_ids=None):
+        return SimpleNamespace(artist_ids=list(artist_ids or []))
+
+    def _normalize(self, meta, info=None, resolver=None, by_id=None):
+        return canonical_mod.normalize_artist_fields(
+            meta,
+            info,
+            resolve_by_name=resolver,
+            resolve_by_id=by_id,
+            is_collective=gate_mod.is_collective_artist,
+        )
+
+    def test_single_artist_forms(self):
+        jj = artist_record("林俊傑", aliases=["林俊杰", "JJ Lin"])
+
+        def resolver(name):
+            return jj if name in ("JJ Lin", "JJ Lin (林俊杰)", "林俊杰") else None
+
+        self.assertEqual(
+            self._normalize(self._meta(artist="JJ Lin"), resolver=resolver),
+            {"artist": "林俊傑"},
+        )
+        self.assertEqual(
+            self._normalize(self._meta(artist="JJ Lin (林俊杰)"), resolver=resolver),
+            {"artist": "林俊傑"},
+        )
+        # 未命中：保持原样
+        self.assertEqual(
+            self._normalize(self._meta(artist="MOE (消除联萌)"), resolver=resolver), {}
+        )
+
+    def test_multi_artist_segment_replacement(self):
+        jj = artist_record("林俊傑", aliases=["林俊杰", "JJ Lin"])
+
+        def resolver(name):
+            return jj if name == "JJ Lin (林俊杰)" else None
+
+        updates = self._normalize(
+            self._meta(artist="JJ Lin (林俊杰), MOE (消除联萌)"), resolver=resolver
+        )
+        self.assertEqual(updates, {"artist": "林俊傑, MOE (消除联萌)"})
+
+    def test_album_artist_slash_replacement(self):
+        jj = artist_record("林俊傑", aliases=["林俊杰", "JJ Lin"])
+
+        def resolver(name):
+            return jj if name in ("JJ Lin", "林俊杰") else None
+
+        updates = self._normalize(
+            self._meta(album_artist="JJ Lin / 林俊杰"), resolver=resolver
+        )
+        self.assertEqual(updates, {"album_artist": "林俊傑 / 林俊傑"})
+
+    def test_douban_space_joined_string(self):
+        iu = artist_record("IU", aliases=["李知恩", "아이유"])
+        jay = artist_record("周杰倫", aliases=["周杰伦"])
+
+        def resolver(name):
+            if name in ("李知恩", "IU", "아이유"):
+                return iu
+            if name in ("周杰倫", "周杰伦"):
+                return jay
+            return None
+
+        self.assertEqual(
+            self._normalize(self._meta(artist="李知恩 IU 아이유 IU"), resolver=resolver),
+            {"artist": "IU"},
+        )
+        # 多个不同 primary：不误拆，保持原样
+        self.assertEqual(
+            self._normalize(self._meta(artist="李知恩 周杰倫"), resolver=resolver), {}
+        )
+
+    def test_collective_artists_are_skipped(self):
+        calls = []
+
+        def resolver(name):
+            calls.append(name)
+            return artist_record("X")
+
+        self.assertEqual(
+            self._normalize(
+                self._meta(artist="Various Artists", album_artist="群星"), resolver=resolver
+            ),
+            {},
+        )
+        self.assertEqual(calls, [])
+
+    def test_id_resolution_seeds_canonical_names(self):
+        iu = artist_record("IU", aliases=["李知恩", "아이유"])
+        self.assertEqual(
+            self._normalize(
+                self._meta(artist="李知恩"),
+                info=self._info(["mb-iu"]),
+                resolver=lambda name: None,
+                by_id=lambda mbid: iu if mbid == "mb-iu" else None,
+            ),
+            {"artist": "IU"},
+        )
+
+    def test_idempotent(self):
+        jj = artist_record("林俊傑", aliases=["林俊杰", "JJ Lin"])
+
+        def resolver(name):
+            return jj if name in ("JJ Lin", "林俊傑") else None
+
+        first = self._normalize(self._meta(artist="JJ Lin"), resolver=resolver)
+        self.assertEqual(first, {"artist": "林俊傑"})
+        self.assertEqual(
+            self._normalize(self._meta(artist=first["artist"]), resolver=resolver), {}
+        )
+
+    def test_resolver_failure_keeps_original(self):
+        def broken(name):
+            raise RuntimeError("mb down")
+
+        self.assertEqual(self._normalize(self._meta(artist="JJ Lin"), resolver=broken), {})
+        self.assertEqual(
+            self._normalize(self._meta(artist="JJ Lin"), resolver=lambda name: None), {}
+        )
 
 
 class CanonicalArtistGateTest(GateFixture):
