@@ -75,6 +75,8 @@ _PENDING_LIMIT = 64
 _ACTIVE: Optional["MusicTagGuard"] = None
 
 _MB_WS_ROOT = "https://musicbrainz.org/ws/2"
+#: 主站 503/超时时自动尝试 beta（同一 WS 接口，数据略有延迟）
+_MB_WS_ROOTS = ("https://musicbrainz.org/ws/2", "https://beta.musicbrainz.org/ws/2")
 _MB_USER_AGENT = "MusicTagGuard/0.3.0 ( https://github.com/Lyzd1/MoviePilot-Plugins )"
 
 
@@ -88,7 +90,7 @@ class MusicTagGuard(_PluginBase):
         "并在所有整理通道把艺人统一为 MusicBrainz 规范名；只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.4.1"
+    plugin_version = "0.4.2"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -1330,10 +1332,22 @@ class MusicTagGuard(_PluginBase):
             "limit": "8",
         })
         candidates: List[ai_stage.Candidate] = []
+        payload = None
+        for root in _MB_WS_ROOTS:
+            try:
+                candidate_url = url.replace(_MB_WS_ROOT, root, 1)
+                request = urllib.request.Request(
+                    candidate_url, headers={"User-Agent": _MB_USER_AGENT}
+                )
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    payload = json.loads(response.read().decode("utf-8"))
+                if payload:
+                    break
+            except Exception:
+                payload = None
+        if not payload:
+            return []
         try:
-            request = urllib.request.Request(url, headers={"User-Agent": _MB_USER_AGENT})
-            with urllib.request.urlopen(request, timeout=10) as response:
-                payload = json.loads(response.read().decode("utf-8"))
             for group in payload.get("release-groups") or []:
                 rgid = group.get("id")
                 if not rgid:
@@ -1423,14 +1437,19 @@ class MusicTagGuard(_PluginBase):
 
     def _verify_rgid(self, rgid: str) -> bool:
         """确认 rgid 在 MusicBrainz 存在。"""
-        url = f"{_MB_WS_ROOT}/release-group/{urllib.parse.quote(rgid)}?fmt=json"
-        try:
-            request = urllib.request.Request(url, headers={"User-Agent": _MB_USER_AGENT})
-            with urllib.request.urlopen(request, timeout=10) as response:
-                payload = json.loads(response.read().decode("utf-8"))
-            return bool(payload.get("id"))
-        except Exception:
-            return False
+        for root in _MB_WS_ROOTS:
+            url = f"{root}/release-group/{urllib.parse.quote(rgid)}?fmt=json"
+            try:
+                request = urllib.request.Request(
+                    url, headers={"User-Agent": _MB_USER_AGENT}
+                )
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    payload = json.loads(response.read().decode("utf-8"))
+                if payload.get("id"):
+                    return True
+            except Exception:
+                continue
+        return False
 
     def _ask_llm(self, prompt: str, timeout: float) -> str:
         """在独立线程里跑 asyncio.wait_for，避免阻塞宿主事件循环。"""

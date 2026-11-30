@@ -30,6 +30,7 @@ except ImportError:  # pragma: no cover - 测试路径
     from gate import gate_cache_key  # type: ignore
 
 _MB_WS_ROOT = "https://musicbrainz.org/ws/2"
+_MB_WS_ROOTS = ("https://musicbrainz.org/ws/2", "https://beta.musicbrainz.org/ws/2")
 _CAA_ROOT = "https://coverartarchive.org"
 _THEAUDIODB_ROOT = "https://theaudiodb.com/api/v1/json/2"
 
@@ -720,10 +721,14 @@ class Enricher:
             if wait > 0:
                 time.sleep(wait)
             self._mb_last = time.monotonic()
-            try:
-                return self.fetch_json(url)
-            except Exception:
-                return None
+            for root in _MB_WS_ROOTS:
+                try:
+                    payload = self.fetch_json(url.replace(_MB_WS_ROOT, root, 1))
+                except Exception:
+                    payload = None
+                if payload:
+                    return payload
+            return None
 
     # -- 豆瓣 / TheAudioDB --------------------------------------------- #
     def _douban(self, gate: Any) -> Dict[str, Any]:
