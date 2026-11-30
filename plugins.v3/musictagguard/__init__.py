@@ -81,14 +81,14 @@ _MB_USER_AGENT = "MusicTagGuard/0.3.0 ( https://github.com/Lyzd1/MoviePilot-Plug
 class MusicTagGuard(_PluginBase):
     """音乐整理准入闸门：本地标签判定 + LLM 身份补齐（只改内存）。"""
 
-    plugin_name = "音乐标签闸门"
+    plugin_name = "音乐整理优化"
     plugin_desc = (
         "音乐整理走本地标签前加一道准入闸门：封面/元数据/艺人合规校验，"
         "不合规时调用已配置的 LLM 从 MusicBrainz 候选补齐身份；"
         "并在所有整理通道把艺人统一为 MusicBrainz 规范名；只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.4.0"
+    plugin_version = "0.4.1"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -197,7 +197,7 @@ class MusicTagGuard(_PluginBase):
                 _music_module._musictagguard_active = None
             except Exception:
                 pass
-            logger.info("【音乐标签闸门】插件未启用，闸门不生效")
+            logger.info("【音乐整理优化】插件未启用，闸门不生效")
             return
 
         try:
@@ -207,19 +207,19 @@ class MusicTagGuard(_PluginBase):
                 from app.chain.transfer import music as _music_module  # type: ignore
                 _music_module._musictagguard_active = self
                 self._patch_active = True
-                logger.info("【音乐标签闸门】闸门已启用 (源码指纹匹配)")
+                logger.info("【音乐整理优化】闸门已启用 (源码指纹匹配)")
                 self._start_watchdog()
             else:
                 if _ACTIVE is self:
                     _ACTIVE = None
-                logger.warning("【音乐标签闸门】源码指纹不匹配，闸门未启用")
+                logger.warning("【音乐整理优化】源码指纹不匹配，闸门未启用")
         except Exception as error:  # 任何失败都不得影响 MP 启动
             if _ACTIVE is self:
                 _ACTIVE = None
             self._patch_active = False
             self._fingerprint_state = "error"
             self._fingerprint_detail = f"{error.__class__.__name__}: {error}"
-            logger.warning(f"【音乐标签闸门】安装补丁失败，闸门未启用：{error}")
+            logger.warning(f"【音乐整理优化】安装补丁失败，闸门未启用：{error}")
             self._notify_once(
                 "error",
                 "MusicTagGuard：闸门未启用",
@@ -254,13 +254,13 @@ class MusicTagGuard(_PluginBase):
                     from app.chain.transfer import music as music_module  # type: ignore
                     current = getattr(music_module, "_local_music_context", None)
                     if not getattr(current, "__musictagguard__", False):
-                        logger.warning("【音乐标签闸门】检测到补丁丢失，自动重新安装")
+                        logger.warning("【音乐整理优化】检测到补丁丢失，自动重新安装")
                         if self._install_patch():
                             music_module._musictagguard_active = self
                             self._record(Path("/"), "补丁恢复", "监测到宿主模块重置，已自动重装")
-                            logger.info("【音乐标签闸门】补丁已自动恢复")
+                            logger.info("【音乐整理优化】补丁已自动恢复")
                 except Exception as error:
-                    logger.debug(f"【音乐标签闸门】看门狗检查失败：{error}")
+                    logger.debug(f"【音乐整理优化】看门狗检查失败：{error}")
 
         self._watchdog_thread = threading.Thread(
             target=loop, name="MusicTagGuardWatchdog", daemon=True
@@ -293,7 +293,7 @@ class MusicTagGuard(_PluginBase):
         try:
             shared_aliases.configure(budget=self._alias_mb_budget)
         except Exception as error:
-            logger.warning(f"【音乐标签闸门】配置别名库失败：{error}")
+            logger.warning(f"【音乐整理优化】配置别名库失败：{error}")
         try:
             data = None
             try:
@@ -306,9 +306,9 @@ class MusicTagGuard(_PluginBase):
             if isinstance(data, dict):
                 imported = shared_aliases.migrate_from_lyrics(data)
                 if imported:
-                    logger.info(f"【音乐标签闸门】已迁移旧版别名库记录 {imported} 条")
+                    logger.info(f"【音乐整理优化】已迁移旧版别名库记录 {imported} 条")
         except Exception as error:
-            logger.debug(f"【音乐标签闸门】别名库迁移跳过：{error}")
+            logger.debug(f"【音乐整理优化】别名库迁移跳过：{error}")
 
     @staticmethod
     def _alias_lookup(artist: Any) -> Any:
@@ -362,7 +362,7 @@ class MusicTagGuard(_PluginBase):
         self._fingerprint_state = "matched" if ok else "mismatch"
         self._fingerprint_detail = detail
         if not ok:
-            logger.warning(f"【音乐标签闸门】源码指纹校验失败：{detail}")
+            logger.warning(f"【音乐整理优化】源码指纹校验失败：{detail}")
             self._notify_fingerprint_mismatch(detail, actual, expected)
             return False
 
@@ -376,7 +376,7 @@ class MusicTagGuard(_PluginBase):
             return True
         if finalize_unverified:
             logger.warning(
-                "【音乐标签闸门】_finalize_music_group_context 指纹尚未生成，"
+                "【音乐整理优化】_finalize_music_group_context 指纹尚未生成，"
                 "已跳过源码校验并安装统一层；请在 MP 容器内按 README 生成后填入 source.sha256"
             )
 
@@ -445,7 +445,7 @@ class MusicTagGuard(_PluginBase):
                 globals_dict["_finalize_music_group_context"] = finalize_wrapper
             patched_globals += 1
         if patched_globals:
-            logger.info(f"【音乐标签闸门】已同步补丁到 {patched_globals} 个旧模块命名空间")
+            logger.info(f"【音乐整理优化】已同步补丁到 {patched_globals} 个旧模块命名空间")
         return True
 
     def _notify_fingerprint_mismatch(
@@ -481,7 +481,7 @@ class MusicTagGuard(_PluginBase):
             if _dir not in self._entry_dirs and len(self._entry_dirs) < 500:
                 self._entry_dirs.add(_dir)
                 logger.info(
-                    "【音乐标签闸门】目录入口：%s（首个文件 %s，media_id=%s，status=%s）",
+                    "【音乐整理优化】目录入口：%s（首个文件 %s，media_id=%s，status=%s）",
                     _dir,
                     Path(str(_fp or getattr(_fi, "path", ""))).name,
                     getattr(_fm, "media_id", None),
@@ -538,7 +538,7 @@ class MusicTagGuard(_PluginBase):
             return None
         except Exception as error:  # 补丁自身绝不改变宿主行为
             logger.warning(
-                f"【音乐标签闸门】local 判定异常，按原生结果放行"
+                f"【音乐整理优化】local 判定异常，按原生结果放行"
                 f"（{error.__class__.__name__}）：{error}"
             )
             return local_ctx
@@ -665,12 +665,12 @@ class MusicTagGuard(_PluginBase):
                         pending["local_ctx"] = (meta, info)
                 except Exception as error:
                     logger.warning(
-                        f"【音乐标签闸门】元数据补全异常，保留原样"
+                        f"【音乐整理优化】元数据补全异常，保留原样"
                         f"（{error.__class__.__name__}）：{error}"
                     )
             if self._has_mb_identity(meta) or self._has_mb_identity(info):
                 logger.info(
-                    f"【音乐标签闸门】原生识别已获得身份，保留："
+                    f"【音乐整理优化】原生识别已获得身份，保留："
                     f"{Path(str(pending['file_path'])).name}"
                 )
                 return result
@@ -688,7 +688,7 @@ class MusicTagGuard(_PluginBase):
             if landing is None or not landing.applied:
                 reason = failure or "AI 未产生可用身份"
                 self._record(pending["directory"], "AI失败", reason + "，已放行")
-                logger.warning(f"【音乐标签闸门】{reason}，已放行：{pending['directory']}")
+                logger.warning(f"【音乐整理优化】{reason}，已放行：{pending['directory']}")
                 self._notify_dir_once(
                     pending["directory"],
                     "ai_failed",
@@ -714,11 +714,11 @@ class MusicTagGuard(_PluginBase):
                 f"{landing.path} 路径；置信度 {landing.confidence:.2f}；目标 {target}",
             )
             logger.info(
-                f"【音乐标签闸门】AI 已修正（{landing.path}，置信度 "
+                f"【音乐整理优化】AI 已修正（{landing.path}，置信度 "
                 f"{landing.confidence:.2f}）：{pending['directory']} → {target}"
             )
             if landing.evidence:
-                logger.info(f"【音乐标签闸门】AI 别名证据：{landing.evidence}")
+                logger.info(f"【音乐整理优化】AI 别名证据：{landing.evidence}")
             self._notify_dir_once(
                 pending["directory"],
                 "ai_success",
@@ -742,7 +742,7 @@ class MusicTagGuard(_PluginBase):
             return meta, (info if info is not None else pending["local_ctx"][1])
         except Exception as error:
             logger.warning(
-                f"【音乐标签闸门】识别后处理异常，按原生结果放行"
+                f"【音乐整理优化】识别后处理异常，按原生结果放行"
                 f"（{error.__class__.__name__}）：{error}"
             )
             if pending is not None:
@@ -854,13 +854,13 @@ class MusicTagGuard(_PluginBase):
                 if first_hit:
                     self._notified.add(key_notified)
             if first_hit:
-                logger.info(f"【音乐标签闸门】规范名统一：{mapping}；目录 {directory}")
+                logger.info(f"【音乐整理优化】规范名统一：{mapping}；目录 {directory}")
             else:
-                logger.debug(f"【音乐标签闸门】规范名统一（重复目录）：{mapping}；目录 {directory}")
+                logger.debug(f"【音乐整理优化】规范名统一（重复目录）：{mapping}；目录 {directory}")
             return result
         except Exception as error:  # 补丁自身绝不改变宿主行为
             logger.warning(
-                f"【音乐标签闸门】规范名统一异常，保留原值"
+                f"【音乐整理优化】规范名统一异常，保留原值"
                 f"（{error.__class__.__name__}）：{error}"
             )
             return result
@@ -876,7 +876,7 @@ class MusicTagGuard(_PluginBase):
             for primary in cached.normalized_artists.values():
                 if shared_aliases.lookup(primary) is None:
                     logger.info(
-                        f"【音乐标签闸门】规范名记录已不存在，重新判定目录：{cached.directory}"
+                        f"【音乐整理优化】规范名记录已不存在，重新判定目录：{cached.directory}"
                     )
                     return False
         except Exception:
@@ -895,7 +895,7 @@ class MusicTagGuard(_PluginBase):
             if len(self._gate_cache) >= _GATE_CACHE_LIMIT:
                 self._gate_cache.clear()
             self._gate_cache[key] = result
-        logger.info(f"【音乐标签闸门】目录判定：{directory} → {result.summary()}")
+        logger.info(f"【音乐整理优化】目录判定：{directory} → {result.summary()}")
         return result
 
     @staticmethod
@@ -930,7 +930,7 @@ class MusicTagGuard(_PluginBase):
             for source, primary in gate.normalized_artists.items()
         )
         if first_hit:
-            logger.info(f"【音乐标签闸门】别名归一化：{mapping}；目录 {directory}")
+            logger.info(f"【音乐整理优化】别名归一化：{mapping}；目录 {directory}")
             with self._lock:
                 self._state["alias_hits"] = int(self._state.get("alias_hits", 0)) + 1
                 self._notified.add((str(directory), "alias"))
@@ -938,7 +938,7 @@ class MusicTagGuard(_PluginBase):
         else:
             # 去重只用于日志/计数：同一目录再次整理时仍必须改写内存艺人字段，
             # 否则第二次整理会退回原始（可疑）艺人名，目录分裂成简繁/多语言两份。
-            logger.debug(f"【音乐标签闸门】别名归一化（重复目录，静默执行）：{mapping}；目录 {directory}")
+            logger.debug(f"【音乐整理优化】别名归一化（重复目录，静默执行）：{mapping}；目录 {directory}")
         if artist_normalization_enabled(
             self._normalize_artist, self._canonical_artist, self._dry_run
         ):
@@ -951,7 +951,7 @@ class MusicTagGuard(_PluginBase):
             if updates:
                 ai_stage.apply_updates(meta, info, updates)
                 logger.info(
-                    f"【音乐标签闸门】已改写内存艺人字段：{updates}；目录 {directory}"
+                    f"【音乐整理优化】已改写内存艺人字段：{updates}；目录 {directory}"
                 )
         return mapping
 
@@ -1054,7 +1054,7 @@ class MusicTagGuard(_PluginBase):
                 music_types={MUSIC_ENTITY_ALBUM},
             ) or [])
         except Exception as error:
-            logger.warning(f"【音乐标签闸门】豆瓣音乐搜索失败（{error.__class__.__name__}）：{error}")
+            logger.warning(f"【音乐整理优化】豆瓣音乐搜索失败（{error.__class__.__name__}）：{error}")
             return []
 
     def _enrich_directory(
@@ -1105,7 +1105,7 @@ class MusicTagGuard(_PluginBase):
             detail = f"{fields} 来自 {result.source}"
             if result.evidence:
                 detail += f"（{result.evidence}）"
-            logger.info(f"【音乐标签闸门】元数据补全：{detail}；目录 {path}")
+            logger.info(f"【音乐整理优化】元数据补全：{detail}；目录 {path}")
             if self._dry_run:
                 self._record(path, "补全", "dry-run，仅记录：" + detail)
                 self._notify_dir_once(
@@ -1129,7 +1129,7 @@ class MusicTagGuard(_PluginBase):
             return updates
         except Exception as error:
             logger.warning(
-                f"【音乐标签闸门】元数据补全流程异常，保留原样"
+                f"【音乐整理优化】元数据补全流程异常，保留原样"
                 f"（{error.__class__.__name__}）：{error}"
             )
             return {}
@@ -1163,7 +1163,7 @@ class MusicTagGuard(_PluginBase):
                 alias_provider=self._alias_names_for,
             )
             for item in stage.eliminated:
-                logger.info(f"【音乐标签闸门】候选淘汰：{item}")
+                logger.info(f"【音乐整理优化】候选淘汰：{item}")
             with self._lock:
                 if len(self._ai_cache) >= _GATE_CACHE_LIMIT:
                     self._ai_cache.clear()
@@ -1266,7 +1266,7 @@ class MusicTagGuard(_PluginBase):
                 item.aliases = list(record.aliases)[:8]
 
         logger.info(
-            f"【音乐标签闸门】AI 候选 {len(candidates)} 个："
+            f"【音乐整理优化】AI 候选 {len(candidates)} 个："
             f"{', '.join(item.rgid for item in candidates[:8])}"
         )
         return candidates[:8]
@@ -1313,7 +1313,7 @@ class MusicTagGuard(_PluginBase):
                 candidates.append(candidate)
         except Exception as error:
             logger.warning(
-                f"【音乐标签闸门】MediaChain 搜索失败，改用 MusicBrainz WS"
+                f"【音乐整理优化】MediaChain 搜索失败，改用 MusicBrainz WS"
                 f"（{error.__class__.__name__}）：{error}"
             )
         return candidates
@@ -1375,7 +1375,7 @@ class MusicTagGuard(_PluginBase):
                 candidates.append(candidate)
         except Exception as error:
             logger.warning(
-                f"【音乐标签闸门】MusicBrainz WS 搜索失败"
+                f"【音乐整理优化】MusicBrainz WS 搜索失败"
                 f"（{error.__class__.__name__}）：{error}"
             )
         return candidates
@@ -1417,7 +1417,7 @@ class MusicTagGuard(_PluginBase):
             )
         except Exception as error:
             logger.warning(
-                f"【音乐标签闸门】获取专辑详情失败（{error.__class__.__name__}）：{error}"
+                f"【音乐整理优化】获取专辑详情失败（{error.__class__.__name__}）：{error}"
             )
             return None
 
@@ -1566,7 +1566,7 @@ class MusicTagGuard(_PluginBase):
                 self.post_message(title=title, text=text)
             return True
         except Exception as error:
-            logger.warning(f"【音乐标签闸门】发送通知失败：{error}")
+            logger.warning(f"【音乐整理优化】发送通知失败：{error}")
             return False
 
     @staticmethod
@@ -1601,7 +1601,7 @@ class MusicTagGuard(_PluginBase):
         try:
             self.save_data("state", self._state)
         except Exception as error:
-            logger.warning(f"【音乐标签闸门】保存运行状态失败：{error}")
+            logger.warning(f"【音乐整理优化】保存运行状态失败：{error}")
 
     # ------------------------------------------------------------------ #
     # 配置表单 / 详情页
