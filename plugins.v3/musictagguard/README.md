@@ -1,18 +1,26 @@
 # MusicTagGuard — 音乐整理优化
 
-在 MoviePilot 音乐整理过程中，「没有确定 MusicBrainz 身份、准备使用文件标签整理」时加一道准入闸门：
+在 MoviePilot 音乐整理过程中，「没有确定 MusicBrainz 身份」时决定**先在线识别还是先用标签**：
 
-1. 对当前音频所在目录做**封面 / 逐曲与专辑级元数据 / 多碟碟号**判定；
-   艺人只检查字段是否存在，**不按文字脚本拦截，也不为艺人合规查询 MusicBrainz**
-   （跨语言规范名交给宿主 v3 的 `MUSIC_ARTIST_CANONICAL_NAME` 层）；
-2. 不合规则先**强制跳过 `local_tags`**，让宿主原生的专辑目录识别跑一次；
-3. 原生识别仍无身份时，调用 MP 已配置的 LLM，从 MusicBrainz 候选里选择身份；
-4. 只把身份写入**内存 meta/info**，不写、不移动、不删除任何音频文件；
-5. AI 修正会在宿主 `_finalize_music_group_context` 收口处重放，
-   确保预览与整理目标路径都使用修正后的 album / album_artist / 年份；
-6. AI 超时 / 异常 / 输出不可解析 / 校验不通过 → **一律放行**，执行原始 local_tags，不做任何修改。
+**默认（原行为）**：先判定标签是否够用，不够用才交给宿主在线识别，再 AI，最后回落标签。
 
-> 版本：v0.4.7 · 作者：Lyzd1 · 标签：音乐
+**在线优先（v0.5.0 起可开）**：无身份时**不再区分标签是否完整**，统一按下面的顺序走：
+
+1. **艺人名最小前置清洗**（只影响查询上下文，不改标签、不改最终显示名）：
+   拆括号注解串（`우기 ((여자)아이들)` → `우기`）、统一多艺人分隔符、
+   整名精确命中 MusicBrainz 时替换为其规范名。目的只是把「宿主自己无法归并、
+   会让在线打分直接 0 分」的署名收拾干净。
+2. **宿主在线识别**：命中且达到宿主阈值（0–100 分，阈值 60）就直接用，**不调用 AI**。
+3. **AI 判断**：仅在「低于阈值 / 未命中 / 多候选分差 ≤5」时触发；歧义场景直接复用
+   宿主带回的**带分数候选**，不需要重复搜索。
+4. **回落标签**：AI 仍失败才执行本次 `local_tags` 结果，与改造前完全一致。
+5. 数据源故障 / 请求预算耗尽（`service_error` / `budget_exhausted`）**不抢跑 AI**，
+   原样交回宿主自动重试，避免一次抖动放大成一批错配。
+
+其余安全约束不变：只写内存 meta/info，不写、不移动、不删除任何音频文件；
+AI 超时/异常/校验不通过一律放行原始 local_tags；`dry_run` 默认开启。
+
+> 版本：v0.5.0 · 作者：Lyzd1 · 标签：音乐
 
 ---
 
@@ -21,10 +29,10 @@
 - MoviePilot v3（本插件按 v3 的 `app.chain.transfer.music` 实现）。
 - 插件目录内 `source.sha256` 记录了宿主函数的源码指纹：
   `_local_music_context`、`_recognize_music_batch_file` 与
-  `_finalize_music_group_context`。
+  `_finalize_music_group_context`。指纹值支持**数组**，可同时登记多个宿主小版本。
 - 需要宿主 MoviePilot v3.2.18+（提供 `MusicBrainzChain.search_music_artist_aliases`
   与 `app.domain.music.music_text_key`）。
-- **只有指纹完全一致才会安装 monkeypatch**。MP 升级导致源码变化时，插件会：
+- **只有指纹命中才会安装 monkeypatch**。MP 升级导致源码变化时，插件会：
   不启用闸门、记录警告、并通过 MP 原生通知发送一次
   「MusicTagGuard：MP 源码已变化，闸门未启用」。
 - 使用 AI 阶段需要在 MP 里配置好 LLM（`LLM_PROVIDER` / `LLM_MODEL` / `LLM_API_KEY` 等）。
@@ -37,6 +45,9 @@
 | 配置 | 默认值 | 说明 |
 | --- | --- | --- |
 | `enabled` | `false` | 总开关。关闭时不做任何 patch。 |
+| `prefer_online` | `false` | **在线优先**：无身份时跳过标签直通，先在线识别。v0.5.0 新增。 |
+| `normalize_before_online` | `true` | 在线识别前做艺人名最小清洗（只改查询上下文）。 |
+| `single_track_exempt` | `true` | 单音轨目录不参与在线优先，避免单曲被在线改名。 |
 | `dry_run` | `true` | 只判定和记录，**不改变整理结果**。建议先用 dry-run 观察一轮。 |
 | `ai_enabled` | `true` | 闸门不通过且原生识别无身份时，是否调用 LLM。 |
 | `ai_timeout_seconds` | `30` | LLM 超时秒数，超时直接放行。 |

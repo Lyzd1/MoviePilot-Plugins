@@ -232,13 +232,14 @@
   },
   "MusicTagGuard": {
     "name": "音乐整理优化",
-    "description": "音乐整理走本地标签前加一道准入闸门：只校验封面与逐曲/专辑级元数据（含多碟碟号），不再按艺人脚本拦截；不通过时调用已配置的 LLM 从 MusicBrainz 候选补齐身份，并在宿主收口处重放修正字段；只改内存，不写源文件",
+    "description": "音乐整理优化：无 MusicBrainz 身份时可按「在线优先」处理——先做艺人名最小前置清洗，再交宿主在线识别；未达阈值/存在歧义时交给 AI 在真实候选里判断；仍不行才回落完整标签。原「标签闸门」能力保留（可关闭在线优先后按原逻辑只校验封面与元数据）。只改内存，不写源文件",
     "labels": "音乐",
-    "version": "0.4.7",
+    "version": "0.5.0",
     "author": "Lyzd1",
     "level": 1,
     "release": true,
     "history": {
+      "v0.5.0": "新增「在线优先」：无身份的音乐不再直接走 local_tags，先做艺人名最小前置清洗（括号注解串、多艺人分隔、可唯一确认的 MB 规范名；只改查询上下文，不改标签与最终显示名），再交宿主在线识别。宿主打分命中即用，不用 AI；低于阈值/未命中/歧义才交 AI，歧义时直接复用宿主带回的带分数候选，避免重复搜索；service_error/budget_exhausted 原样交宿主重试，不抢跑 AI；AI 仍失败才回落本次 local_tags。单曲目录默认豁免；dry_run 下只记录不改变整理结果。源码指纹支持数组，兼容 v3.2.18 与含 #7707 的新版；新增查询上下文补丁（_album_context_with_resource），解决「只改 file_meta 无法影响目录识别重读标签」的问题",
       "v0.4.7": "收窄闸门触发条件：删除「艺人脚本可疑→不通过」判定支及其宿主 MusicBrainz 复核（resolve_artist_via_mb/整名命中/alias_mb_budget 预算与页面配置一并移除），不再为艺人合规查 MB；唯一不通过依据收敛为缺封面、逐曲元数据缺失（title/album/track）、专辑级缺失（album/album_artist/year）、多碟缺碟号/总碟数；目录完全没有艺人字段只记 artist 缺失，不做脚本判断。修复「AI 修正成功但命名上下文没变」：宿主单曲路径 _recognize_music_batch_file 在 discard_shared_identity=False 时只返回 meta、info=null，插件此前回退到旧 local_tags info；现在用修正后的 meta 重建 MusicInfo，并新增第三个补丁点 _finalize_music_group_context（源码指纹校验，不一致整体禁用），在收口处重放 AI 落地字段，避免本地标签专辑证据把 album/album_artist 覆盖回旧值；AI 命中 MB 身份时同时写入 artist_ids 供宿主规范名层按 ID 直查。闸门缓存键加入规则版本 RULES_VERSION，规则变化旧判定立即失效；pending 改为线程+文件路径键，取出即清、10 分钟超时，闸门通过时主动清除，杜绝跨文件/跨整理复用与「通过仍触发 AI」",
       "v0.4.6": "剥离自维护的歌手归一化与共享别名库：删除 canonical.py/shared_aliases.py，不再读写 /config/music_artist_aliases.db（文件与其他插件共用，原样保留）；删除 normalize_artist/canonical_artist/canonical_all_channels/artist_name_fallback 配置与 _finalize_music_group_context 补丁。闸门对可疑跨语言艺名改用宿主 v3.2.18 的 MusicBrainzChain.search_music_artist_aliases + music_text_key 做整名匹配，候选 media_id 唯一即视为合规；查不到/多义/异常/超时按原有 fail-open 处理，仅判定、绝不改写字段。保留进程内 MB 查询预算 alias_mb_budget（默认 30）。AI 阶段对别名库的依赖改为宿主 music_text_key + MusicBrainz 返回数据",
       "v0.3.0": "新增艺人规范名统一层：包装宿主 _finalize_music_group_context，在写标签/生成目录名之前对所有整理通道（本地标签/MB 身份/豆瓣身份/单曲/手动/自动）把 artist 与 album_artist 统一为 MusicBrainz 规范名（artist.name），再按宿主 MUSIC_METADATA_TO_SIMPLIFIED 逐段转简体；按 MB artist id 直查优先、名字整名解析；豆瓣空格串联串仅在全部命中同一位艺人时收拢；合辑跳过、无 ID/解析失败/网络异常一律保留原值；resolve_by_id 增加 7 天本地缓存；源码指纹扩为三个函数；新增 canonical_all_channels 开关（默认开）。P2 元数据补全：非 MB 命中（local_tags/豆瓣身份）时按 MusicBrainz 自查（身份直取或 release-group 搜索并按曲目数/时长打分，接近时复用 AI 裁决）→ 豆瓣音乐兜底 → 可选 TheAudioDB，只补缺失的 cover_url/year/release_date/total_tracks/total_discs/逐文件 disc_number，不覆盖已有非空值；CAA 封面先 HEAD 200 才写入；多碟目录新增 disc/total_discs 缺失判定；新增 enrich_missing_metadata/enrich_sources/enrich_timeout_seconds/enrich_min_track_match/enrich_ai_min_confidence 配置；所有网络调用带超时与异常保护、同目录只查一次、MB WS 1 req/s；只改内存不写文件",

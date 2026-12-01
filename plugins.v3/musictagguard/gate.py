@@ -108,6 +108,19 @@ def artist_aliases_via_mb(name: str) -> List[str]:
     return values
 
 
+def canonical_artist_name(name: str) -> Optional[str]:
+    """返回唯一命中的 MusicBrainz 规范名（``artist.name``），否则 None。
+
+    只做整名/别名精确命中，不做模糊推断；用于在线识别前的艺人名清洗，
+    不参与闸门判定。异常一律返回 None。
+    """
+    candidate = _unique_mb_artist_match(name)
+    if candidate is None:
+        return None
+    text = str(getattr(candidate, "name", "") or "").strip()
+    return text or None
+
+
 @dataclass
 class AudioFacts:
     """单个音频文件参与判定所需的标签事实。"""

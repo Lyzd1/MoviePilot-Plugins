@@ -53,10 +53,12 @@ except Exception:  # pragma: no cover - 依赖宿主版本
 
 from . import ai as ai_stage
 from . import enrich as enrich_stage
+from . import normalize as normalize_stage
 from .enrich import Enricher, select_updates
 from .gate import (
     GateResult,
     artist_aliases_via_mb,
+    canonical_artist_name,
     decision_for_gate,
     gate_cache_key,
     judge_directory,
@@ -103,7 +105,7 @@ class MusicTagGuard(_PluginBase):
         "已配置的 LLM 从 MusicBrainz 候选补齐身份；只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.4.7"
+    plugin_version = "0.5.0"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -125,8 +127,13 @@ class MusicTagGuard(_PluginBase):
         self._enrich_timeout = 12.0
         self._enrich_min_track_match = 0.7
         self._enrich_ai_min_confidence = 0.5
+        # 在线优先：无身份时先不接本地标签，交宿主在线识别；失败再 AI，最后才回落标签。
+        self._prefer_online = False
+        self._normalize_before_online = True
+        self._single_track_exempt = True
 
         self._patch_active = False
+        self._artist_name_cache: Dict[str, Optional[str]] = {}
         self._entry_dirs: set = set()
         self._watchdog_stop = threading.Event()
         self._fingerprint_state = "unknown"
@@ -171,11 +178,19 @@ class MusicTagGuard(_PluginBase):
         self._enrich_ai_min_confidence = self._parse_float(
             config.get("enrich_ai_min_confidence"), 0.5, 0.0, 1.0
         )
+        self._prefer_online = self._parse_bool(config.get("prefer_online"), False)
+        self._normalize_before_online = self._parse_bool(
+            config.get("normalize_before_online"), True
+        )
+        self._single_track_exempt = self._parse_bool(
+            config.get("single_track_exempt"), True
+        )
 
         self._state = self._load_state()
         self._gate_cache.clear()
         self._ai_cache.clear()
         self._enrich_cache.clear()
+        self._artist_name_cache.clear()
         self._pending.clear()
         self._notified.clear()
         self._patch_active = False
@@ -291,6 +306,49 @@ class MusicTagGuard(_PluginBase):
         except Exception:
             return []
 
+    def _canonical_artist_cached(self, name: str) -> Optional[str]:
+        """按名字查 MusicBrainz 规范名，进程内缓存（None 也缓存，避免反复请求）。"""
+        key = normalize_stage.normalize_text(name).casefold()
+        if not key:
+            return None
+        if key in self._artist_name_cache:
+            return self._artist_name_cache[key]
+        try:
+            value = canonical_artist_name(name)
+        except Exception:
+            value = None
+        with self._lock:
+            if len(self._artist_name_cache) >= 2000:
+                self._artist_name_cache.clear()
+            self._artist_name_cache[key] = value
+        return value
+
+    def _normalize_album_query_context(self, album_meta: Any) -> None:
+        """在线识别前清洗专辑查询线索里的艺人名（只改查询用的上下文）。"""
+        if not (self._prefer_online and self._normalize_before_online):
+            return
+        if album_meta is None:
+            return
+        try:
+            artists = list(getattr(album_meta, "artists", None) or [])
+            album_artist = getattr(album_meta, "album_artist", None)
+            cleaned_artists, cleaned_album_artist, changed = normalize_stage.clean_artists(
+                artists, album_artist, self._canonical_artist_cached
+            )
+            if not changed:
+                return
+            album_meta.artists = cleaned_artists
+            album_meta.album_artist = cleaned_album_artist
+            logger.info(
+                "【音乐整理优化】在线识别前艺人归一：%s / %s → %s / %s",
+                album_artist or "-",
+                ", ".join(artists) or "-",
+                cleaned_album_artist or "-",
+                ", ".join(cleaned_artists) or "-",
+            )
+        except Exception as error:
+            logger.debug(f"【音乐整理优化】艺人归一失败，保留原查询：{error}")
+
     # ------------------------------------------------------------------ #
     # 补丁安装 / 源码校验
     # ------------------------------------------------------------------ #
@@ -385,6 +443,35 @@ class MusicTagGuard(_PluginBase):
         music_module._musictagguard_orig_finalize = orig_finalize
         music_module._musictagguard_installed = True
 
+        # 可选补丁：目录识别的「查询上下文」。
+        # 在线识别会重新读取文件标签，并用标签共识构造查询词；只在准入处改
+        # file_meta 无法影响它，因此必须在这里对专辑级艺人做最小前置清洗。
+        # 该函数不在指纹范围内（宿主改动不影响主功能），失败只记日志。
+        try:
+            from app.chain.media import album as album_module  # type: ignore
+
+            orig_album_context = getattr(
+                album_module, "_musictagguard_orig_album_context", None
+            )
+            if orig_album_context is None:
+                orig_album_context = album_module._album_context_with_resource
+            if not getattr(
+                album_module._album_context_with_resource, "__musictagguard__", False
+            ):
+                @functools.wraps(orig_album_context)
+                def album_context_wrapper(*args: Any, **kwargs: Any) -> Any:  # type: ignore[misc]
+                    context = orig_album_context(*args, **kwargs)
+                    plugin = getattr(music_module, "_musictagguard_active", None)
+                    if plugin is not None:
+                        plugin._normalize_album_query_context(context)
+                    return context
+
+                setattr(album_context_wrapper, "__musictagguard__", True)
+                album_module._album_context_with_resource = album_context_wrapper
+            album_module._musictagguard_orig_album_context = orig_album_context
+        except Exception as error:
+            logger.debug(f"【音乐整理优化】查询上下文补丁未安装：{error}")
+
         # 兼容宿主已绑定到旧模块对象的函数：filter 等模块在导入时保存了
         # resolve_music_batch_file_context 的函数对象，其 __globals__ 可能属于
         # 另一个 music 模块实例；只改 sys.modules 里那个会漏掉真实执行路径。
@@ -458,6 +545,47 @@ class MusicTagGuard(_PluginBase):
                 # 已有 MB 身份时绝不能进 AI；顺手清掉同文件的残留 pending。
                 self._discard_pending(file_item, file_path)
                 return local_ctx
+
+            if self._prefer_online:
+                # 在线优先：无身份时不再区分标签是否完整，统一交回宿主在线识别；
+                # 在线未命中 → AI（在识别补丁点接管）→ 仍失败才回落本次 local_ctx。
+                online_directory = (
+                    Path(str(file_path)).parent
+                    if file_path
+                    else Path(str(getattr(file_item, "path", ""))).parent
+                )
+                online_gate = self._judge_cached(online_directory)
+                if self._single_track_exempt and online_gate.track_count <= 1:
+                    self._discard_pending(file_item, file_path)
+                    self._record(
+                        online_directory,
+                        "放行(单曲)",
+                        "在线优先：单曲目录保留本地标签整理",
+                    )
+                    return local_ctx
+                if self._dry_run:
+                    self._record(
+                        online_directory,
+                        "在线优先(dry-run)",
+                        "将跳过 local_tags，交宿主在线识别（仅记录）",
+                    )
+                    self._notify_dir_once(
+                        online_directory,
+                        "prefer_online_dry",
+                        f"MusicTagGuard：在线优先（dry-run，仅记录）\n{online_directory}",
+                        "dry-run：本次仍按 local_tags 整理。正式启用后会先在线识别，"
+                        "失败再由 AI 判断，最后才回落本地标签。",
+                    )
+                    return local_ctx
+                self._record(
+                    online_directory,
+                    "在线优先",
+                    "无身份：跳过 local_tags，交宿主在线识别",
+                )
+                self._remember_pending(
+                    file_item, file_path, online_directory, online_gate, local_ctx, file_meta
+                )
+                return None
 
             directory = (
                 Path(str(file_path)).parent
@@ -616,6 +744,20 @@ class MusicTagGuard(_PluginBase):
             if file_path is None:
                 file_path = pending.get("file_path")
             meta, info = result if isinstance(result, tuple) and len(result) == 2 else (None, None)
+            # 宿主遇到数据源故障/预算耗尽时不会回落标签，而是延后自动重试。
+            # 此时绝不能抢跑 AI（会把一次抖动放大成一批错配），原样返回交给宿主。
+            recognition = (
+                (getattr(info, "raw_data", None) or {}).get("recognition") or {}
+                if info is not None
+                else {}
+            )
+            if str(recognition.get("status") or "") in {"service_error", "budget_exhausted"}:
+                self._record(
+                    pending["directory"],
+                    "等待重试",
+                    f"宿主识别返回 {recognition.get('status')}，交由 MP 自动重试",
+                )
+                return result
             # 元数据补全：即使原生识别已拿到 MB 身份，也先补 CAA 封面/年份/碟号，
             # 因此必须放在下面 _has_mb_identity 提前返回之前。
             if meta is not None:
@@ -659,7 +801,9 @@ class MusicTagGuard(_PluginBase):
                 )
                 return pending["local_ctx"]
 
-            landing, failure = self._run_ai_landing(pending, meta, info)
+            landing, failure = self._run_ai_landing(
+                pending, meta, info, seed_candidates=self._candidates_from_recognition(info)
+            )
             if landing is None or not landing.applied:
                 reason = failure or "AI 未产生可用身份"
                 self._record(pending["directory"], "AI失败", reason + "，已放行")
@@ -1019,15 +1163,20 @@ class MusicTagGuard(_PluginBase):
         pending: Dict[str, Any],
         meta: Any,
         info: Any,
+        seed_candidates: Optional[List["ai_stage.Candidate"]] = None,
     ) -> Tuple[Optional[ai_stage.Landing], str]:
-        """按目录缓存 AI 决策，再按当前文件计算落地字段。"""
+        """按目录缓存 AI 决策，再按当前文件计算落地字段。
+
+        ``seed_candidates`` 是宿主在线识别已经打过分、但未达阈值/存在歧义的候选；
+        直接并入候选池，AI 只需要在这些真实候选里做选择，避免重复搜索。
+        """
         gate: GateResult = pending["gate"]
         directory: Path = pending["directory"]
         key = gate_cache_key(directory)
         stage = self._ai_cache.get(key)
         if stage is None:
             directory_facts = self._directory_facts(gate)
-            candidates = self._collect_candidates(gate)
+            candidates = self._collect_candidates(gate, seed=seed_candidates)
             stage = ai_stage.decide_ai(
                 directory=str(directory),
                 directory_facts=directory_facts,
@@ -1099,14 +1248,50 @@ class MusicTagGuard(_PluginBase):
                 }
         return {}
 
-    def _collect_candidates(self, gate: GateResult) -> List[ai_stage.Candidate]:
+    @staticmethod
+    def _candidates_from_recognition(info: Any) -> List["ai_stage.Candidate"]:
+        """把宿主识别返回的候选（ambiguous/below_threshold）转成 AI 候选。
+
+        宿主在「多个发行版本分差 ≤5」和「低于阈值」时会带回候选列表，
+        其中 ``score`` 是宿主自己的 0-100 打分；这里只做形态转换，
+        不改动校验规则，最终仍由 AI 阶段的曲目/时长/别名校验决定。
+        """
+        if info is None:
+            return []
+        raw = getattr(info, "raw_data", None)
+        recognition = (raw or {}).get("recognition") if isinstance(raw, dict) else None
+        if not isinstance(recognition, dict):
+            return []
+        candidates: List["ai_stage.Candidate"] = []
+        for item in recognition.get("candidates") or []:
+            if not isinstance(item, dict):
+                continue
+            rgid = str(item.get("album_id") or item.get("release_id") or "").strip()
+            if not rgid:
+                continue
+            score = item.get("score")
+            candidates.append(
+                ai_stage.Candidate(
+                    rgid=rgid,
+                    title=item.get("title"),
+                    artist=item.get("artist"),
+                    year=item.get("year"),
+                    source=f"宿主候选(score={score})" if score is not None else "宿主候选",
+                )
+            )
+        return candidates
+
+    def _collect_candidates(
+        self, gate: GateResult, seed: Optional[List["ai_stage.Candidate"]] = None
+    ) -> List[ai_stage.Candidate]:
         """
         收集候选（合并去重，最多 8 个）：
 
-        1. 只用专辑名调 MediaChain().search_music；
-        2. 单曲目录再用曲名调一次；
-        3. MusicBrainz WS ``releasegroup:"<album>"`` 补充；
-        4. 绝不把可疑韩文/假名艺人拼进查询词。
+        1. 宿主打分过但未采用的候选（seed）排最前，避免重复搜索；
+        2. 只用专辑名调 MediaChain().search_music；
+        3. 单曲目录再用曲名调一次；
+        4. MusicBrainz WS ``releasegroup:"<album>"`` 补充；
+        5. 绝不把可疑韩文/假名艺人拼进查询词。
         """
         album = (gate.album or "").strip()
         title = ""
@@ -1126,6 +1311,9 @@ class MusicTagGuard(_PluginBase):
                 return
             seen.add(key)
             candidates.append(item)
+
+        for item in seed or []:
+            add(item)
 
         for query in queries:
             for item in self._search_music_candidates(query):
@@ -1498,6 +1686,12 @@ class MusicTagGuard(_PluginBase):
                 self._state["ai_success"] = int(self._state.get("ai_success", 0)) + 1
             elif action == "AI失败":
                 self._state["ai_failed"] = int(self._state.get("ai_failed", 0)) + 1
+            elif action == "在线优先":
+                self._state["online_first_count"] = int(self._state.get("online_first_count", 0)) + 1
+            elif action == "在线优先(dry-run)":
+                self._state["online_first_dry_count"] = int(
+                    self._state.get("online_first_dry_count", 0)
+                ) + 1
             recent = self._state.get("recent")
             if not isinstance(recent, list):
                 recent = []
@@ -1563,6 +1757,8 @@ class MusicTagGuard(_PluginBase):
         return {
             "pass_count": 0,
             "block_count": 0,
+            "online_first_count": 0,
+            "online_first_dry_count": 0,
             "ai_success": 0,
             "ai_failed": 0,
             "fingerprint_state": "unknown",
@@ -1680,6 +1876,23 @@ class MusicTagGuard(_PluginBase):
             }],
         }]
         rows.append(switch("enabled", "启用插件", "总开关；必须为开启且源码指纹匹配才打补丁"))
+        rows.append(switch(
+            "prefer_online",
+            "在线优先（无身份时先在线识别）",
+            "默认关闭。开启后：无身份的音乐不再直接使用完整标签，先交宿主在线识别；"
+            "未命中再交 AI，仍失败才回落本地标签。单曲默认豁免",
+        ))
+        rows.append(switch(
+            "normalize_before_online",
+            "识别前归一化艺人名",
+            "默认开启。只清洗括号注解串/多艺人串/可唯一确认的规范名，用于提高在线打分；"
+            "不改标签、不改最终显示名",
+        ))
+        rows.append(switch(
+            "single_track_exempt",
+            "单曲目录不参与在线优先",
+            "默认开启。单音轨目录仍按本地标签整理，避免单曲被在线改名",
+        ))
         rows.append(switch("dry_run", "dry-run（只记录）", "默认开启；只判定与记录，不改变整理行为"))
         rows.append(switch("ai_enabled", "启用 AI 阶段", "闸门不通过且原生识别无身份时调用 LLM"))
         rows.append(number("ai_timeout_seconds", "AI 超时（秒）", "超时直接放行", "1"))
@@ -1715,6 +1928,9 @@ class MusicTagGuard(_PluginBase):
         rows.append(switch("notify", "发送通知", "按目录聚合，每类事件最多一条"))
         defaults = {
             "enabled": False,
+            "prefer_online": False,
+            "normalize_before_online": True,
+            "single_track_exempt": True,
             "dry_run": True,
             "ai_enabled": True,
             "ai_timeout_seconds": 30,
@@ -1744,6 +1960,8 @@ class MusicTagGuard(_PluginBase):
         stats = [
             ("放行", state.get("pass_count", 0)),
             ("拦截", state.get("block_count", 0)),
+            ("在线优先", state.get("online_first_count", 0)),
+            ("在线优先(dry)", state.get("online_first_dry_count", 0)),
             ("AI 成功", state.get("ai_success", 0)),
             ("AI 失败", state.get("ai_failed", 0)),
         ]
