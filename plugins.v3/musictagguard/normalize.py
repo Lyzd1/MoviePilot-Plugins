@@ -25,10 +25,19 @@ _CREDIT_SPLIT_RE = re.compile(
     r"(?i)\s+(?:feat(?:uring)?\.?|ft\.?|with)\s+|\s*[,&/、，／]\s*"
 )
 
-#: 「主名 (注解)」整串；括号不成对或以括号开头时不处理（改为扫描函数）
-_PAREN_RE = re.compile(r"^\s*([^()（）]+?)\s*[（(]([^()（）]*)[)）]\s*$")
+#: 群星/合辑署名，不做归一化（宿主同样跳过）
+_COLLECTIVE_KEYS = {
+    "variousartists", "variousartist", "va",
+    "群星", "众艺人", "眾藝人", "众多艺人",
+}
 
 Resolver = Callable[[str], Optional[str]]
+
+
+def _is_collective(text: str) -> bool:
+    """是否为群星/合辑署名（去空白与大小写后整名比较）。"""
+    key = re.sub(r"\s+", "", normalize_text(text)).casefold()
+    return key in _COLLECTIVE_KEYS
 
 
 def _split_parenthetical(text: str) -> Optional[Tuple[str, str]]:
@@ -83,6 +92,8 @@ def clean_name(name: str, resolver: Resolver) -> Tuple[str, bool]:
     """
     text = normalize_text(name)
     if not text:
+        return text, False
+    if _is_collective(text):
         return text, False
     canonical = _safe_resolve(resolver, text)
     if canonical and canonical != text:

@@ -106,7 +106,7 @@ class MusicTagGuard(_PluginBase):
         "只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.5.1"
+    plugin_version = "0.5.2"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -264,9 +264,23 @@ class MusicTagGuard(_PluginBase):
                     from app.chain.transfer import music as music_module  # type: ignore
                     current = getattr(music_module, "_local_music_context", None)
                     current_finalize = getattr(music_module, "_finalize_music_group_context", None)
+                    album_ok = True
+                    try:
+                        from app.chain.media import album as album_module  # type: ignore
+
+                        album_ok = bool(
+                            getattr(
+                                getattr(album_module, "_album_context_with_resource", None),
+                                "__musictagguard__",
+                                False,
+                            )
+                        )
+                    except Exception:
+                        album_ok = True
                     if not (
                         getattr(current, "__musictagguard__", False)
                         and getattr(current_finalize, "__musictagguard__", False)
+                        and album_ok
                     ):
                         logger.warning("【音乐整理优化】检测到补丁丢失，自动重新安装")
                         if self._install_patch():
@@ -1316,6 +1330,19 @@ class MusicTagGuard(_PluginBase):
         for item in seed or []:
             add(item)
 
+        # 宿主带回的候选通常只有名称与分数，校验前必须补齐曲目数/总时长，
+        # 否则 validate_candidate 会因「候选缺少曲目数/总时长」整批淘汰。
+        prefilled = 0
+        for item in list(candidates)[:5]:
+            if item.track_count is not None and item.duration is not None:
+                continue
+            detail = self._fetch_album(item.rgid)
+            if detail is None:
+                continue
+            item.track_count = detail.track_count or item.track_count
+            item.duration = detail.duration or item.duration
+            prefilled += 1
+
         for query in queries:
             for item in self._search_music_candidates(query):
                 add(item)
@@ -1334,7 +1361,7 @@ class MusicTagGuard(_PluginBase):
             candidates,
             key=lambda item: -ai_stage._title_similar(item.title, target_title),
         )
-        filled = 0
+        filled = prefilled
         for item in ordered:
             if filled >= 5:
                 break
@@ -1887,7 +1914,7 @@ class MusicTagGuard(_PluginBase):
             "normalize_before_online",
             "识别前归一化艺人名",
             "默认开启。只清洗括号注解串/多艺人串/可唯一确认的规范名，用于提高在线打分；"
-            "不改标签、不改最终显示名",
+            "不改标签、不改最终显示名（仅在「在线优先」开启时生效）",
         ))
         rows.append(switch(
             "single_track_exempt",

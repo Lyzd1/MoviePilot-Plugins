@@ -234,11 +234,12 @@
     "name": "音乐整理优化",
     "description": "音乐整理优化：无 MusicBrainz 身份时可按「在线优先」处理——先做艺人名最小前置清洗，再交宿主在线识别；未达阈值/存在歧义时交给 AI 在真实候选里判断；仍不行才回落完整标签。原「标签闸门」能力保留（可关闭在线优先后按原逻辑只校验封面与元数据）。只改内存，不写源文件",
     "labels": "音乐",
-    "version": "0.5.1",
+    "version": "0.5.2",
     "author": "Lyzd1",
     "level": 1,
     "release": true,
     "history": {
+      "v0.5.2": "代码复核修复：宿主候选（歧义/低分）并入 AI 前先补专辑详情，避免因缺曲目数/时长被校验整批淘汰；指纹数组仅在全部为占位时才跳过校验；群星署名豁免归一化；看门狗同时检查查询上下文补丁",
       "v0.5.1": "配置页说明与插件描述同步为「在线优先」流程（无功能改动）",
       "v0.5.0": "新增「在线优先」：无身份的音乐不再直接走 local_tags，先做艺人名最小前置清洗（括号注解串、多艺人分隔、可唯一确认的 MB 规范名；只改查询上下文，不改标签与最终显示名），再交宿主在线识别。宿主打分命中即用，不用 AI；低于阈值/未命中/歧义才交 AI，歧义时直接复用宿主带回的带分数候选，避免重复搜索；service_error/budget_exhausted 原样交宿主重试，不抢跑 AI；AI 仍失败才回落本次 local_tags。单曲目录默认豁免；dry_run 下只记录不改变整理结果。源码指纹支持数组，兼容 v3.2.18 与含 #7707 的新版；新增查询上下文补丁（_album_context_with_resource），解决「只改 file_meta 无法影响目录识别重读标签」的问题",
       "v0.4.7": "收窄闸门触发条件：删除「艺人脚本可疑→不通过」判定支及其宿主 MusicBrainz 复核（resolve_artist_via_mb/整名命中/alias_mb_budget 预算与页面配置一并移除），不再为艺人合规查 MB；唯一不通过依据收敛为缺封面、逐曲元数据缺失（title/album/track）、专辑级缺失（album/album_artist/year）、多碟缺碟号/总碟数；目录完全没有艺人字段只记 artist 缺失，不做脚本判断。修复「AI 修正成功但命名上下文没变」：宿主单曲路径 _recognize_music_batch_file 在 discard_shared_identity=False 时只返回 meta、info=null，插件此前回退到旧 local_tags info；现在用修正后的 meta 重建 MusicInfo，并新增第三个补丁点 _finalize_music_group_context（源码指纹校验，不一致整体禁用），在收口处重放 AI 落地字段，避免本地标签专辑证据把 album/album_artist 覆盖回旧值；AI 命中 MB 身份时同时写入 artist_ids 供宿主规范名层按 ID 直查。闸门缓存键加入规则版本 RULES_VERSION，规则变化旧判定立即失效；pending 改为线程+文件路径键，取出即清、10 分钟超时，闸门通过时主动清除，杜绝跨文件/跨整理复用与「通过仍触发 AI」",

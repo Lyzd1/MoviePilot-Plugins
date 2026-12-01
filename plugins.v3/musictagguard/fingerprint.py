@@ -76,7 +76,7 @@ def verify_fingerprints(
             continue
         actual[name] = got
         wants = _wanted_values(want)
-        if UNVERIFIED_HASH in wants:
+        if wants and all(item == UNVERIFIED_HASH for item in wants):
             # 目标容器内尚未生成指纹：跳过校验，但记录提示（由安装方决定是否安装）。
             unverified.append(name)
             continue
