@@ -134,26 +134,51 @@ class _HostBridge:
             _warn_fallback_key()
             return _fallback_alias_key(value)
 
-    def all_rows(self) -> List[Any]:
-        """全表查询（按宿主模型 select），供分组展示与一致性校验。"""
+    #: 读取列，只取只读展示需要的字段
+    _ROW_COLUMNS = (
+        "musicbrainz_artist_id",
+        "canonical_name",
+        "alias_name",
+        "alias_key",
+        "alias_locale",
+        "alias_type",
+        "alias_primary",
+        "display_name",
+    )
+
+    def _select_rows(self, *clauses: Any) -> List[Dict[str, Any]]:
+        """
+        在同一个短事务内完成查询并把行物化为 dict。
+
+        必须在会话内物化：``run_sync_transaction`` 提交后会过期实例，
+        把 ORM 对象带出会话再读属性会抛 ``DetachedInstanceError``。
+        """
         run_sync_transaction = self._import("app.db.uow", "run_sync_transaction")
         model = self._import("app.db.models.musicartistalias", "MusicArtistAlias")
         select = self._import("sqlalchemy", "select")
 
-        def query(session: Any) -> List[Any]:
-            return list(session.execute(select(model)).scalars().all())
+        def query(session: Any) -> List[Dict[str, Any]]:
+            statement = select(model)
+            for clause in clauses:
+                statement = statement.where(clause)
+            rows = session.execute(statement).scalars().all()
+            return [{name: getattr(row, name, None) for name in self._ROW_COLUMNS} for row in rows]
 
         return list(run_sync_transaction(query))
 
-    def find_by_alias_key(self, alias_key: str) -> List[Any]:
-        """按宿主 ``alias_key`` 精确查全部候选（可能多个艺人）。"""
-        oper_cls = self._import("app.db.oper.musicartistalias", "MusicArtistAliasOper")
-        return list(oper_cls().find_by_alias_key(alias_key) or [])
+    def all_rows(self) -> List[Dict[str, Any]]:
+        """全表查询（按宿主模型 select），供分组展示与一致性校验。"""
+        return self._select_rows()
 
-    def find_by_artist_id(self, artist_id: str) -> List[Any]:
+    def find_by_alias_key(self, alias_key: str) -> List[Dict[str, Any]]:
+        """按宿主 ``alias_key`` 精确查全部候选（可能多个艺人）。"""
+        model = self._import("app.db.models.musicartistalias", "MusicArtistAlias")
+        return self._select_rows(model.alias_key == alias_key)
+
+    def find_by_artist_id(self, artist_id: str) -> List[Dict[str, Any]]:
         """按 MusicBrainz 艺人 UUID 查该艺人的全部行。"""
-        oper_cls = self._import("app.db.oper.musicartistalias", "MusicArtistAliasOper")
-        return list(oper_cls().find_by_artist_id(artist_id) or [])
+        model = self._import("app.db.models.musicartistalias", "MusicArtistAlias")
+        return self._select_rows(model.musicbrainz_artist_id == artist_id)
 
     def insert_alias(
         self,
