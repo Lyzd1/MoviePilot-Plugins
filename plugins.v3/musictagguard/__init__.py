@@ -9,19 +9,20 @@ MusicTagGuard —— MoviePilot 音乐整理「无 MusicBrainz 身份」准入�
 宿主任何文件的前提下 monkeypatch 该函数：
 
 1. 先照常执行原生逻辑，仅在「即将返回 local_tags 结果」时接管；
-2. 对当前文件所在目录（不递归）做封面 / 元数据 / 艺人合规判定；
+2. 对当前文件所在目录（不递归）做封面 / 元数据 / 多碟碟号判定（不看艺人脚本）；
 3. 不通过时返回 ``None``，让宿主原生的专辑目录识别先跑一次；
 4. 原生识别仍没有身份，再调用 MP 已配置的 LLM 从 MusicBrainz 候选里选身份，
    只写入内存 meta/info（``media_source=musicbrainz``），**不写任何音频文件**；
 5. AI 超时、异常、输出不可解析、校验不通过 → 一律放行并执行原始 local_tags，
-   不做任何修改。
+   不做任何修改；
+6. 在宿主 ``_finalize_music_group_context`` 收口处重放 AI 落地字段，避免
+   本地标签的专辑证据把修正后的 album/album_artist 覆盖回旧值。
 
 安全边界
 ========
 - 只在源码指纹与 ``source.sha256`` 完全一致时打补丁，否则禁用并通知一次；
 - 所有 import / 属性缺失 / 网络 / LLM 异常都被捕获，绝不让 MP 崩溃；
 - dry_run 默认开启：只判定和记录，完全不影响整理结果；
-- 可疑跨语言艺名只交给宿主 MusicBrainz 判定，**绝不改写任何艺人字段**；
 - 不修改、不移动、不删除任何源文件。
 """
 
@@ -54,20 +55,21 @@ from . import ai as ai_stage
 from . import enrich as enrich_stage
 from .enrich import Enricher, select_updates
 from .gate import (
-    DEFAULT_MB_BUDGET,
     GateResult,
     artist_aliases_via_mb,
-    configure_mb_budget,
     decision_for_gate,
     gate_cache_key,
     judge_directory,
     now_text,
 )
 from .fingerprint import load_expected, verify_fingerprints
+from .pending import PendingStore
 
 _RECENT_LIMIT = 20
 _GATE_CACHE_LIMIT = 256
 _PENDING_LIMIT = 64
+#: 闸门跳过 local_tags 后留给后续识别阶段的 pending 生存时间（秒）。
+_PENDING_TTL = 600.0
 
 # 当前生效的插件实例；补丁闭包通过它找到最新实例，避免插件重载后持有旧 self。
 _ACTIVE: Optional["MusicTagGuard"] = None
@@ -78,17 +80,30 @@ _MB_WS_ROOTS = ("https://musicbrainz.org/ws/2", "https://beta.musicbrainz.org/ws
 _MB_USER_AGENT = "MusicTagGuard/0.3.0 ( https://github.com/Lyzd1/MoviePilot-Plugins )"
 
 
+def _mb_artist_ids(credits: Any) -> List[str]:
+    """从 MusicBrainz artist-credit 提取 artist id 列表（去重保序）。"""
+    ids: List[str] = []
+    for credit in credits or []:
+        if not isinstance(credit, dict):
+            continue
+        artist = credit.get("artist") or {}
+        artist_id = str(artist.get("id") or "").strip()
+        if artist_id and artist_id not in ids:
+            ids.append(artist_id)
+    return ids
+
+
 class MusicTagGuard(_PluginBase):
     """音乐整理准入闸门：本地标签判定 + LLM 身份补齐（只改内存）。"""
 
     plugin_name = "音乐整理优化"
     plugin_desc = (
-        "音乐整理走本地标签前加一道准入闸门：封面/元数据/艺人合规校验，"
-        "可疑跨语言艺名交由宿主 MusicBrainz 复核；不合规时调用已配置的 LLM "
-        "从 MusicBrainz 候选补齐身份；只改内存，不写源文件"
+        "音乐整理走本地标签前加一道准入闸门：只校验封面与逐曲/专辑级元数据"
+        "（含多碟碟号），不再按艺人脚本拦截；不通过时先让宿主原生识别，再调用"
+        "已配置的 LLM 从 MusicBrainz 候选补齐身份；只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.4.6"
+    plugin_version = "0.4.7"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -105,7 +120,6 @@ class MusicTagGuard(_PluginBase):
         self._ai_timeout = 30.0
         self._min_confidence = 0.75
         self._notify_enabled = True
-        self._alias_mb_budget = DEFAULT_MB_BUDGET
         self._enrich_enabled = True
         self._enrich_sources = ["musicbrainz", "doubanmusic"]
         self._enrich_timeout = 12.0
@@ -124,7 +138,7 @@ class MusicTagGuard(_PluginBase):
         self._gate_cache: Dict[str, GateResult] = {}
         self._ai_cache: Dict[str, ai_stage.AIStageResult] = {}
         self._enrich_cache: Dict[str, Optional[enrich_stage.EnrichResult]] = {}
-        self._pending: Dict[Any, Dict[str, Any]] = {}
+        self._pending = PendingStore(ttl=_PENDING_TTL, limit=_PENDING_LIMIT)
         self._notified: set = set()
 
     # ------------------------------------------------------------------ #
@@ -139,14 +153,6 @@ class MusicTagGuard(_PluginBase):
         self._notify_enabled = self._parse_bool(config.get("notify"), True)
         self._ai_timeout = self._parse_float(config.get("ai_timeout_seconds"), 30.0, 3.0, 300.0)
         self._min_confidence = self._parse_float(config.get("min_confidence"), 0.75, 0.0, 1.0)
-        self._alias_mb_budget = int(
-            self._parse_float(
-                config.get("alias_mb_budget"),
-                DEFAULT_MB_BUDGET,
-                0,
-                1000,
-            )
-        )
         self._enrich_enabled = self._parse_bool(config.get("enrich_missing_metadata"), True)
         raw_sources = config.get("enrich_sources")
         if isinstance(raw_sources, (list, tuple)):
@@ -165,7 +171,6 @@ class MusicTagGuard(_PluginBase):
         self._enrich_ai_min_confidence = self._parse_float(
             config.get("enrich_ai_min_confidence"), 0.5, 0.0, 1.0
         )
-        configure_mb_budget(self._alias_mb_budget)
 
         self._state = self._load_state()
         self._gate_cache.clear()
@@ -242,7 +247,11 @@ class MusicTagGuard(_PluginBase):
                 try:
                     from app.chain.transfer import music as music_module  # type: ignore
                     current = getattr(music_module, "_local_music_context", None)
-                    if not getattr(current, "__musictagguard__", False):
+                    current_finalize = getattr(music_module, "_finalize_music_group_context", None)
+                    if not (
+                        getattr(current, "__musictagguard__", False)
+                        and getattr(current_finalize, "__musictagguard__", False)
+                    ):
                         logger.warning("【音乐整理优化】检测到补丁丢失，自动重新安装")
                         if self._install_patch():
                             music_module._musictagguard_active = self
@@ -294,14 +303,18 @@ class MusicTagGuard(_PluginBase):
         # 已安装过补丁时，校验必须针对原生函数，而不是包装函数。
         orig_local = getattr(music_module, "_musictagguard_orig_local", None)
         orig_recognize = getattr(music_module, "_musictagguard_orig_recognize", None)
+        orig_finalize = getattr(music_module, "_musictagguard_orig_finalize", None)
         if orig_local is None:
             orig_local = music_module._local_music_context
         if orig_recognize is None:
             orig_recognize = music_module._recognize_music_batch_file
+        if orig_finalize is None:
+            orig_finalize = music_module._finalize_music_group_context
 
         targets = {
             "_local_music_context": orig_local,
             "_recognize_music_batch_file": orig_recognize,
+            "_finalize_music_group_context": orig_finalize,
         }
 
         def get_source(name: str) -> str:
@@ -320,13 +333,16 @@ class MusicTagGuard(_PluginBase):
 
         current_local = getattr(music_module, "_local_music_context", None)
         current_recognize = getattr(music_module, "_recognize_music_batch_file", None)
+        current_finalize = getattr(music_module, "_finalize_music_group_context", None)
         local_patched = bool(getattr(current_local, "__musictagguard__", False))
         recognize_patched = bool(getattr(current_recognize, "__musictagguard__", False))
-        if local_patched and recognize_patched:
+        finalize_patched = bool(getattr(current_finalize, "__musictagguard__", False))
+        if local_patched and recognize_patched and finalize_patched:
             return True
 
         local_wrapper = current_local
         recognize_wrapper = current_recognize
+        finalize_wrapper = current_finalize
 
         if not local_patched:
             @functools.wraps(orig_local)
@@ -352,9 +368,21 @@ class MusicTagGuard(_PluginBase):
             setattr(recognize_wrapper, "__musictagguard__", True)
             music_module._recognize_music_batch_file = recognize_wrapper
 
+        if not finalize_patched:
+            @functools.wraps(orig_finalize)
+            def finalize_wrapper(*args: Any, **kwargs: Any) -> Any:  # type: ignore[misc]
+                plugin = getattr(music_module, "_musictagguard_active", None)
+                if plugin is None:
+                    return orig_finalize(*args, **kwargs)
+                return plugin._patched_finalize(orig_finalize, *args, **kwargs)
+
+            setattr(finalize_wrapper, "__musictagguard__", True)
+            music_module._finalize_music_group_context = finalize_wrapper
+
         # 保存原生函数供下次校验使用。
         music_module._musictagguard_orig_local = orig_local
         music_module._musictagguard_orig_recognize = orig_recognize
+        music_module._musictagguard_orig_finalize = orig_finalize
         music_module._musictagguard_installed = True
 
         # 兼容宿主已绑定到旧模块对象的函数：filter 等模块在导入时保存了
@@ -370,6 +398,7 @@ class MusicTagGuard(_PluginBase):
                 continue
             globals_dict["_local_music_context"] = local_wrapper
             globals_dict["_recognize_music_batch_file"] = recognize_wrapper
+            globals_dict["_finalize_music_group_context"] = finalize_wrapper
             patched_globals += 1
         if patched_globals:
             logger.info(f"【音乐整理优化】已同步补丁到 {patched_globals} 个旧模块命名空间")
@@ -423,8 +452,11 @@ class MusicTagGuard(_PluginBase):
             meta, info = local_ctx
             recognition = (getattr(info, "raw_data", None) or {}).get("recognition") or {}
             if recognition.get("status") != "local_tags":
+                self._discard_pending(file_item, file_path)
                 return local_ctx
             if self._has_mb_identity(meta) or self._has_mb_identity(info):
+                # 已有 MB 身份时绝不能进 AI；顺手清掉同文件的残留 pending。
+                self._discard_pending(file_item, file_path)
                 return local_ctx
 
             directory = (
@@ -435,6 +467,9 @@ class MusicTagGuard(_PluginBase):
             gate = self._judge_cached(directory)
             action = decision_for_gate(gate, self._dry_run)
             if action == "pass":
+                # 闸门通过就必须保证该文件没有残留 pending，
+                # 否则后续无关整理会被旧判定带进 AI 阶段。
+                self._discard_pending(file_item, file_path)
                 detail = gate.summary()
                 if gate.passed:
                     self._record(directory, "放行", detail)
@@ -538,23 +573,30 @@ class MusicTagGuard(_PluginBase):
         local_ctx: Any,
         file_meta: Any,
     ) -> None:
-        """记录「已跳过 local_tags」，供原生识别后的 AI 阶段取用。"""
-        with self._lock:
-            if len(self._pending) >= _PENDING_LIMIT:
-                self._pending.clear()
-            self._pending[(threading.get_ident(), id(file_item))] = {
+        """记录「已跳过 local_tags」，供原生识别后的 AI 阶段取用。
+
+        key 含线程与文件路径，且带创建时间：一次判定只影响本次同文件识别，
+        不会跨文件或跨整理复用；超时记录在取出时作废。
+        """
+        self._pending.remember(
+            file_item,
+            file_path,
+            {
                 "directory": directory,
                 "gate": gate,
                 "local_ctx": local_ctx,
                 "file_meta": file_meta,
                 "file_path": file_path,
-                "created": time.time(),
-            }
+            },
+        )
 
-    def _take_pending(self, file_item: Any) -> Optional[Dict[str, Any]]:
-        """取出并清除当前文件的 pending 记录。"""
-        with self._lock:
-            return self._pending.pop((threading.get_ident(), id(file_item)), None)
+    def _discard_pending(self, file_item: Any, file_path: Any) -> None:
+        """清除当前文件可能残留的 pending。"""
+        self._pending.discard(file_item, file_path)
+
+    def _take_pending(self, file_item: Any, file_path: Any = None) -> Optional[Dict[str, Any]]:
+        """取出并清除当前文件的 pending；文件不匹配或超时返回 None。"""
+        return self._pending.take(file_item, file_path)
 
     # ------------------------------------------------------------------ #
     # 补丁入口二：原生识别之后
@@ -564,10 +606,15 @@ class MusicTagGuard(_PluginBase):
         result = orig(*args, **kwargs)
         pending: Optional[Dict[str, Any]] = None
         try:
+            owner = args[0] if args else kwargs.get("owner")
             file_item = args[1] if len(args) > 1 else kwargs.get("file_item")
-            pending = self._take_pending(file_item)
+            file_path = args[3] if len(args) > 3 else kwargs.get("file_path")
+            # 宿主此函数为关键字调用，位置 1/3 仅兜底；以 pending 记录的路径为准校验。
+            pending = self._take_pending(file_item, file_path)
             if pending is None:
                 return result
+            if file_path is None:
+                file_path = pending.get("file_path")
             meta, info = result if isinstance(result, tuple) and len(result) == 2 else (None, None)
             # 元数据补全：即使原生识别已拿到 MB 身份，也先补 CAA 封面/年份/碟号，
             # 因此必须放在下面 _has_mb_identity 提前返回之前。
@@ -583,8 +630,14 @@ class MusicTagGuard(_PluginBase):
                     if enrich_updates:
                         ai_stage.apply_updates(meta, info, enrich_updates)
                         # 后续 AI 失败分支会回退到 pending["local_ctx"]，
-                        # 必须把补全后的 meta/info 同步进去，否则补全结果丢失。
-                        pending["local_ctx"] = (meta, info)
+                        # 必须把补全结果同步进去；单曲路径 info 为 None 时，
+                        # 仍对原始 local_tags 的 meta/info 补一次，避免回退丢字段。
+                        if info is not None:
+                            pending["local_ctx"] = (meta, info)
+                        else:
+                            fallback_meta, fallback_info = pending["local_ctx"]
+                            ai_stage.apply_updates(fallback_meta, fallback_info, enrich_updates)
+                            pending["local_ctx"] = (fallback_meta, fallback_info)
                 except Exception as error:
                     logger.warning(
                         f"【音乐整理优化】元数据补全异常，保留原样"
@@ -619,11 +672,26 @@ class MusicTagGuard(_PluginBase):
                 )
                 return pending["local_ctx"]
 
-            ai_stage.apply_updates(meta, info, landing.updates)
+            # 单曲（discard_shared_identity=False）时宿主 _recognize_music_batch_file
+            # 只返回 meta、info 为 None；必须用修正后的 meta 重建 MusicInfo，
+            # 否则命名/预览仍会拿到旧的 local_tags 对象。
+            meta, info = ai_stage.land_updates(
+                meta,
+                info,
+                landing.updates,
+                info_factory=lambda value: self._music_info_from_meta(owner, value),
+            )
             if info is not None:
                 try:
                     info.raw_data["recognition"] = {
                         "status": "musicbrainz",
+                        "source": "musictagguard",
+                        "confidence": landing.confidence,
+                    }
+                    # 收口处（_finalize_music_group_context）会再次套用本地标签
+                    # 专辑证据；把落地字段保存在 raw_data，供第三补丁点重放。
+                    info.raw_data["musictagguard"] = {
+                        "updates": dict(landing.updates),
                         "source": "musictagguard",
                         "confidence": landing.confidence,
                     }
@@ -661,7 +729,7 @@ class MusicTagGuard(_PluginBase):
                     "本次整理为 move（移动）模式，身份修正可能影响做种目录的后续校验；"
                     "插件本身不会移动或修改任何文件。",
                 )
-            return meta, (info if info is not None else pending["local_ctx"][1])
+            return meta, info
         except Exception as error:
             logger.warning(
                 f"【音乐整理优化】识别后处理异常，按原生结果放行"
@@ -670,6 +738,73 @@ class MusicTagGuard(_PluginBase):
             if pending is not None:
                 return pending["local_ctx"]
             return result
+
+    @staticmethod
+    def _music_info_from_meta(owner: Any, meta: Any) -> Any:
+        """按宿主能力从修正后的 meta 重建 MusicInfo（缺失时退回宿主模型）。"""
+        if meta is None:
+            return None
+        builder = getattr(owner, "_music_info_from_meta", None)
+        if callable(builder):
+            return builder(meta)
+        from app.domain.context import MusicInfo  # type: ignore
+
+        return MusicInfo.from_meta(meta)
+
+    @staticmethod
+    def _musictagguard_marker(info: Any) -> Optional[Dict[str, Any]]:
+        """取本次 AI 落地标记（存在 raw_data 中，可随 deepcopy 保留）。"""
+        if info is None:
+            return None
+        raw = getattr(info, "raw_data", None)
+        if not isinstance(raw, dict):
+            return None
+        marker = raw.get("musictagguard")
+        if isinstance(marker, dict) and marker.get("updates"):
+            return marker
+        return None
+
+    # ------------------------------------------------------------------ #
+    # 补丁入口三：分组收口（防止本地标签证据覆盖 AI 修正）
+    # ------------------------------------------------------------------ #
+    def _patched_finalize(self, orig: Any, *args: Any, **kwargs: Any) -> Any:
+        """
+        在宿主 ``_finalize_music_group_context`` 前后重放 AI 落地字段。
+
+        宿主收口会先套用本地标签的专辑证据，再同步 meta 与 info；若 AI 修正
+        发生在识别阶段，这些本地证据会把 album/album_artist 改回旧值。
+        """
+        marker: Optional[Dict[str, Any]] = None
+        try:
+            meta = args[3] if len(args) > 3 else kwargs.get("meta")
+            info = args[4] if len(args) > 4 else kwargs.get("info")
+            marker = self._musictagguard_marker(info)
+            if marker is not None and meta is not None and info is not None:
+                # 先写一次，让宿主规范名层能按 artist_ids 直查。
+                ai_stage.apply_updates(meta, info, marker.get("updates") or {})
+        except Exception as error:
+            logger.debug(f"【音乐整理优化】收口前置重放失败：{error}")
+
+        meta, info = orig(*args, **kwargs)
+        try:
+            # 收口内部可能重建 info 并丢失 raw_data，因此沿用前置捕获的标记。
+            marker = marker or self._musictagguard_marker(info)
+            if marker is not None and info is not None:
+                ai_stage.apply_updates(meta, info, marker.get("updates") or {})
+                try:
+                    info.raw_data["recognition"] = {
+                        "status": "musicbrainz",
+                        "source": "musictagguard",
+                        "confidence": marker.get("confidence", 0.0),
+                    }
+                except Exception:
+                    pass
+        except Exception as error:
+            logger.warning(
+                f"【音乐整理优化】收口重放 AI 落地字段失败，保留宿主结果"
+                f"（{error.__class__.__name__}）：{error}"
+            )
+        return meta, info
 
     # ------------------------------------------------------------------ #
     # 目录判定
@@ -1163,6 +1298,7 @@ class MusicTagGuard(_PluginBase):
                 credits[0].get("name")
                 or (credits[0].get("artist") or {}).get("name")
             )
+        group_artist_ids = _mb_artist_ids(credits)
         releases = group.get("releases") or []
         release = releases[0] if releases and isinstance(releases[0], dict) else None
         tracks: List[ai_stage.AlbumTrack] = []
@@ -1185,9 +1321,11 @@ class MusicTagGuard(_PluginBase):
                                 track_credits[0].get("name")
                                 or (track_credits[0].get("artist") or {}).get("name")
                             )
+                        track_artist_ids = _mb_artist_ids(track_credits) or group_artist_ids
                         tracks.append(ai_stage.AlbumTrack(
                             title=track.get("title"),
                             artist=track_artist or credit_artist,
+                            artist_ids=track_artist_ids,
                             album_artist=credit_artist,
                             disc_number=disc_number,
                             track_number=track.get("position") or track.get("number"),
@@ -1200,6 +1338,7 @@ class MusicTagGuard(_PluginBase):
             rgid=rgid,
             title=group.get("title"),
             artist=credit_artist,
+            artist_ids=group_artist_ids,
             album_artist=credit_artist,
             year=int(year_text[:4]) if year_text[:4].isdigit() else None,
             track_count=len(tracks) or None,
@@ -1239,6 +1378,7 @@ class MusicTagGuard(_PluginBase):
                 tracks.append(ai_stage.AlbumTrack(
                     title=getattr(item, "title", None),
                     artist=getattr(item, "artist", None),
+                    artist_ids=list(getattr(item, "artist_ids", None) or []),
                     album_artist=getattr(item, "album_artist", None),
                     disc_number=getattr(item, "disc_number", None),
                     track_number=getattr(item, "track_number", None),
@@ -1249,6 +1389,7 @@ class MusicTagGuard(_PluginBase):
                 rgid=rgid,
                 title=getattr(album, "title", None),
                 artist=getattr(album, "artist", None),
+                artist_ids=list(getattr(album, "artist_ids", None) or []),
                 album_artist=getattr(album, "album_artist", None),
                 year=getattr(album, "year", None),
                 track_count=getattr(album, "total_tracks", None) or (len(tracks) or None),
@@ -1525,9 +1666,9 @@ class MusicTagGuard(_PluginBase):
                         "style": "white-space: pre-line;",
                         "text": (
                             "在「没有 MusicBrainz 身份、准备使用本地标签整理」时加一道准入闸门："
-                            "校验封面、逐曲元数据与艺人脚本；可疑跨语言艺名交给宿主 "
-                            "MusicBrainz 复核，唯一命中同一艺人即视为合规（仅判定，不改写）；"
-                            "仍不通过则让原生识别尝试，再调用 MP 已配置的 LLM "
+                            "只校验封面、逐曲/专辑级元数据与多碟碟号；艺人只要求字段存在，"
+                            "不再按文字脚本拦截，也不为艺人合规查询 MusicBrainz；"
+                            "不通过时先让原生识别尝试，再调用 MP 已配置的 LLM "
                             "从 MusicBrainz 候选补齐身份。\n"
                             "• 只写入内存 meta/info，不修改、不移动、不删除任何音频文件。\n"
                             "• AI 超时/异常/校验不通过一律放行，执行原始 local_tags，不做任何修改。\n"
@@ -1543,12 +1684,6 @@ class MusicTagGuard(_PluginBase):
         rows.append(switch("ai_enabled", "启用 AI 阶段", "闸门不通过且原生识别无身份时调用 LLM"))
         rows.append(number("ai_timeout_seconds", "AI 超时（秒）", "超时直接放行", "1"))
         rows.append(number("min_confidence", "最低置信度", "低于该值视为 AI 失败并放行", "0.05"))
-        rows.append(number(
-            "alias_mb_budget",
-            "MusicBrainz 每小时查询预算",
-            "进程内计数；用于可疑艺名复核，用尽后按原有 fail-open 流程处理（默认 30）",
-            "1",
-        ))
         rows.append(switch(
             "enrich_missing_metadata",
             "补全缺失元数据",
@@ -1584,7 +1719,6 @@ class MusicTagGuard(_PluginBase):
             "ai_enabled": True,
             "ai_timeout_seconds": 30,
             "min_confidence": 0.75,
-            "alias_mb_budget": DEFAULT_MB_BUDGET,
             "enrich_missing_metadata": True,
             "enrich_sources": "musicbrainz,doubanmusic",
             "enrich_timeout_seconds": 12,
@@ -1650,7 +1784,6 @@ class MusicTagGuard(_PluginBase):
                     {"component": "div", "text": f"源码指纹：{fingerprint_text}"},
                     {"component": "div", "text": f"dry-run：{'是' if getattr(self, '_dry_run', True) else '否'}"},
                     {"component": "div", "text": f"AI：{'启用' if getattr(self, '_ai_enabled', True) else '关闭'}（超时 {getattr(self, '_ai_timeout', 30):g}s，置信度 ≥ {getattr(self, '_min_confidence', 0.75):g}）"},
-                    {"component": "div", "text": f"MusicBrainz 查询预算：{getattr(self, '_alias_mb_budget', DEFAULT_MB_BUDGET)} 次/小时"},
                     {"component": "div", "text": f"元数据补全：{'开' if getattr(self, '_enrich_enabled', True) else '关'}（来源 {','.join(getattr(self, '_enrich_sources', ['musicbrainz', 'doubanmusic']))}，超时 {getattr(self, '_enrich_timeout', 12):g}s）"},
                     {"component": "div", "text": f"最近检查：{state.get('checked_at') or '暂无'}"},
                 ],

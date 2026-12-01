@@ -18,6 +18,7 @@ import ai as ai_stage  # noqa: E402
 import enrich as enrich_mod  # noqa: E402
 import fingerprint as fingerprint_mod  # noqa: E402
 import gate as gate_mod  # noqa: E402
+import pending as pending_mod  # noqa: E402
 from gate import AudioFacts  # noqa: E402
 
 
@@ -54,27 +55,31 @@ def complete_facts(**overrides) -> AudioFacts:
 
 class FingerprintTest(unittest.TestCase):
     def test_match(self):
-        expected = {
-            "_local_music_context": fingerprint_mod.sha256_source("def a(): pass"),
-            "_recognize_music_batch_file": fingerprint_mod.sha256_source("def b(): pass"),
-        }
         sources = {
             "_local_music_context": "def a(): pass",
             "_recognize_music_batch_file": "def b(): pass",
+            "_finalize_music_group_context": "def c(): pass",
+        }
+        expected = {
+            name: fingerprint_mod.sha256_source(source)
+            for name, source in sources.items()
         }
         ok, actual, detail = fingerprint_mod.verify_fingerprints(expected, sources.get)
         self.assertTrue(ok, detail)
         self.assertEqual(actual["_local_music_context"], expected["_local_music_context"])
-        self.assertEqual(len(fingerprint_mod.FINGERPRINT_NAMES), 2)
+        self.assertEqual(len(fingerprint_mod.FINGERPRINT_NAMES), 3)
+        self.assertIn("_finalize_music_group_context", fingerprint_mod.FINGERPRINT_NAMES)
 
     def test_mismatch(self):
-        expected = {
-            "_local_music_context": fingerprint_mod.sha256_source("def a(): pass"),
-            "_recognize_music_batch_file": fingerprint_mod.sha256_source("def b(): pass"),
-        }
         sources = {
             "_local_music_context": "def a(): pass",
             "_recognize_music_batch_file": "def changed(): pass",
+            "_finalize_music_group_context": "def c(): pass",
+        }
+        expected = {
+            "_local_music_context": fingerprint_mod.sha256_source("def a(): pass"),
+            "_recognize_music_batch_file": fingerprint_mod.sha256_source("def b(): pass"),
+            "_finalize_music_group_context": fingerprint_mod.sha256_source("def c(): pass"),
         }
         ok, _actual, detail = fingerprint_mod.verify_fingerprints(expected, sources.get)
         self.assertFalse(ok)
@@ -84,10 +89,12 @@ class FingerprintTest(unittest.TestCase):
         expected = {
             "_local_music_context": fingerprint_mod.sha256_source("def a(): pass"),
             "_recognize_music_batch_file": fingerprint_mod.UNVERIFIED_HASH,
+            "_finalize_music_group_context": fingerprint_mod.sha256_source("def c(): pass"),
         }
         sources = {
             "_local_music_context": "def a(): pass",
             "_recognize_music_batch_file": "def whatever(): pass",
+            "_finalize_music_group_context": "def c(): pass",
         }
         ok, _actual, detail = fingerprint_mod.verify_fingerprints(expected, sources.get)
         self.assertTrue(ok, detail)
@@ -104,8 +111,6 @@ class GateFixture(unittest.TestCase):
     """判定测试的公共临时目录与注入器（不含用例）。"""
 
     def setUp(self):
-        gate_mod.configure_mb_budget(gate_mod.DEFAULT_MB_BUDGET)
-        gate_mod.reset_mb_budget()
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name)
         for name in ("01.flac", "02.flac"):
@@ -118,25 +123,9 @@ class GateFixture(unittest.TestCase):
         return gate_mod.judge_directory(
             self.dir,
             reader=make_reader(facts_by_name),
-            mb_verifier=kwargs.pop("mb_verifier", lambda artist, album: False),
             cover_image_checker=kwargs.pop("cover_image_checker", lambda path: False),
             **kwargs,
         )
-
-    def patch_mb(self, candidates=None, error=None):
-        """把宿主 MusicBrainz 查询替换为固定候选，不联网。"""
-        calls = []
-
-        def fake(name):
-            calls.append(name)
-            if error is not None:
-                raise error
-            return list(candidates or [])
-
-        patcher = mock.patch.object(gate_mod, "_host_search_music_artist_aliases", fake)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        return calls
 
 
 class GateTest(GateFixture):
@@ -148,7 +137,6 @@ class GateTest(GateFixture):
         self.assertTrue(result.passed, result.summary())
         self.assertTrue(result.cover_ok)
         self.assertTrue(result.metadata_ok)
-        self.assertTrue(result.artist_ok)
 
     def test_fail_without_cover(self):
         result = self.judge({
@@ -170,7 +158,16 @@ class GateTest(GateFixture):
         )
         self.assertTrue(result.passed, result.summary())
 
-    def test_fail_when_metadata_missing(self):
+    def test_fail_when_title_missing(self):
+        result = self.judge({
+            "01.flac": complete_facts(track=1, title=None),
+            "02.flac": complete_facts(track=2),
+        })
+        self.assertFalse(result.passed)
+        self.assertFalse(result.metadata_ok)
+        self.assertIn("track_metadata", result.missing)
+
+    def test_fail_when_track_missing(self):
         result = self.judge({
             "01.flac": complete_facts(track=None),
             "02.flac": complete_facts(track=2),
@@ -178,6 +175,14 @@ class GateTest(GateFixture):
         self.assertFalse(result.passed)
         self.assertFalse(result.metadata_ok)
         self.assertIn("track_metadata", result.missing)
+
+    def test_fail_when_album_artist_missing(self):
+        result = self.judge({
+            "01.flac": complete_facts(track=1, album_artist=None),
+            "02.flac": complete_facts(track=2, album_artist=None),
+        })
+        self.assertFalse(result.passed)
+        self.assertIn("album_artist", result.missing)
 
     def test_fail_when_tag_year_missing_even_if_directory_has_year(self):
         named_dir = self.dir / "Album [2023]"
@@ -190,126 +195,49 @@ class GateTest(GateFixture):
                 "01.flac": complete_facts(track=1, year=None),
                 "02.flac": complete_facts(track=2, year=None),
             }),
-            mb_verifier=lambda artist, album: False,
             cover_image_checker=lambda path: False,
         )
         self.assertFalse(result.metadata_ok)
         self.assertEqual(result.directory_year, 2023)
 
-    def test_hangul_artist_is_suspicious_and_fails(self):
-        called = []
-
-        def verifier(artist, album):
-            called.append((artist, album))
-            return False
-
-        result = self.judge(
-            {
-                "01.flac": complete_facts(
-                    track=1, artists=["우기 ((여자)아이들)"], album_artist="우기 ((여자)아이들)"
-                ),
-                "02.flac": complete_facts(
-                    track=2, artists=["우기 ((여자)아이들)"], album_artist="우기 ((여자)아이들)"
-                ),
-            },
-            mb_verifier=verifier,
+    def test_missing_artist_field_is_metadata_missing_without_mb(self):
+        calls = []
+        patcher = mock.patch.object(
+            gate_mod, "_host_search_music_artist_aliases",
+            lambda name: calls.append(name) or [],
         )
-        self.assertFalse(result.artist_ok)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        result = self.judge({
+            "01.flac": complete_facts(track=1, artists=[], album_artist=None),
+            "02.flac": complete_facts(track=2, artists=[], album_artist=None),
+        })
         self.assertFalse(result.passed)
-        self.assertTrue(result.suspicious_artists)
-        self.assertTrue(called)
+        self.assertIn("artist", result.missing)
+        self.assertIn("album_artist", result.missing)
+        self.assertEqual(calls, [])
 
-    def test_pure_kana_artist_passes_when_musicbrainz_confirms(self):
-        result = self.judge(
-            {
-                "01.flac": complete_facts(track=1, artists=["あいみょん"], album_artist="あいみょん"),
-                "02.flac": complete_facts(track=2, artists=["あいみょん"], album_artist="あいみょん"),
-            },
-            mb_verifier=lambda artist, album: True,
+    def test_weird_script_artist_passes_without_querying_musicbrainz(self):
+        calls = []
+        patcher = mock.patch.object(
+            gate_mod, "_host_search_music_artist_aliases",
+            lambda name: calls.append(name) or [],
         )
-        self.assertTrue(result.artist_ok, result.summary())
-        self.assertTrue(result.passed)
-
-    def test_yuqi_mixed_artist_passes_without_musicbrainz(self):
-        called = []
-        result = self.judge(
-            {
-                "01.flac": complete_facts(track=1, artists=["YUQI (宋雨琦)"], album_artist="YUQI (宋雨琦)"),
-                "02.flac": complete_facts(track=2, artists=["YUQI (宋雨琦)"], album_artist="YUQI (宋雨琦)"),
-            },
-            mb_verifier=lambda artist, album: called.append(artist) or False,
-        )
-        self.assertTrue(result.artist_ok)
-        self.assertTrue(result.passed)
-        self.assertEqual(called, [])
-
-    @staticmethod
-    def _suspect_facts():
-        return {
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        result = self.judge({
             "01.flac": complete_facts(track=1, artists=["우기"], album_artist="우기"),
             "02.flac": complete_facts(track=2, artists=["우기"], album_artist="우기"),
-        }
-
-    def test_suspicious_artist_passes_when_host_mb_unique(self):
-        calls = self.patch_mb([
-            SimpleNamespace(media_id="mb-yuqi", name="YUQI", aliases=["우기", "宋雨琦"]),
-        ])
-        result = self.judge(self._suspect_facts())
-        self.assertTrue(result.artist_ok, result.summary())
-        self.assertTrue(result.passed)
-        self.assertIn("MusicBrainz", "；".join(result.compliant_artists))
-        self.assertEqual(calls, ["우기"])
-
-    def test_suspicious_artist_fails_when_host_mb_ambiguous(self):
-        self.patch_mb([
-            SimpleNamespace(media_id="mb-a", name="YUQI", aliases=["우기"]),
-            SimpleNamespace(media_id="mb-b", name="Another", aliases=["우기"]),
-        ])
-        result = self.judge(self._suspect_facts())
-        self.assertFalse(result.artist_ok)
-        self.assertFalse(result.passed)
-        self.assertIn("MusicBrainz 未确认", "；".join(result.reasons))
-
-    def test_host_mb_exception_falls_back_to_original(self):
-        self.patch_mb(error=RuntimeError("mb down"))
-        result = self.judge(self._suspect_facts())
-        self.assertFalse(result.artist_ok)
-        self.assertFalse(result.passed)
-
-    def test_mb_budget_exhausted_skips_host_query(self):
-        gate_mod.configure_mb_budget(0)
-        calls = self.patch_mb([
-            SimpleNamespace(media_id="mb-yuqi", name="YUQI", aliases=["우기"]),
-        ])
-        result = self.judge(self._suspect_facts())
-        self.assertFalse(result.artist_ok)
-        self.assertEqual(calls, [])
-
-    def test_resolver_matches_normalized_full_name(self):
-        self.patch_mb([
-            SimpleNamespace(media_id="mb-yuqi", name="ＹＵＱＩ", aliases=[]),
-        ])
-        self.assertEqual(gate_mod.resolve_artist_via_mb("yuqi"), "ＹＵＱＩ")
-
-    def test_compliant_artist_skips_host_query(self):
-        calls = self.patch_mb([
-            SimpleNamespace(media_id="mb-yuqi", name="YUQI", aliases=["우기"]),
-        ])
-        result = self.judge({
-            "01.flac": complete_facts(track=1, artists=["Adele"], album_artist="Adele"),
-            "02.flac": complete_facts(track=2, artists=["Adele"], album_artist="Adele"),
         })
-        self.assertTrue(result.artist_ok)
+        self.assertTrue(result.passed, result.summary())
         self.assertEqual(calls, [])
 
-    def test_unknown_suspicious_artist_does_not_pass(self):
-        result = self.judge(
-            self._suspect_facts(),
-            artist_resolver=lambda artist: None,
-        )
-        self.assertFalse(result.artist_ok)
-        self.assertFalse(result.passed)
-        self.assertIn("未确认", "；".join(result.reasons))
+    def test_pure_kana_artist_passes(self):
+        result = self.judge({
+            "01.flac": complete_facts(track=1, artists=["あいみょん"], album_artist="あいみょん"),
+            "02.flac": complete_facts(track=2, artists=["あいみょん"], album_artist="あいみょん"),
+        })
+        self.assertTrue(result.passed, result.summary())
 
     def test_dry_run_never_skips_local(self):
         failed = self.judge({
@@ -319,6 +247,21 @@ class GateTest(GateFixture):
         self.assertFalse(failed.passed)
         self.assertEqual(gate_mod.decision_for_gate(failed, dry_run=True), "pass")
         self.assertEqual(gate_mod.decision_for_gate(failed, dry_run=False), "skip_local")
+
+
+class GateCacheTest(GateFixture):
+    def test_cache_key_changes_with_rules_version(self):
+        before = gate_mod.gate_cache_key(self.dir)
+        self.assertIn("rules=", before)
+        self.assertIn(gate_mod.RULES_VERSION, before)
+        with mock.patch.object(gate_mod, "RULES_VERSION", "next-rules"):
+            after = gate_mod.gate_cache_key(self.dir)
+        self.assertNotEqual(before, after)
+
+    def test_cache_key_changes_with_directory_content(self):
+        before = gate_mod.gate_cache_key(self.dir)
+        (self.dir / "03.flac").write_bytes(b"new")
+        self.assertNotEqual(before, gate_mod.gate_cache_key(self.dir))
 
 
 class AITest(unittest.TestCase):
@@ -545,7 +488,6 @@ class AITest(unittest.TestCase):
         gate_result = gate_mod.judge_directory(
             directory,
             reader=reader,
-            mb_verifier=lambda artist, album: False,
             cover_image_checker=lambda path: False,
         )
         self.assertEqual(len(reads), 2)  # 一次判定覆盖整个目录
@@ -593,6 +535,129 @@ class AITest(unittest.TestCase):
         self.assertFalse(stage.ok)
         # 失败时调用方不会调用 build_landing/apply_updates
         self.assertEqual((meta.artist, meta.album_artist), before)
+
+
+class AIInfoLandingTest(unittest.TestCase):
+    def test_landing_writes_artist_ids(self):
+        album = ai_stage.AlbumDetail(
+            rgid="rg-yuqi", title="Radio (Dum-Dum)", artist="YUQI", artist_ids=["mb-yuqi"],
+            album_artist="YUQI", year=2025, track_count=1, duration=200.0,
+            tracks=[ai_stage.AlbumTrack(
+                title="Radio", artist="YUQI", artist_ids=["mb-yuqi"],
+                disc_number=1, track_number=1, duration=200.0,
+            )],
+        )
+        decision = ai_stage.AIDecision(
+            decision="apply", release_group_id="rg-yuqi", artist="YUQI",
+            album_artist="YUQI", album="Radio (Dum-Dum)", year=2025, confidence=0.95,
+        )
+        landing = ai_stage.build_landing(
+            decision=decision, album=album,
+            file_facts={"title": "Radio", "track": 1, "disc": 1, "duration": 200.0},
+        )
+        self.assertTrue(landing.applied)
+        self.assertEqual(landing.updates["artist_ids"], ["mb-yuqi"])
+        self.assertEqual(landing.updates["album_artist"], "YUQI")
+        self.assertEqual(landing.updates["artist"], "YUQI")
+
+    def test_land_updates_rebuilds_missing_info(self):
+        class Meta:
+            album = "Radio (Dum-Dum)"
+            album_artist = "우기 ((여자)아이들)"
+            artist = "우기"
+            artists = ["우기"]
+            year = 2025
+            media_id = None
+            media_source = None
+
+        class Info:
+            def __init__(self):
+                self.album = "Radio (Dum-Dum)"
+                self.album_artist = "우기 ((여자)아이들)"
+                self.artist = "우기"
+                self.artists = ["우기"]
+                self.artist_ids = []
+                self.year = 2025
+                self.media_id = None
+                self.media_source = None
+                self.raw_data = {}
+
+        meta = Meta()
+        updates = {
+            "album": "Radio (Dum-Dum)",
+            "album_artist": "YUQI",
+            "artist": "YUQI",
+            "artist_ids": ["mb-yuqi"],
+            "year": 2025,
+            "media_source": "musicbrainz",
+            "media_id": "rg-yuqi",
+        }
+        built = []
+
+        def factory(value):
+            built.append(value)
+            info = Info()
+            # 模拟宿主从修正后的 meta 重建 info
+            for name in ("album", "album_artist", "artist", "year"):
+                setattr(info, name, getattr(value, name))
+            return info
+
+        returned_meta, info = ai_stage.land_updates(meta, None, updates, info_factory=factory)
+        self.assertIs(returned_meta, meta)
+        self.assertEqual(built, [meta])
+        self.assertIsNotNone(info)
+        self.assertEqual(info.album_artist, "YUQI")
+        self.assertEqual(info.artist, "YUQI")
+        self.assertEqual(info.artists, ["YUQI"])
+        self.assertEqual(info.artist_ids, ["mb-yuqi"])
+        self.assertEqual(info.media_id, "rg-yuqi")
+        self.assertEqual(info.media_source, "musicbrainz")
+
+    def test_land_updates_keeps_existing_info(self):
+        meta = SimpleNamespace(album="A", album_artist="old", artist="old", artists=["old"])
+        info = SimpleNamespace(album="A", album_artist="old", artist="old", artists=["old"],
+                               artist_ids=[], raw_data={})
+        factory = mock.Mock(side_effect=AssertionError("不应重建 info"))
+        ai_stage.land_updates(
+            meta, info,
+            {"artist": "new", "album_artist": "new", "artist_ids": ["id-1"]},
+            info_factory=factory,
+        )
+        factory.assert_not_called()
+        self.assertEqual(info.album_artist, "new")
+        self.assertEqual(info.artists, ["new"])
+        self.assertEqual(info.artist_ids, ["id-1"])
+
+
+class PendingStoreTest(unittest.TestCase):
+    def setUp(self):
+        self.now = [1000.0]
+        self.store = pending_mod.PendingStore(
+            ttl=600.0, limit=8, clock=lambda: self.now[0], thread_id=lambda: 1,
+        )
+
+    def test_take_pops_on_success(self):
+        self.store.remember("item", "/music/a/01.flac", {"directory": "/music/a"})
+        record = self.store.take("item", "/music/a/01.flac")
+        self.assertEqual(record["directory"], "/music/a")
+        self.assertIsNone(self.store.take("item", "/music/a/01.flac"))
+        self.assertEqual(len(self.store), 0)
+
+    def test_timeout_invalidates(self):
+        self.store.remember("item", "/music/a/01.flac", {"directory": "/music/a"})
+        self.now[0] += 601
+        self.assertIsNone(self.store.take("item", "/music/a/01.flac"))
+
+    def test_not_reused_across_files(self):
+        self.store.remember("item", "/music/a/01.flac", {"directory": "/music/a"})
+        self.assertIsNone(self.store.take("item", "/music/a/02.flac"))
+        # 原记录仍在，仍只供原文件使用
+        self.assertIsNotNone(self.store.take("item", "/music/a/01.flac"))
+
+    def test_discard_clears(self):
+        self.store.remember("item", "/music/a/01.flac", {"directory": "/music/a"})
+        self.store.discard("item", "/music/a/01.flac")
+        self.assertIsNone(self.store.take("item", "/music/a/01.flac"))
 
 
 def enrich_gate(**overrides):
@@ -707,7 +772,6 @@ class MultiDiscGateTest(unittest.TestCase):
         return gate_mod.judge_directory(
             directory,
             reader=make_reader(facts_by_name),
-            mb_verifier=lambda artist, album: False,
             cover_image_checker=lambda path: False,
         )
 

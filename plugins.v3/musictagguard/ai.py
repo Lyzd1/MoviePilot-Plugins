@@ -13,7 +13,7 @@ import json
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 MEDIA_SOURCE_MUSICBRAINZ = "musicbrainz"
 
@@ -64,6 +64,8 @@ class AlbumTrack:
 
     title: Optional[str] = None
     artist: Optional[str] = None
+    #: 该曲目 MusicBrainz artist id 列表（供宿主规范名层按 ID 直查）
+    artist_ids: List[str] = field(default_factory=list)
     album_artist: Optional[str] = None
     disc_number: Optional[int] = None
     track_number: Optional[int] = None
@@ -78,6 +80,8 @@ class AlbumDetail:
     rgid: str
     title: Optional[str] = None
     artist: Optional[str] = None
+    #: 该发行版 MusicBrainz artist id 列表（供宿主规范名层按 ID 直查）
+    artist_ids: List[str] = field(default_factory=list)
     album_artist: Optional[str] = None
     year: Optional[int] = None
     track_count: Optional[int] = None
@@ -596,6 +600,9 @@ def build_landing(
 
     matched = match_album_track(album, file_facts)
     rgid = album.rgid or decision.release_group_id
+    artist_ids = (
+        list(matched.artist_ids or []) if matched else []
+    ) or list(album.artist_ids or [])
     updates = {
         "album": album.title or decision.album or None,
         "album_artist": album.album_artist or album.artist or decision.album_artist or None,
@@ -603,6 +610,7 @@ def build_landing(
         or album.artist
         or decision.artist
         or None,
+        "artist_ids": artist_ids,
         "year": album.year or decision.year or None,
         "media_source": MEDIA_SOURCE_MUSICBRAINZ,
         "media_id": rgid,
@@ -618,7 +626,11 @@ def build_landing(
             updates["track_number"] = matched.track_number
         if matched.disc_number is not None:
             updates["disc_number"] = matched.disc_number
-    updates = {key: value for key, value in updates.items() if value not in (None, "")}
+    updates = {
+        key: value
+        for key, value in updates.items()
+        if value not in (None, "") and value != []
+    }
     return Landing(
         path="C",
         applied=True,
@@ -633,7 +645,14 @@ def build_landing(
 
 def apply_updates(meta: Any, info: Any, updates: Dict[str, Any]) -> None:
     """把落地字段写入内存 meta / info；单字段失败不影响其它字段。"""
+    # ``artist`` 是单值字段，宿主命名与规范名层还看 ``artists`` 列表；
+    # 同时写入，避免只改 ``artist`` 时目标路径仍用旧艺人。
+    payload: List[Tuple[str, Any]] = []
     for key, value in updates.items():
+        payload.append((key, value))
+        if key == "artist" and isinstance(value, str) and value.strip():
+            payload.append(("artists", [value.strip()]))
+    for key, value in payload:
         for target in (meta, info):
             if target is None:
                 continue
@@ -649,3 +668,25 @@ def apply_updates(meta: Any, info: Any, updates: Dict[str, Any]) -> None:
                     sources[key] = "remote"
                 except Exception:
                     pass
+
+
+def land_updates(
+    meta: Any,
+    info: Any,
+    updates: Dict[str, Any],
+    *,
+    info_factory: Optional[Callable[[Any], Any]] = None,
+) -> Tuple[Any, Any]:
+    """
+    把落地字段写入 meta / info，``info`` 缺失时用 ``info_factory(meta)`` 重建。
+
+    宿主在 ``discard_shared_identity=False``（单曲预览/重试）时只返回 meta、
+    不返回 MusicInfo；若仍沿用原始 local_tags 的 info，AI 修正不会进入命名。
+    """
+    if info is None and info_factory is not None:
+        try:
+            info = info_factory(meta)
+        except Exception:
+            info = None
+    apply_updates(meta, info, updates)
+    return meta, info

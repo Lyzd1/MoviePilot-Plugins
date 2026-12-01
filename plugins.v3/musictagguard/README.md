@@ -2,15 +2,17 @@
 
 在 MoviePilot 音乐整理过程中，「没有确定 MusicBrainz 身份、准备使用文件标签整理」时加一道准入闸门：
 
-1. 对当前音频所在目录做**封面 / 元数据 / 艺人合规**判定；
-2. 可疑跨语言艺人（如 `우기 ↔ YUQI / 宋雨琦`）交给**宿主 MusicBrainz** 复核，
-   唯一命中同一艺人即视为合规（只判定，不改写任何字段）；
-3. 仍不合规则先**强制跳过 `local_tags`**，让宿主原生的专辑目录识别跑一次；
-4. 原生识别仍无身份时，调用 MP 已配置的 LLM，从 MusicBrainz 候选里选择身份；
-5. 只把身份写入**内存 meta/info**，不写、不移动、不删除任何音频文件；
+1. 对当前音频所在目录做**封面 / 逐曲与专辑级元数据 / 多碟碟号**判定；
+   艺人只检查字段是否存在，**不按文字脚本拦截，也不为艺人合规查询 MusicBrainz**
+   （跨语言规范名交给宿主 v3 的 `MUSIC_ARTIST_CANONICAL_NAME` 层）；
+2. 不合规则先**强制跳过 `local_tags`**，让宿主原生的专辑目录识别跑一次；
+3. 原生识别仍无身份时，调用 MP 已配置的 LLM，从 MusicBrainz 候选里选择身份；
+4. 只把身份写入**内存 meta/info**，不写、不移动、不删除任何音频文件；
+5. AI 修正会在宿主 `_finalize_music_group_context` 收口处重放，
+   确保预览与整理目标路径都使用修正后的 album / album_artist / 年份；
 6. AI 超时 / 异常 / 输出不可解析 / 校验不通过 → **一律放行**，执行原始 local_tags，不做任何修改。
 
-> 版本：v0.4.6 · 作者：Lyzd1 · 标签：音乐
+> 版本：v0.4.7 · 作者：Lyzd1 · 标签：音乐
 
 ---
 
@@ -18,7 +20,8 @@
 
 - MoviePilot v3（本插件按 v3 的 `app.chain.transfer.music` 实现）。
 - 插件目录内 `source.sha256` 记录了宿主函数的源码指纹：
-  `_local_music_context` 与 `_recognize_music_batch_file`。
+  `_local_music_context`、`_recognize_music_batch_file` 与
+  `_finalize_music_group_context`。
 - 需要宿主 MoviePilot v3.2.18+（提供 `MusicBrainzChain.search_music_artist_aliases`
   与 `app.domain.music.music_text_key`）。
 - **只有指纹完全一致才会安装 monkeypatch**。MP 升级导致源码变化时，插件会：
@@ -38,7 +41,6 @@
 | `ai_enabled` | `true` | 闸门不通过且原生识别无身份时，是否调用 LLM。 |
 | `ai_timeout_seconds` | `30` | LLM 超时秒数，超时直接放行。 |
 | `min_confidence` | `0.75` | AI 最低置信度，低于该值按 AI 失败放行。 |
-| `alias_mb_budget` | `30` | MusicBrainz 每小时查询预算（进程内计数）；用于可疑艺名复核，用尽后按原有 fail-open 流程处理。 |
 | `enrich_missing_metadata` | `true` | 非 MB 命中时补全缺失的封面/年份/总碟数/碟号。 |
 | `enrich_sources` | `musicbrainz,doubanmusic` | 补全来源顺序；可选 `theaudiodb` 放最后。 |
 | `enrich_timeout_seconds` | `12` | 单次补全网络请求超时（3–60s）。 |
@@ -70,28 +72,17 @@
 ### B. 元数据（按专辑聚合）
 
 - 每个音频必须有 `title`、`album`、`track`；
-- 专辑级必须有 `album` 或 `album_artist`；
+- 专辑级必须有 `album`、`album_artist`；
 - 专辑级必须有**标签里的** `year`。目录名年份只作为辅助信息，**不能单独满足**；
 - **多碟目录**（存在 `CD1/Disc1/碟1/DISK1` 之类子目录，或标签出现 ≥2 个不同碟号）：
   任一文件缺 `disc` → 记 `disc`；所有文件缺 `total_discs`（`DISCTOTAL`/`TOTALDISCS`/`DISC_TOTAL`）→ 记 `total_discs`。
   单碟目录**不要求** `disc`，避免误伤；
-- 艺人：`album_artist` 或 `artists` 至少一个合规（见 C）。
+- 目录里至少一个音频带艺人字段（`album_artist` 或 `artists`）；
+  完全没有艺人字段只记 `artist` 缺失，**不做脚本判断、不查 MusicBrainz**。
 
-### C. 艺人合规
-
-- 含汉字（繁简均可）→ 合规，如 `優里`、`宋雨琦`；
-- 含拉丁字母 → 合规，如 `Adele`、`YUQI (宋雨琦)`；
-- **仅**由韩文 / 假名 / 西里尔字母组成 → 可疑；
-- 合辑类（`Various Artists` / `Various` / `VA` / `群星` / `众艺人` 等）→ 直接合规，不解析；
-- 只有**可疑艺人**才调用宿主
-  `MusicBrainzChain().search_music_artist_aliases(name)`：
-  1. 用宿主 `music_text_key` 把输入与候选的 `name`/`aliases` 做**整名归一化**匹配；
-  2. 命中候选的 `media_id` 必须**唯一**（多义视为未命中）；
-  3. 唯一命中 → **视为合规**（仅判定，绝不改写任何字段）；
-  4. 查不到 / 多义 / 异常 / 超时 / 预算用尽 → 按原有 fail-open 流程处理，不做任何修改；
-- 合规艺人（含汉字或拉丁字母）不会触发 MusicBrainz 查询，节省预算；
-- 宿主调用全部包在 try/except 中，任何异常都回退到原判定，绝不让 MP 崩溃；
-- 每小时查询预算默认 30 次（进程内计数），可在配置页调整。
+> 不再有「艺人脚本合规」这一判定支：韩文 / 假名 / 西里尔字母艺人不会再导致目录不通过。
+> 跨语言艺名的规范化由宿主 v3 的规范名层负责；AI 命中 MusicBrainz 身份时会写入
+> `artist_ids`，供宿主按 MB artist id 直查规范名。
 
 ### 结果
 
@@ -100,7 +91,11 @@
   - 原生识别获得 MusicBrainz 身份 → 保留原生结果；
   - 原生识别仍无身份 → 进入 AI 阶段。
 
-判定缓存以「目录路径 + 目录内文件 `(name,size,mtime)` 摘要」为键，目录内容不变时一次整理只判定一次。
+判定缓存以「判定规则版本 + 目录路径 + 目录内文件 `(name,size,mtime)` 摘要」为键；
+规则版本（`gate.RULES_VERSION`）变化后旧判定立即失效。
+
+跳过 `local_tags` 时会记录一条 pending（线程 + 文件路径，10 分钟超时），
+只供本次同文件的原生识别后 AI 阶段取用；取出即清，绝不跨文件或跨整理复用。
 
 ---
 
@@ -126,14 +121,21 @@
      整名归一化后有交集；交集必须整名相等，禁止子串包含；
    - `confidence ≥ min_confidence`。
 5. **落地**：
-   - **C（优先）**：用 rgid 取专辑详情（`MediaChain().get_music_album`），
-     按 `disc + track` 对曲目；缺失时用「时长 ±3s 且标题相似」兜底。
+   - **C（优先）**：用 rgid 取专辑详情（MusicBrainz WS，失败回退宿主
+     `MediaChain().get_music_album`），按 `disc + track` 对曲目；缺失时用
+     「时长 ±3s 且标题相似」兜底。
      写入内存 meta/info：`media_source=musicbrainz`、`media_id=rgid`、
-     `musicbrainz_release_id=rgid`、专辑/专辑艺人/年份、曲目 MBID 等。
+     `musicbrainz_release_id=rgid`、专辑/专辑艺人/年份、`artist_ids`、曲目 MBID 等。
    - **A（C 失败时）**：只写 AI 给的 `artist/album_artist/album/year`。
+   - 同时写 `artist` 与 `artists`，避免宿主命名只看 `artists` 时仍用旧值。
    - 两条路径都**不覆盖**文件里已有的 `title` / `track`；
      只有原字段为空时才用候选曲目补齐。
-6. **失败策略**：AI 超时、异常、返回不可解析、校验不通过 → **直接放行**，
+6. **收口重放**：宿主 `_finalize_music_group_context` 会先套用本地标签的专辑证据，
+   可能把 AI 的 album/album_artist 改回旧值。插件在该收口函数前后重放 AI 落地字段，
+   并把标记存进 `info.raw_data["musictagguard"]`（随宿主 `deepcopy` 保留）。
+   单曲路径（`discard_shared_identity=False`）宿主只返回 meta、info 为 `None` 时，
+   插件会用修正后的 meta 重建 `MusicInfo`，不再退回旧的 `local_tags` 对象。
+7. **失败策略**：AI 超时、异常、返回不可解析、校验不通过 → **直接放行**，
    执行原始 `local_tags`，不做任何修改；日志 warning，通知按目录聚合一条。
 
 ---
@@ -192,7 +194,7 @@
 
 ## 插件页面
 
-- 启用状态、源码指纹状态、dry-run / AI / MusicBrainz 查询预算配置；
+- 启用状态、源码指纹状态、dry-run / AI 配置；
 - 最近 20 条判定记录（时间、目录、动作、详情）；
 - 统计：放行 / 拦截 / AI 成功 / AI 失败。
 
@@ -205,20 +207,22 @@
 ```json
 {
   "_local_music_context": "…",
-  "_recognize_music_batch_file": "…"
+  "_recognize_music_batch_file": "…",
+  "_finalize_music_group_context": "…"
 }
 ```
 
 MP 升级后如出现「MP 源码已变化，闸门未启用」：
 
-1. 确认新版 `app/chain/transfer/music.py` 中两个函数的语义未变；
+1. 确认新版 `app/chain/transfer/music.py` 中三个函数的语义未变；
 2. 重新生成指纹（在 MP 容器内执行）：
    ```bash
    python3 - <<'PY'
    import hashlib, inspect, json
    from app.chain.transfer import music
    out = {name: hashlib.sha256(inspect.getsource(getattr(music, name)).encode()).hexdigest()
-          for name in ("_local_music_context", "_recognize_music_batch_file")}
+          for name in ("_local_music_context", "_recognize_music_batch_file",
+                       "_finalize_music_group_context")}
    print(json.dumps(out, indent=2))
    PY
    ```
@@ -234,8 +238,8 @@ MP 升级后如出现「MP 源码已变化，闸门未启用」：
 | 日志没有「闸门已启用」 | 检查 `enabled`、指纹状态，以及 MP 启动日志里的 import 异常。 |
 | 一直「放行」但目录明显有问题 | 先确认 `dry_run`；再看最近记录里的缺失项；用 dry-run 脚本复现。 |
 | AI 总是失败 | 检查 MP 的 LLM 配置、网络/代理；看通知或日志里的原因（超时/不可解析/校验不通过）。 |
-| 韩文艺人被放行 | 宿主 MusicBrainz 唯一命中同一艺人（视为合规）；或该艺人本就是跨语言正统艺人。 |
-| 韩文艺人一直不通过 | 检查宿主 MusicBrainz 是否可达、查询预算是否用尽（页面可见）。 |
+| 韩文艺人目录被闸门拦截 | 现在不会因艺人脚本拦截；请检查通知里的缺失项（封面/元数据/碟号）。 |
+| AI 成功但目标路径没变 | 确认已加载 0.4.7+（新增 `_finalize_music_group_context` 补丁点且指纹匹配）。 |
 | move 模式警告 | 仅提示做种目录风险；插件未移动或修改任何文件。 |
 
 ---
@@ -251,7 +255,7 @@ MP 升级后如出现「MP 源码已变化，闸门未启用」：
 目录判定不通过：
 
 ```
-【音乐整理优化】目录判定：/music/xxx → 不通过：缺少封面（…）；艺人脚本可疑且 MusicBrainz 未确认：…
+【音乐整理优化】目录判定：/music/xxx → 不通过：缺少封面（…）；逐曲元数据缺失：…
 【音乐整理优化】AI 候选 3 个：8f0c…, d82f…
 【音乐整理优化】候选淘汰：d82f…（Radio）：曲目数差 5 > 1
 ```
