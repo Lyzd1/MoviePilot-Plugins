@@ -106,7 +106,7 @@ class MusicTagGuard(_PluginBase):
         "只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.5.2"
+    plugin_version = "0.5.3"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -134,6 +134,7 @@ class MusicTagGuard(_PluginBase):
         self._single_track_exempt = True
 
         self._patch_active = False
+        self._album_patch_ok = False
         self._artist_name_cache: Dict[str, Optional[str]] = {}
         self._entry_dirs: set = set()
         self._watchdog_stop = threading.Event()
@@ -195,6 +196,7 @@ class MusicTagGuard(_PluginBase):
         self._pending.clear()
         self._notified.clear()
         self._patch_active = False
+        self._album_patch_ok = False
         self._entry_dirs: set = set()
         self._watchdog_stop = threading.Event()
 
@@ -250,6 +252,7 @@ class MusicTagGuard(_PluginBase):
         if _ACTIVE is self:
             _ACTIVE = None
         self._patch_active = False
+        self._album_patch_ok = False
         self._pending.clear()
 
     def _start_watchdog(self) -> None:
@@ -265,18 +268,19 @@ class MusicTagGuard(_PluginBase):
                     current = getattr(music_module, "_local_music_context", None)
                     current_finalize = getattr(music_module, "_finalize_music_group_context", None)
                     album_ok = True
-                    try:
-                        from app.chain.media import album as album_module  # type: ignore
+                    if getattr(self, "_album_patch_ok", False):
+                        try:
+                            from app.chain.media import album as album_module  # type: ignore
 
-                        album_ok = bool(
-                            getattr(
-                                getattr(album_module, "_album_context_with_resource", None),
-                                "__musictagguard__",
-                                False,
+                            album_ok = bool(
+                                getattr(
+                                    getattr(album_module, "_album_context_with_resource", None),
+                                    "__musictagguard__",
+                                    False,
+                                )
                             )
-                        )
-                    except Exception:
-                        album_ok = True
+                        except Exception:
+                            album_ok = True
                     if not (
                         getattr(current, "__musictagguard__", False)
                         and getattr(current_finalize, "__musictagguard__", False)
@@ -367,6 +371,44 @@ class MusicTagGuard(_PluginBase):
     # ------------------------------------------------------------------ #
     # 补丁安装 / 源码校验
     # ------------------------------------------------------------------ #
+    def _install_album_context_patch(self, music_module: Any) -> bool:
+        """安装「目录识别查询上下文」补丁，返回是否已就位。
+
+        该函数不在指纹范围内：宿主缺少它或安装失败都不影响主功能，
+        只让「识别前归一化」失效，因此失败不阻止插件启用。
+        """
+        try:
+            from app.chain.media import album as album_module  # type: ignore
+
+            current = getattr(album_module, "_album_context_with_resource", None)
+            if current is None:
+                return False
+            orig_album_context = getattr(
+                album_module, "_musictagguard_orig_album_context", None
+            ) or current
+            if not getattr(current, "__musictagguard__", False):
+                @functools.wraps(orig_album_context)
+                def album_context_wrapper(*args: Any, **kwargs: Any) -> Any:  # type: ignore[misc]
+                    context = orig_album_context(*args, **kwargs)
+                    plugin = getattr(music_module, "_musictagguard_active", None)
+                    if plugin is not None:
+                        plugin._normalize_album_query_context(context)
+                    return context
+
+                setattr(album_context_wrapper, "__musictagguard__", True)
+                album_module._album_context_with_resource = album_context_wrapper
+            album_module._musictagguard_orig_album_context = orig_album_context
+            return bool(
+                getattr(
+                    getattr(album_module, "_album_context_with_resource", None),
+                    "__musictagguard__",
+                    False,
+                )
+            )
+        except Exception as error:
+            logger.debug(f"【音乐整理优化】查询上下文补丁未安装：{error}")
+            return False
+
     def _install_patch(self) -> bool:
         """校验源码指纹，一致则安装 monkeypatch。"""
         from app.chain.transfer import music as music_module  # type: ignore
@@ -411,6 +453,9 @@ class MusicTagGuard(_PluginBase):
         recognize_patched = bool(getattr(current_recognize, "__musictagguard__", False))
         finalize_patched = bool(getattr(current_finalize, "__musictagguard__", False))
         if local_patched and recognize_patched and finalize_patched:
+            # 升级/重载后主补丁可能仍在内存，但查询上下文补丁会丢；
+            # 这里必须补装，不能直接返回，否则「识别前归一化」永远不生效。
+            self._album_patch_ok = self._install_album_context_patch(music_module)
             return True
 
         local_wrapper = current_local
@@ -462,30 +507,7 @@ class MusicTagGuard(_PluginBase):
         # 在线识别会重新读取文件标签，并用标签共识构造查询词；只在准入处改
         # file_meta 无法影响它，因此必须在这里对专辑级艺人做最小前置清洗。
         # 该函数不在指纹范围内（宿主改动不影响主功能），失败只记日志。
-        try:
-            from app.chain.media import album as album_module  # type: ignore
-
-            orig_album_context = getattr(
-                album_module, "_musictagguard_orig_album_context", None
-            )
-            if orig_album_context is None:
-                orig_album_context = album_module._album_context_with_resource
-            if not getattr(
-                album_module._album_context_with_resource, "__musictagguard__", False
-            ):
-                @functools.wraps(orig_album_context)
-                def album_context_wrapper(*args: Any, **kwargs: Any) -> Any:  # type: ignore[misc]
-                    context = orig_album_context(*args, **kwargs)
-                    plugin = getattr(music_module, "_musictagguard_active", None)
-                    if plugin is not None:
-                        plugin._normalize_album_query_context(context)
-                    return context
-
-                setattr(album_context_wrapper, "__musictagguard__", True)
-                album_module._album_context_with_resource = album_context_wrapper
-            album_module._musictagguard_orig_album_context = orig_album_context
-        except Exception as error:
-            logger.debug(f"【音乐整理优化】查询上下文补丁未安装：{error}")
+        self._album_patch_ok = self._install_album_context_patch(music_module)
 
         # 兼容宿主已绑定到旧模块对象的函数：filter 等模块在导入时保存了
         # resolve_music_batch_file_context 的函数对象，其 __globals__ 可能属于
