@@ -188,6 +188,8 @@
     "level": 1,
     "release": true,
     "history": {
+      "v1.4.8": "别名页数据读取修复：查询改为在数据库事务内把行物化为 dict，避免 ORM 实例在事务提交后过期导致 DetachedInstanceError（此前页面会读不到任何记录）",
+      "v1.4.7": "删除插件内不再使用的 SQLite 别名模块（aliases.py / shared_aliases.py），插件彻底不再读写 /config/music_artist_aliases.db",
       "v1.4.6": "别名数据源改为 MP 原生 PostgreSQL 表 musicartistalias：插件只读匹配，不再自动采集 MusicBrainz、不写入任何统计；页面展示全表（按艺人分组）并支持手工新增/修改/删除，新艺人需填写 36 位 MB 艺人 ID；新增 GET /source 数据来源提示",
       "v1.4.4": "版本标记硬淘汰：查询标题不含 live/remix/伴奏/纯音乐/现场/演唱会/消音等版本标记而候选含有时直接淘汰（reason=版本不符），查询本身要求同一版本时豁免；双语优先：同步歌词汉字行占比 10%~90% 视为双语，排序改为 (quality_rank, 双语, match_score, provider_priority)",
       "v1.4.3": "标题未命中时新增「时长兜底」：查询与候选都有时长、差 ≤2 秒、主艺人命中且专辑一致（候选无专辑时差 ≤1 秒）即接受，分数低于跨语言别名且日志单独标记；新增标题未命中诊断日志（专辑/时长/差值/艺人命中）；宿主未提供时长时从扩展字段兜底并告警一次",
