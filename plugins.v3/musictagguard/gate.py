@@ -15,20 +15,14 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
 import unicodedata
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
-
-try:  # 作为包导入（宿主 / 单元测试均可）
-    from . import shared_aliases as _shared_aliases
-    from .shared_aliases import name_keys as _name_keys
-except ImportError:  # 测试里把插件目录直接放进 sys.path
-    import shared_aliases as _shared_aliases  # type: ignore
-    from shared_aliases import name_keys as _name_keys  # type: ignore
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 # 参与判定的音频扩展名（大小写不敏感）
 AUDIO_EXTS = {
@@ -56,6 +50,120 @@ MB_WS_ROOT = "https://musicbrainz.org/ws/2"
 MB_USER_AGENT = "MusicTagGuard/0.2.0 ( https://github.com/Lyzd1/MoviePilot-Plugins )"
 
 _mb_cache: Dict[Tuple[str, str], bool] = {}
+
+#: MusicBrainz 进程内查询预算：每小时最多查询多少次（避免触发 429）。
+DEFAULT_MB_BUDGET = 30
+_MB_BUDGET_WINDOW = 3600.0
+_mb_budget_lock = threading.Lock()
+_mb_budget_limit = DEFAULT_MB_BUDGET
+_mb_budget_used = 0
+_mb_budget_window = 0.0
+
+
+def configure_mb_budget(budget: Any) -> None:
+    """设置进程内 MusicBrainz 查询预算（次/小时）。"""
+    global _mb_budget_limit
+    try:
+        _mb_budget_limit = max(0, int(budget))
+    except (TypeError, ValueError):
+        _mb_budget_limit = DEFAULT_MB_BUDGET
+
+
+def reset_mb_budget() -> None:
+    """重置预算计数（测试或配置重载使用）。"""
+    global _mb_budget_used, _mb_budget_window
+    with _mb_budget_lock:
+        _mb_budget_used = 0
+        _mb_budget_window = time.monotonic()
+
+
+def _consume_mb_budget() -> bool:
+    """尝试消耗一次查询预算，用尽返回 False。"""
+    global _mb_budget_used, _mb_budget_window
+    now = time.monotonic()
+    with _mb_budget_lock:
+        if now - _mb_budget_window >= _MB_BUDGET_WINDOW:
+            _mb_budget_window = now
+            _mb_budget_used = 0
+        if _mb_budget_used >= _mb_budget_limit:
+            return False
+        _mb_budget_used += 1
+        return True
+
+
+def _local_text_key(value: Any) -> str:
+    """宿主 ``music_text_key`` 不可用时的本地等价实现（去变音符、大小写与标点）。"""
+    text = unicodedata.normalize("NFKD", str(value or "")).casefold()
+    return "".join(char for char in text if char.isalnum() and not unicodedata.combining(char))
+
+
+def text_key(value: Any) -> str:
+    """优先使用宿主 ``music_text_key`` 做名称归一，不可用时回退本地实现。"""
+    try:
+        from app.domain.music import music_text_key  # type: ignore
+
+        return str(music_text_key(value) or "")
+    except Exception:
+        return _local_text_key(value)
+
+
+def _host_search_music_artist_aliases(name: str) -> List[Any]:
+    """调用宿主 MusicBrainz 查询艺人候选（仅此函数依赖宿主，测试可替换）。"""
+    from app.chain.musicbrainz import MusicBrainzChain  # type: ignore
+
+    return list(MusicBrainzChain().search_music_artist_aliases(name) or [])
+
+
+def _unique_mb_artist_match(name: str) -> Optional[Any]:
+    """
+    按名字查询宿主 MusicBrainz，返回唯一命中同一艺人的候选。
+
+    命中条件：候选的 ``name`` 或 ``aliases`` 中存在与输入 ``music_text_key``
+    相等的值，且这些候选的 ``media_id`` 唯一。查不到、多义、预算用尽或任何
+    异常一律返回 None。
+    """
+    artist = (name or "").strip()
+    if not artist:
+        return None
+    key = text_key(artist)
+    if not key or not _consume_mb_budget():
+        return None
+    try:
+        candidates = _host_search_music_artist_aliases(artist)
+    except Exception:
+        return None
+    hits: Dict[str, Any] = {}
+    for candidate in candidates or []:
+        media_id = str(getattr(candidate, "media_id", "") or "").strip()
+        if not media_id:
+            continue
+        names = [getattr(candidate, "name", None), *(getattr(candidate, "aliases", None) or [])]
+        if any(value and text_key(value) == key for value in names):
+            hits[media_id] = candidate
+    if len(hits) != 1:
+        return None
+    return next(iter(hits.values()))
+
+
+def resolve_artist_via_mb(name: str) -> Optional[str]:
+    """可疑艺名能否唯一解析到同一艺人；只用于判定，绝不改写字段。"""
+    candidate = _unique_mb_artist_match(name)
+    if candidate is None:
+        return None
+    return str(getattr(candidate, "name", "") or "").strip() or str(name or "").strip()
+
+
+def artist_aliases_via_mb(name: str) -> List[str]:
+    """返回唯一命中艺人的规范名与别名（仅 MusicBrainz 数据，异常按空）。"""
+    candidate = _unique_mb_artist_match(name)
+    if candidate is None:
+        return []
+    values: List[str] = []
+    for value in [getattr(candidate, "name", None), *(getattr(candidate, "aliases", None) or [])]:
+        text = str(value or "").strip()
+        if text and text not in values:
+            values.append(text)
+    return values
 
 
 @dataclass
@@ -97,10 +205,6 @@ class GateResult:
     suspicious_artists: List[str] = field(default_factory=list)
     compliant_artists: List[str] = field(default_factory=list)
     files: List[AudioFacts] = field(default_factory=list)
-    #: 原始可疑艺人 → 别名库/MB 解析出的主名（如 우기 → YUQI）
-    normalized_artists: Dict[str, str] = field(default_factory=dict)
-    #: 每个归一化命中的来源（musicbrainz / manual / mp / shared）
-    normalization_sources: Dict[str, str] = field(default_factory=dict)
 
     @property
     def track_count(self) -> int:
@@ -154,8 +258,8 @@ def artist_is_compliant(artist: str) -> bool:
     return not only_suspicious_script(text)
 
 
-#: 合辑类艺人：不解析、不改写（规范化后整名相等）
-_COLLECTIVE_ARTIST_KEYS = frozenset({
+#: 合辑类艺人：不触发 MusicBrainz 复核（归一化后整名相等）
+_COLLECTIVE_ARTIST_NAMES = (
     "various artists",
     "various",
     "va",
@@ -163,15 +267,13 @@ _COLLECTIVE_ARTIST_KEYS = frozenset({
     "众艺人",
     "众星",
     "合辑",
-})
+)
+_COLLECTIVE_ARTIST_KEYS = frozenset(_local_text_key(name) for name in _COLLECTIVE_ARTIST_NAMES)
 
 
 def is_collective_artist(name: str) -> bool:
     """是否为合辑类艺人（Various Artists / VA / 群星 / 众艺人 等）。"""
-    text = _shared_aliases.normalize(name)
-    if text in _COLLECTIVE_ARTIST_KEYS:
-        return True
-    return bool(_name_keys(name) & _COLLECTIVE_ARTIST_KEYS)
+    return text_key(name) in _COLLECTIVE_ARTIST_KEYS
 
 
 def _normalize_title(text: str) -> str:
@@ -382,87 +484,23 @@ def _distinct_artists(facts_list: Sequence[AudioFacts]) -> List[str]:
     return seen
 
 
-#: 多艺人分隔符：保留两侧空白与分隔符原文（大小写不敏感）。
-#: 单字符分隔符允许无空格（`, `、`/`、`&` 等）；单词分隔符要求两侧空白，
-#: 避免把 `With You` 之类的词内片段误拆。
-_ARTIST_SEPARATOR_RE = re.compile(
-    r"(\s*[,，/&;；、]\s*|\s(?:feat\.|ft\.|with)\s)",
-    re.IGNORECASE,
-)
-
-
-def split_artist_field(value: str) -> List[Tuple[str, str]]:
-    """
-    按多艺人分隔符把字段切为 ``(分隔符, 片段)`` 序列。
-
-    第一段的分隔符为空串；其余段保留其前面的分隔符原文（含两侧空白），
-    因此 ``"".join(sep + frag for sep, frag in segments)`` 可原样还原。
-    """
-    parts = _ARTIST_SEPARATOR_RE.split(value or "")
-    segments: List[Tuple[str, str]] = [("", parts[0])]
-    for index in range(1, len(parts), 2):
-        segments.append((parts[index], parts[index + 1] if index + 1 < len(parts) else ""))
-    return segments
-
-
-def apply_artist_normalization(
-    fields: Dict[str, Any],
-    normalized_artists: Dict[str, str],
-) -> Dict[str, str]:
-    """
-    把「原始艺人 → 规范名」映射按段应用到 artist / album_artist 字段。
-
-    字段先按多艺人分隔符切段，每段用 ``name_keys`` 与映射做整名匹配
-    （禁子串包含）：命中段替换为规范名，未命中段与分隔符原样保留。
-    ``fields`` 可以是 dict，也可以像 :class:`AudioFacts` 那样用属性读取。
-    返回需要写入的字段更新（无命中或替换后不变时不返回）。
-    """
-    if not normalized_artists:
-        return {}
-    updates: Dict[str, str] = {}
-    for target in ("artist", "album_artist"):
-        value = fields.get(target) if isinstance(fields, dict) else getattr(fields, target, None)
-        if not value:
-            continue
-        rebuilt: List[str] = []
-        changed = False
-        for separator, fragment in split_artist_field(value):
-            replacement: Optional[str] = None
-            fragment_keys = _name_keys(fragment)
-            if fragment_keys:
-                for original, primary in normalized_artists.items():
-                    if _name_keys(original) & fragment_keys:
-                        replacement = primary
-                        break
-            if replacement is not None and replacement != fragment:
-                rebuilt.append(separator + replacement)
-                changed = True
-            else:
-                rebuilt.append(separator + fragment)
-        new_value = "".join(rebuilt)
-        if changed and new_value != value:
-            updates[target] = new_value
-    return updates
-
-
 def judge_directory(
     directory: str | os.PathLike[str],
     *,
     reader: Callable[[str], AudioFacts] = read_audio_tags,
     mb_verifier: Optional[Callable[[str, str], bool]] = None,
     cover_image_checker: Callable[[Path], bool] = has_cover_image,
-    artist_resolver: Optional[Callable[[str], Any]] = None,
-    display_policy: str = "zh_then_latin",
+    artist_resolver: Optional[Callable[[str], Optional[str]]] = None,
 ) -> GateResult:
     """
     判定一个目录是否满足「无 MusicBrainz 身份时继续使用本地标签」的准入条件。
 
     :param directory: 待判定目录
     :param reader: 标签读取器（测试可注入）
-    :param mb_verifier: 旧版「艺人+专辑」MB 复核器（保留兼容；仅在未提供 resolver 时使用）
+    :param mb_verifier: 旧版「艺人+专辑」MB 复核器（仅在可疑艺人未被宿主解析时兜底）
     :param cover_image_checker: 目录封面图检测器
-    :param artist_resolver: 艺名解析器（对非合辑类艺人均调用），
-        默认 ``shared_aliases.resolve_artist``
+    :param artist_resolver: 可疑艺名解析器（仅为判定，不影响任何字段），
+        默认 ``resolve_artist_via_mb``（宿主 MusicBrainz）
     """
     dir_path = Path(directory)
     result = GateResult(directory=str(dir_path))
@@ -543,17 +581,15 @@ def judge_directory(
         if disc_missing or total_missing:
             result.metadata_ok = False
 
-    # C. 艺人合规：含汉字/拉丁 → 合规；仅韩文/假名/西里尔 → 可疑需复核。
-    # 所有非合辑类艺人都无条件解析一次（resolve_artist 先查本地库，命中不发 MB 请求），
-    # 命中规范名即记录归一化；合规艺人的解析失败不影响放行。
-    resolver = artist_resolver
-    if resolver is None and mb_verifier is None:
-        resolver = _shared_aliases.resolve_artist
+    # C. 艺人合规：含汉字/拉丁 → 合规；仅韩文/假名/西里尔 → 可疑。
+    # 可疑艺名交给宿主 MusicBrainz 复核：唯一命中同一艺人即视为合规（只判定，
+    # 绝不改写字段）；查不到/多义/异常/超时按原有 fail-open 流程处理。
+    resolver = artist_resolver or resolve_artist_via_mb
     artists = _distinct_artists(facts_list)
     result.artist_ok = False
     for artist in artists:
         if is_collective_artist(artist):
-            # 合辑类艺人（Various Artists / 群星 等）不解析、不改写
+            # 合辑类艺人（Various Artists / 群星 等）不解析
             result.compliant_artists.append(artist)
             continue
 
@@ -561,36 +597,14 @@ def judge_directory(
         if not compliant:
             result.suspicious_artists.append(artist)
 
-        record = None
-        if resolver is not None:
-            try:
-                record = resolver(artist)
-            except Exception:
-                record = None
         primary = ""
-        if record is not None:
+        if not compliant:
             try:
-                primary = str(
-                    _shared_aliases.display_name(record, display_policy) or ""
-                ).strip()
+                primary = str(resolver(artist) or "").strip()
             except Exception:
                 primary = ""
-            if not primary:
-                primary = str(getattr(record, "primary_name", "") or "").strip()
         if primary:
-            # 解析到规范名（如 JJ Lin → 林俊傑、우기 → YUQI）视为合规并记录来源；
-            # 仅大小写/空格差异（name_keys 相同）不记归一化，避免无意义改写与日志。
-            source = str(getattr(record, "matched_source", "") or "") or "shared"
-            same_name = _name_keys(primary) == _name_keys(artist)
-            if not same_name:
-                result.normalized_artists[artist] = primary
-                result.normalization_sources[artist] = source
-            if compliant:
-                result.compliant_artists.append(
-                    artist if same_name else f"{artist} → {primary}（{source}）"
-                )
-            else:
-                result.compliant_artists.append(f"{artist} → {primary}（{source}）")
+            result.compliant_artists.append(f"{artist} → {primary}（MusicBrainz）")
             continue
 
         if compliant:
@@ -599,7 +613,7 @@ def judge_directory(
 
         # 可疑且未解析到：保留旧版「艺人+专辑」MB 复核作为最后兜底
         verified = False
-        if resolver is None and mb_verifier is not None and result.album:
+        if mb_verifier is not None and result.album:
             try:
                 verified = bool(mb_verifier(artist, result.album))
             except Exception:
@@ -607,7 +621,7 @@ def judge_directory(
         if verified:
             result.compliant_artists.append(f"{artist}（MusicBrainz 复核）")
         else:
-            result.reasons.append(f"艺人脚本可疑且别名库/MusicBrainz 未确认：{artist}")
+            result.reasons.append(f"艺人脚本可疑且 MusicBrainz 未确认：{artist}")
     if not artists:
         result.reasons.append("缺少艺人（album_artist/artists）")
         result.missing.append("artist")
@@ -620,15 +634,6 @@ def judge_directory(
         result.has_audio and result.cover_ok and result.metadata_ok and result.artist_ok
     )
     return result
-
-
-def artist_normalization_enabled(
-    normalize_artist: bool,
-    canonical_artist: bool,
-    dry_run: bool,
-) -> bool:
-    """是否把别名/规范名映射写入内存艺人字段（三项必须全部满足）。"""
-    return bool(normalize_artist and canonical_artist and not dry_run)
 
 
 def decision_for_gate(result: GateResult, dry_run: bool) -> str:

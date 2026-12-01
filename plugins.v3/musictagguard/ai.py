@@ -11,17 +11,36 @@ from __future__ import annotations
 import difflib
 import json
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set
 
-try:  # 包内导入 / 测试直连插件目录两种方式都支持
-    from .shared_aliases import name_keys as _name_keys
-    from .shared_aliases import lookup as _shared_lookup
-except ImportError:
-    from shared_aliases import name_keys as _name_keys  # type: ignore
-    from shared_aliases import lookup as _shared_lookup  # type: ignore
-
 MEDIA_SOURCE_MUSICBRAINZ = "musicbrainz"
+
+
+def _text_key(value: Any) -> str:
+    """优先使用宿主 ``music_text_key`` 归一，不可用时回退本地等价实现。"""
+    try:
+        from app.domain.music import music_text_key  # type: ignore
+
+        return str(music_text_key(value) or "")
+    except Exception:
+        text = unicodedata.normalize("NFKD", str(value or "")).casefold()
+        return "".join(
+            char for char in text if char.isalnum() and not unicodedata.combining(char)
+        )
+
+
+def _name_keys(value: Any) -> Set[str]:
+    """整名归一化比较键：完整名称 + 括号内外的各段（禁止子串包含）。"""
+    text = str(value or "").strip()
+    if not text:
+        return set()
+    keys = {_text_key(text)}
+    for part in re.split(r"[()（）\[\]【】]", text):
+        if part.strip():
+            keys.add(_text_key(part))
+    return {key for key in keys if key}
 
 
 @dataclass
@@ -35,7 +54,7 @@ class Candidate:
     track_count: Optional[int] = None
     duration: Optional[float] = None
     source: str = ""
-    #: 候选艺人自带的别名（来自搜索结果或共享别名库）
+    #: 候选艺人自带的别名（来自 MusicBrainz 搜索结果）
     aliases: List[str] = field(default_factory=list)
 
 
@@ -257,7 +276,7 @@ def _candidate_artist_keys(
     album: Optional[AlbumDetail],
     alias_provider: Optional[Callable[[str], Sequence[str]]],
 ) -> Set[str]:
-    """候选主名 + 自带别名 + 共享库/外部别名 的整名归一化集合。"""
+    """候选主名 + 自带别名 + 外部（MusicBrainz）别名 的整名归一化集合。"""
     keys: Set[str] = set()
     artist_names = [candidate.artist]
     for alias in candidate.aliases or []:
@@ -268,23 +287,15 @@ def _candidate_artist_keys(
         if name:
             keys |= _name_keys(name)
     artist = str(candidate.artist or (album.artist if album else "") or "").strip()
-    if artist:
-        # 候选可能只带展示名；再向共享库/外部提供者要一次别名
+    if artist and alias_provider is not None:
+        # 候选可能只带展示名；再向调用方注入的 MusicBrainz 别名提供者要一次
         try:
-            extra = alias_provider(artist) if alias_provider is not None else None
+            extra = alias_provider(artist)
         except Exception:
             extra = None
         if extra:
             for value in extra:
                 keys |= _name_keys(value)
-        else:
-            try:
-                record = _shared_lookup(artist)
-            except Exception:
-                record = None
-            if record is not None:
-                for value in record.all_names():
-                    keys |= _name_keys(value)
     return keys
 
 
@@ -377,7 +388,7 @@ def decide_ai(
     执行 AI 决策与校验。
 
     ``ask_llm(prompt, timeout)`` 负责真正调用 MP 的 LLM；超时需抛 TimeoutError。
-    ``alias_provider(artist)`` 可选，用于补充候选艺人的共享库别名。
+    ``alias_provider(artist)`` 可选，用于补充候选艺人的 MusicBrainz 别名。
     """
     candidates = list(candidates or [])
     if not candidates:

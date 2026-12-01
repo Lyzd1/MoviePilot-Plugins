@@ -11,7 +11,6 @@ from typing import Callable, Dict
 FINGERPRINT_NAMES = (
     "_local_music_context",
     "_recognize_music_batch_file",
-    "_finalize_music_group_context",
 )
 
 #: 尚未在目标容器内生成的指纹占位值（64 个 0）。

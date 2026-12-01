@@ -3,23 +3,24 @@
 在 MoviePilot 音乐整理过程中，「没有确定 MusicBrainz 身份、准备使用文件标签整理」时加一道准入闸门：
 
 1. 对当前音频所在目录做**封面 / 元数据 / 艺人合规**判定；
-2. 可疑跨语言艺人（如 `우기 ↔ YUQI / 宋雨琦`）先查**共享别名库**再查 MusicBrainz，
-   解析到主名即视为合规，并可把内存 `artist/album_artist` 改为主名；
+2. 可疑跨语言艺人（如 `우기 ↔ YUQI / 宋雨琦`）交给**宿主 MusicBrainz** 复核，
+   唯一命中同一艺人即视为合规（只判定，不改写任何字段）；
 3. 仍不合规则先**强制跳过 `local_tags`**，让宿主原生的专辑目录识别跑一次；
 4. 原生识别仍无身份时，调用 MP 已配置的 LLM，从 MusicBrainz 候选里选择身份；
 5. 只把身份写入**内存 meta/info**，不写、不移动、不删除任何音频文件；
 6. AI 超时 / 异常 / 输出不可解析 / 校验不通过 → **一律放行**，执行原始 local_tags，不做任何修改。
 
-> 版本：v0.3.0 · 作者：Lyzd1 · 标签：音乐
+> 版本：v0.4.6 · 作者：Lyzd1 · 标签：音乐
 
 ---
 
 ## 前置条件
 
 - MoviePilot v3（本插件按 v3 的 `app.chain.transfer.music` 实现）。
-- 插件目录内 `source.sha256` 记录了三个宿主函数的源码指纹：
-  `_local_music_context`、`_recognize_music_batch_file` 与
-  `_finalize_music_group_context`。
+- 插件目录内 `source.sha256` 记录了宿主函数的源码指纹：
+  `_local_music_context` 与 `_recognize_music_batch_file`。
+- 需要宿主 MoviePilot v3.2.18+（提供 `MusicBrainzChain.search_music_artist_aliases`
+  与 `app.domain.music.music_text_key`）。
 - **只有指纹完全一致才会安装 monkeypatch**。MP 升级导致源码变化时，插件会：
   不启用闸门、记录警告、并通过 MP 原生通知发送一次
   「MusicTagGuard：MP 源码已变化，闸门未启用」。
@@ -37,67 +38,13 @@
 | `ai_enabled` | `true` | 闸门不通过且原生识别无身份时，是否调用 LLM。 |
 | `ai_timeout_seconds` | `30` | LLM 超时秒数，超时直接放行。 |
 | `min_confidence` | `0.75` | AI 最低置信度，低于该值按 AI 失败放行。 |
-| `normalize_artist` | `true` | 可疑艺人解析到主名时，把内存 `artist/album_artist` 改为主名。 |
-| `canonical_artist` | `true` | 所有艺人（`artist`/`album_artist`）解析到 MusicBrainz 规范名时按段改写；**只写规范名原文，不做繁简转换**（如写 `林俊傑`，繁简交给宿主后续流程）。 |
-| `artist_name_fallback` | `zh_then_latin` | 当 MB 规范名是韩文/假名/西里尔时，从该艺人别名里提升显示名：`zh_then_latin`（先中文后拉丁）/ `latin_then_zh` / `none`（保留原文）。规范名为汉字或拉丁字母时不受影响。 |
-| `canonical_all_channels` | `true` | 统一层：在宿主最终落地函数（`_finalize_music_group_context`）里对所有整理通道（MB 身份 / 豆瓣 / 单曲 recording / 手动 / 自动）把 `artist` 与 `album_artist` 改写为 MusicBrainz 规范名，再按宿主 `MUSIC_METADATA_TO_SIMPLIFIED` 开关做繁→简；合辑跳过，失败保留原名。 |
-| `alias_mb_budget` | `30` | MusicBrainz 每小时查询预算（SQLite meta 表跨进程共享）；用尽后只查本地。 |
+| `alias_mb_budget` | `30` | MusicBrainz 每小时查询预算（进程内计数）；用于可疑艺名复核，用尽后按原有 fail-open 流程处理。 |
 | `enrich_missing_metadata` | `true` | 非 MB 命中时补全缺失的封面/年份/总碟数/碟号。 |
 | `enrich_sources` | `musicbrainz,doubanmusic` | 补全来源顺序；可选 `theaudiodb` 放最后。 |
 | `enrich_timeout_seconds` | `12` | 单次补全网络请求超时（3–60s）。 |
 | `enrich_min_track_match` | `0.7` | 采纳 MB 候选所需的最低曲目匹配比例。 |
 | `enrich_ai_min_confidence` | `0.5` | 候选并列时 AI 裁决的最低置信度。 |
 | `notify` | `true` | 是否发送 MP 原生通知；按目录聚合，每类事件最多一条。 |
-
-### 两个「规范名」开关的关系
-
-- `canonical_artist`：**本地标签路径**（`local_tags` 放行分支）的既有行为，
-  由目录判定阶段解析出的别名映射按段改写内存字段；受 `dry_run` 控制。
-- `canonical_all_channels`：新增的**统一层**，包装宿主最终的
-  `_finalize_music_group_context`，覆盖 MB 身份 / 豆瓣身份 / 单曲 recording /
-  手动整理 / 自动整理等所有通道；按 MB artist id 与名字整名解析，
-  再按宿主 `MUSIC_METADATA_TO_SIMPLIFIED` 做繁→简。
-- 两者都关掉时完全保持宿主原样（不装统一层、不做别名改写）。
-
-### 非中英规范名的显示名兜底
-
-MusicBrainz 规范名并不总是汉字或拉丁字母，例如 `가인`、`박주원`、`양희은`、`오혁`、`최백호`。严格照搬会让韩文/假名目录进入媒体库，因此增加脚本兜底：
-
-1. 规范名是汉字 → 用规范名，再繁→简（`林俊傑`→`林俊杰`）；
-2. 规范名是拉丁字母 → 保持（`IU`、`YUQI`、`DEAN`）；
-3. 规范名是韩文/假名/西里尔 → 按 `artist_name_fallback` 从别名提升：
-   - `zh_then_latin`（默认）：优先中文别名（按 `zh_Hans > zh > zh_Hant` 近似排序），没有再用拉丁别名；
-   - `latin_then_zh`：优先拉丁别名，没有再用中文；
-   - `none`：保留 MB 规范名；
-4. 拉丁别名并列时：带空格的写法优先（`Ga In` 优于 `Gain`），再按更短、字典序，保证每次结果一致；
-5. 没有任何可用别名 → 保留规范名，不硬造英文名。
-
-兜底只影响显示名（标签/目录），MB 身份与别名数据不变。
-- 合辑艺人（Various Artists / VA / 群星 / 众艺人）始终跳过；
-  解析失败、网络异常、无 ID 一律保留原值，绝不阻塞整理。
-
----
-
-## 共享别名库
-
-路径固定为容器内持久化目录：
-
-```
-/config/music_artist_aliases.db
-```
-
-- **SQLite**（不是 JSON）：两个插件可能同时写，JSON 读-改-写容易整库覆盖；
-- `journal_mode=WAL`、`synchronous=NORMAL`、`busy_timeout=5000`、`foreign_keys=ON`；
-- 每次写操作一个 `BEGIN IMMEDIATE` 事务，事务内查重 + 插入/更新，UNIQUE 兜底；
-- 别名按 `norm`（NFKC 全半角统一、小写、压缩空白）去重，**不剥离括号内容**，
-  括号拆成多个候选名（`YUQI (宋雨琦)` → `yuqi` / `宋雨琦`）；
-- 来源优先级 `manual(3) > mp(2) > musicbrainz(1)`，只升不降，**永不因时间删除**；
-- 读失败/库损坏返回空结果并记 warning，不影响整理；
-- 首次打开时若检测到 MusicLyricsMulti 旧版插件 data 中的 `artist_aliases` JSON，
-  做一次幂等迁移并写 `meta.migrated_from_lyrics=1`。
-
-`shared_aliases.py` 可原样复制给 MusicLyricsMulti 共用同一个 DB。核心接口：
-`name_keys` / `conn` / `lookup` / `upsert` / `resolve_artist` / `migrate_from_lyrics`。
 
 **风险提示**：整理方式为 `move` 时，身份修正可能影响做种目录的后续校验。
 插件自身不移动、不修改任何文件；发现 move 模式且确实执行了 AI 修正时会额外发一条风险提示。
@@ -135,22 +82,16 @@ MusicBrainz 规范名并不总是汉字或拉丁字母，例如 `가인`、`박�
 - 含汉字（繁简均可）→ 合规，如 `優里`、`宋雨琦`；
 - 含拉丁字母 → 合规，如 `Adele`、`YUQI (宋雨琦)`；
 - **仅**由韩文 / 假名 / 西里尔字母组成 → 可疑；
-- 合辑类（`Various Artists` / `Various` / `VA` / `群星` / `众艺人` 等）→ 直接合规，不解析、不改写；
-- 除合辑类外，**所有艺人**（合规与可疑都一样）都会调用 `resolve_artist(name)` 解析一次：
-  1. 先查共享别名库（任意写法命中）；
-  2. 未命中 → MusicBrainz `alias:"<name>" OR artist:"<name>"`；
-  3. 给了 `title_hint` 仍未命中 → MB recording 查 artist-credit 再拉 aliases；
-  4. 候选必须 score 最高且与查询名**整名相等**（禁子串包含）；
-  5. 命中后写入共享库（来源 `musicbrainz`）；
-- 解析到规范名（如 `JJ Lin → 林俊傑`、`우기 → YUQI`）→ **视为合规**，记录「别名归一化」，
-  并在 `normalize_artist=true`、`canonical_artist=true` 且非 dry-run 时把内存
-  `artist/album_artist` 按段改写为规范名；
-- 规范名只写 MB 原文，**不做繁简转换**（写 `林俊傑`，繁简由宿主后续流程处理）；
-- 多艺人字段（`JJ Lin (林俊杰), MOE (消除联萌)`）按 `,，/&;；、`、` feat. `、` ft. `、` with `
-  切段后**逐段替换**：命中段写规范名，未命中段与分隔符原样保留；
-- 合规艺人解析不到 / MB 失败 → 仍按合规放行（不影响 `artist_ok`/`passed`）；
-  仅可疑艺人解析不到才判不合规进入 AI 阶段；整体不抛异常。
-- MB 查询 503/超时按 1s/2s/4s 退避重试，最多 3 次；每小时预算默认 30 次，用尽只查本地。
+- 合辑类（`Various Artists` / `Various` / `VA` / `群星` / `众艺人` 等）→ 直接合规，不解析；
+- 只有**可疑艺人**才调用宿主
+  `MusicBrainzChain().search_music_artist_aliases(name)`：
+  1. 用宿主 `music_text_key` 把输入与候选的 `name`/`aliases` 做**整名归一化**匹配；
+  2. 命中候选的 `media_id` 必须**唯一**（多义视为未命中）；
+  3. 唯一命中 → **视为合规**（仅判定，绝不改写任何字段）；
+  4. 查不到 / 多义 / 异常 / 超时 / 预算用尽 → 按原有 fail-open 流程处理，不做任何修改；
+- 合规艺人（含汉字或拉丁字母）不会触发 MusicBrainz 查询，节省预算；
+- 宿主调用全部包在 try/except 中，任何异常都回退到原判定，绝不让 MP 崩溃；
+- 每小时查询预算默认 30 次（进程内计数），可在配置页调整。
 
 ### 结果
 
@@ -181,8 +122,8 @@ MusicBrainz 规范名并不总是汉字或拉丁字母，例如 `가인`、`박�
 4. **候选校验**（任一不满足即淘汰，日志记录原因）：
    - 专辑类型/曲目数：单曲目录要求 1 首；专辑要求曲目数差 ≤ 1；
    - 总时长：单曲差 ≤ 3s；专辑差 ≤ 10%；
-   - 艺人归属：候选别名集合（主名 + aliases，来自共享库或候选自带）与文件标签艺人
-     `name_keys` 有交集，**或**候选主名等于标签名；交集必须整名相等，禁止子串包含；
+   - 艺人归属：候选别名集合（主名 + aliases，仅来自 MusicBrainz 候选）与文件标签艺人
+     整名归一化后有交集；交集必须整名相等，禁止子串包含；
    - `confidence ≥ min_confidence`。
 5. **落地**：
    - **C（优先）**：用 rgid 取专辑详情（`MediaChain().get_music_album`），
@@ -239,23 +180,21 @@ MusicBrainz 规范名并不总是汉字或拉丁字母，例如 `가인`、`박�
 ## 通知（每目录每类事件最多一次）
 
 1. 源码指纹不匹配，闸门未启用（仅在指纹变化时通知一次）；
-2. 别名归一化（附 `우기 → YUQI（musicbrainz）`）；
-3. 闸门不通过，已尝试识别 / AI（附缺失项）；
-4. AI 身份已修正（C 或 A，附置信度与目标身份）；
-5. AI 超时 / 失败，已放行（附原因）；
-6. move 模式风险提示（确实执行了 AI 修正时）；
-7. 元数据补全（附补到的字段与来源；dry-run 标注「仅记录」）。
+2. 闸门不通过，已尝试识别 / AI（附缺失项）；
+3. AI 身份已修正（C 或 A，附置信度与目标身份）；
+4. AI 超时 / 失败，已放行（附原因）；
+5. move 模式风险提示（确实执行了 AI 修正时）；
+6. 元数据补全（附补到的字段与来源；dry-run 标注「仅记录」）。
 
-`dry_run` 下只发送第 2/3 类（标注「仅记录」），不发送 AI 相关通知；
-别名归一化只在非 dry-run 且 `normalize_artist` / `canonical_artist` 均开启时改写内存字段。
+`dry_run` 下只发送第 2 类（标注「仅记录」），不发送 AI 相关通知。
 
 ---
 
 ## 插件页面
 
-- 启用状态、源码指纹状态、dry-run / AI / 别名库配置；
+- 启用状态、源码指纹状态、dry-run / AI / MusicBrainz 查询预算配置；
 - 最近 20 条判定记录（时间、目录、动作、详情）；
-- 统计：放行 / 拦截 / **别名命中** / AI 成功 / AI 失败。
+- 统计：放行 / 拦截 / AI 成功 / AI 失败。
 
 ---
 
@@ -266,15 +205,9 @@ MusicBrainz 规范名并不总是汉字或拉丁字母，例如 `가인`、`박�
 ```json
 {
   "_local_music_context": "…",
-  "_recognize_music_batch_file": "…",
-  "_finalize_music_group_context": "…"
+  "_recognize_music_batch_file": "…"
 }
 ```
-
-> `_finalize_music_group_context` 的指纹必须在本机 MP 容器内生成。未生成时
-> `source.sha256` 里该值为 64 个 `0`：插件会**跳过该函数的源码校验但仍安装统一层**
-> （包装函数纯透传、异常全捕获，不会改变宿主行为），并在日志中提示。
-> 建议尽快在上述容器内生成真实 sha256 填入，以恢复源码变更保护。
 
 MP 升级后如出现「MP 源码已变化，闸门未启用」：
 
@@ -285,8 +218,7 @@ MP 升级后如出现「MP 源码已变化，闸门未启用」：
    import hashlib, inspect, json
    from app.chain.transfer import music
    out = {name: hashlib.sha256(inspect.getsource(getattr(music, name)).encode()).hexdigest()
-          for name in ("_local_music_context", "_recognize_music_batch_file",
-                       "_finalize_music_group_context")}
+          for name in ("_local_music_context", "_recognize_music_batch_file")}
    print(json.dumps(out, indent=2))
    PY
    ```
@@ -302,8 +234,8 @@ MP 升级后如出现「MP 源码已变化，闸门未启用」：
 | 日志没有「闸门已启用」 | 检查 `enabled`、指纹状态，以及 MP 启动日志里的 import 异常。 |
 | 一直「放行」但目录明显有问题 | 先确认 `dry_run`；再看最近记录里的缺失项；用 dry-run 脚本复现。 |
 | AI 总是失败 | 检查 MP 的 LLM 配置、网络/代理；看通知或日志里的原因（超时/不可解析/校验不通过）。 |
-| 韩文艺人被放行 | 共享别名库/MB 已解析到主名（日志「别名归一化」）；或该艺人本就是跨语言正统艺人。 |
-| 别名库没有新记录 | 检查 `/config/music_artist_aliases.db` 可写、MB 预算是否用尽（页面可见）。 |
+| 韩文艺人被放行 | 宿主 MusicBrainz 唯一命中同一艺人（视为合规）；或该艺人本就是跨语言正统艺人。 |
+| 韩文艺人一直不通过 | 检查宿主 MusicBrainz 是否可达、查询预算是否用尽（页面可见）。 |
 | move 模式警告 | 仅提示做种目录风险；插件未移动或修改任何文件。 |
 
 ---
@@ -316,16 +248,10 @@ MP 升级后如出现「MP 源码已变化，闸门未启用」：
 【音乐整理优化】闸门已启用 (源码指纹匹配)
 ```
 
-别名归一化：
-
-```
-【音乐整理优化】别名归一化：우기 → YUQI（musicbrainz）；目录 /music/우기 ((여자)아이들) [2025.03.17] Radio (Dum-Dum)
-```
-
 目录判定不通过：
 
 ```
-【音乐整理优化】目录判定：/music/xxx → 不通过：缺少封面（…）；艺人脚本可疑且别名库/MusicBrainz 未确认：…
+【音乐整理优化】目录判定：/music/xxx → 不通过：缺少封面（…）；艺人脚本可疑且 MusicBrainz 未确认：…
 【音乐整理优化】AI 候选 3 个：8f0c…, d82f…
 【音乐整理优化】候选淘汰：d82f…（Radio）：曲目数差 5 > 1
 ```

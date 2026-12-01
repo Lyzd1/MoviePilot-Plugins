@@ -809,9 +809,6 @@ class Enricher:
                 if value:
                     artist = value
                     break
-        mapping = _get(gate, "normalized_artists") or {}
-        if isinstance(mapping, dict) and artist in mapping:
-            return str(mapping[artist])
         return artist or None
 
     def _aliases(self, artist: Optional[str]) -> Sequence[str]:

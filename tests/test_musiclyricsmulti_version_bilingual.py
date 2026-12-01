@@ -164,6 +164,7 @@ class BilingualRankingTest(unittest.TestCase):
         mono = self._lyrics(KOREAN_LYRICS, "qqmusic")
         bilingual = self._lyrics(f"{KOREAN_LYRICS}\n{CHINESE_LYRICS}", "qqmusic")
         plugin = object.__new__(MusicLyricsMulti)
+        plugin._fingerprint_ok = True
         plugin.music_lyrics_candidates = lambda music: [mono, bilingual]
         assert plugin.music_lyrics(None) is bilingual
 
