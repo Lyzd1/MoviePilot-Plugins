@@ -1,11 +1,8 @@
 <script setup>
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import {
   aliasEntries,
-  aliasPreview,
   countAliasSources,
-  formatTimestamp,
-  normalizeStats,
   sourceMeta,
   unwrapResponse,
 } from '../utils.js'
@@ -22,12 +19,15 @@ const emit = defineEmits(['action', 'close'])
 
 const base = computed(() => `plugin/${props.pluginId}`)
 
-const view = ref('list')
+/** 页面提示条文案：明确数据来源与“仅手工写入”。 */
+const SOURCE_HINT =
+  '数据来源：MoviePilot 原生音乐艺人别名库（PostgreSQL / musicartistalias）。' +
+  '插件不会自动写入，只有在本页新增、修改、删除时才会保存。'
+
 const loading = ref(false)
 const records = ref([])
 const keyword = ref('')
-const currentArtist = ref(null)
-const detailLoading = ref(false)
+const sourceInfo = ref(null)
 
 const snackbar = reactive({ show: false, text: '', color: 'success' })
 
@@ -37,23 +37,6 @@ function notify(text, color = 'success') {
   snackbar.color = color
   snackbar.show = true
 }
-
-/** 全量刷新的进度与结果。 */
-const refresh = reactive({
-  running: false,
-  total: 0,
-  done: 0,
-  ok: 0,
-  fail: 0,
-  current: '',
-  failures: [],
-})
-const refreshResultOpen = ref(false)
-
-const refreshPercent = computed(() => {
-  if (!refresh.total) return 0
-  return Math.round((refresh.done / refresh.total) * 100)
-})
 
 /** 顶部统计卡数据。 */
 const overview = computed(() => {
@@ -66,28 +49,53 @@ const overview = computed(() => {
   }
 })
 
-/** 按艺人名或别名做前端本地过滤。 */
+/** 按规范名、别名或 MB ID 做前端本地过滤。 */
 const filteredRecords = computed(() => {
   const text = String(keyword.value ?? '').trim().toLowerCase()
   if (!text) return records.value
   return records.value.filter(record => {
     if (String(record.artist || '').toLowerCase().includes(text)) return true
+    if (String(record.mb_artist_id || '').toLowerCase().includes(text)) return true
     return aliasEntries(record).some(entry => entry.value.toLowerCase().includes(text))
   })
 })
 
-const detailEntries = computed(() => aliasEntries(currentArtist.value))
-const detailStats = computed(() => normalizeStats(currentArtist.value?.stats))
+/**
+ * 把“艺人记录 + 别名条目”摊平成表格行：每个别名一行，
+ * 规范名/MB ID/艺人级操作只在首位行展示，形成按艺人分组的效果。
+ */
+const tableRows = computed(() => {
+  const rows = []
+  filteredRecords.value.forEach(record => {
+    const entries = aliasEntries(record)
+    if (!entries.length) {
+      rows.push({ record, entry: null, first: true, key: `${record.mb_artist_id}-empty` })
+      return
+    }
+    entries.forEach((entry, index) => {
+      rows.push({
+        record,
+        entry,
+        first: index === 0,
+        key: `${record.mb_artist_id}-${entry.value}-${index}`,
+      })
+    })
+  })
+  return rows
+})
 
-/** 用最新记录覆盖列表中同主名的一行（不存在则追加）。 */
-function patchRecord(record) {
-  if (!record?.artist) return
-  const index = records.value.findIndex(item => item.artist === record.artist)
-  if (index >= 0) records.value[index] = record
-  else records.value.push(record)
+/** 表格单元格展示辅助：空值统一为破折号。 */
+function show(value) {
+  return value === null || value === undefined || value === '' ? '—' : String(value)
 }
 
-/** 拉取全部艺人别名记录。silent 用于写操作后的静默刷新。 */
+function showPrimary(value) {
+  if (value === true) return '是'
+  if (value === false) return '否'
+  return '—'
+}
+
+/** 拉取全部艺人别名记录。 */
 async function loadRecords(silent = false) {
   if (!silent) loading.value = true
   try {
@@ -100,246 +108,86 @@ async function loadRecords(silent = false) {
   }
 }
 
-/** 进入某位艺人的详情视图，并拉取最新单条记录。 */
-function openDetail(record) {
-  view.value = 'detail'
-  currentArtist.value = record
-  resetEditState()
-  loadDetail()
-}
-
-/** 返回列表视图。 */
-function backToList() {
-  view.value = 'list'
-  currentArtist.value = null
-  resetEditState()
-}
-
-/** 拉取当前艺人详情。 */
-async function loadDetail() {
-  const artist = currentArtist.value?.artist
-  if (!artist) return
-  detailLoading.value = true
+/** 拉取数据来源说明（可选接口，失败时沿用本地提示文案）。 */
+async function loadSource() {
   try {
-    const data = unwrapResponse(
-      await props.api.get(`${base.value}/alias?artist=${encodeURIComponent(artist)}`),
-    )
-    if (data?.artist) {
-      currentArtist.value = data
-      patchRecord(data)
-    }
+    sourceInfo.value = unwrapResponse(await props.api.get(`${base.value}/source`))
   } catch (error) {
-    notify(error?.message || '加载艺人详情失败', 'error')
-  } finally {
-    detailLoading.value = false
+    sourceInfo.value = null
   }
 }
 
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms))
+/* ------------------------------ 新增别名 ------------------------------ */
+const addOpen = ref(false)
+const addForm = reactive({ artist: '', alias: '', mb_artist_id: '' })
+const adding = ref(false)
+
+function openAdd(record = null) {
+  addForm.artist = record?.artist || ''
+  addForm.alias = ''
+  addForm.mb_artist_id = record?.mb_artist_id || ''
+  addOpen.value = true
 }
 
-let disposed = false
-
-/** 全量刷新：逐个艺人调用刷新接口，间隔 1.1 秒避免打爆 MusicBrainz。 */
-async function refreshAll() {
-  if (refresh.running) return
-  try {
-    await loadRecords(true)
-  } catch (error) {
-    // loadRecords 内部已提示
-  }
-  const artists = records.value.map(record => record.artist).filter(Boolean)
-  if (!artists.length) {
-    notify('当前没有可刷新的艺人', 'info')
+async function submitAdd() {
+  const artist = String(addForm.artist ?? '').trim()
+  const alias = String(addForm.alias ?? '').trim()
+  const mbArtistId = String(addForm.mb_artist_id ?? '').trim()
+  if (!artist || !alias) {
+    notify('规范名与别名不能为空', 'warning')
     return
   }
-  Object.assign(refresh, {
-    running: true,
-    total: artists.length,
-    done: 0,
-    ok: 0,
-    fail: 0,
-    current: '',
-    failures: [],
-  })
-  const failures = []
-  for (let index = 0; index < artists.length; index += 1) {
-    if (disposed) break
-    const artist = artists[index]
-    refresh.current = artist
-    try {
-      const result = unwrapResponse(
-        await props.api.post(`${base.value}/alias/refresh`, { artist }),
-      )
-      refresh.ok += 1
-      if (result?.record) patchRecord(result.record)
-    } catch (error) {
-      refresh.fail += 1
-      failures.push({ artist, message: error?.message || '刷新失败' })
-    }
-    refresh.done = index + 1
-    if (index < artists.length - 1) await sleep(1100)
-  }
-  refresh.current = ''
-  refresh.running = false
-  refresh.failures = failures
+  adding.value = true
   try {
+    const body = { artist, alias }
+    if (mbArtistId) body.mb_artist_id = mbArtistId
+    const result = unwrapResponse(await props.api.post(`${base.value}/alias/add`, body))
+    notify(result?.message || '已新增别名')
+    addOpen.value = false
     await loadRecords(true)
-  } catch (error) {
-    // 忽略
-  }
-  refreshResultOpen.value = true
-  emit('action')
-}
-
-/** 统一的写操作封装：成功后同步 record、提示后端 message。 */
-async function postAction(path, body, label) {
-  try {
-    const result = unwrapResponse(await props.api.post(`${base.value}${path}`, body))
-    if (result?.record) {
-      currentArtist.value = result.record
-      patchRecord(result.record)
-    }
-    notify(result?.message || `${label}成功`)
     emit('action')
-    return result
   } catch (error) {
-    notify(error?.message || `${label}失败`, 'error')
-    return null
+    notify(error?.message || '新增别名失败', 'error')
+  } finally {
+    adding.value = false
   }
 }
 
-/* ------------------------------ 别名编辑 ------------------------------ */
-const editingAlias = ref('')
-const editValue = ref('')
+/* ------------------------------ 修改别名 ------------------------------ */
+const editOpen = ref(false)
+const editForm = reactive({ artist: '', old_alias: '', new_alias: '' })
 const saving = ref(false)
 
-function startEdit(entry) {
-  editingAlias.value = entry.value
-  editValue.value = entry.value
+function openEdit(record, entry) {
+  editForm.artist = record.artist
+  editForm.old_alias = entry.value
+  editForm.new_alias = entry.value
+  editOpen.value = true
 }
 
-function cancelEdit() {
-  editingAlias.value = ''
-  editValue.value = ''
-}
-
-function resetEditState() {
-  cancelEdit()
-  newAlias.value = ''
-  pendingAlias.value = null
-  deleteAliasOpen.value = false
-  deleteArtistOpen.value = false
-}
-
-/** 保存别名修改。 */
-async function saveEdit(entry) {
-  const value = String(editValue.value ?? '').trim()
-  if (!value) {
+async function submitEdit() {
+  const newAlias = String(editForm.new_alias ?? '').trim()
+  if (!newAlias) {
     notify('别名不能为空', 'warning')
     return
   }
-  if (!currentArtist.value?.artist) return
   saving.value = true
-  const result = await postAction(
-    '/alias/update',
-    { artist: currentArtist.value.artist, old_alias: entry.value, new_alias: value },
-    '修改别名',
-  )
-  saving.value = false
-  if (result) cancelEdit()
-}
-
-/* ------------------------------ 别名新增 ------------------------------ */
-const newAlias = ref('')
-const adding = ref(false)
-
-async function addAlias() {
-  const value = String(newAlias.value ?? '').trim()
-  if (!value) {
-    notify('请输入别名', 'warning')
-    return
-  }
-  if (!currentArtist.value?.artist) return
-  adding.value = true
-  const result = await postAction(
-    '/alias/add',
-    { artist: currentArtist.value.artist, alias: value },
-    '新增别名',
-  )
-  adding.value = false
-  if (result) newAlias.value = ''
-}
-
-/* ------------------------------ 新增艺人 ------------------------------ */
-const createOpen = ref(false)
-const createArtist = ref('')
-const createAliases = ref('')
-const creating = ref(false)
-
-function openCreate() {
-  createArtist.value = ''
-  createAliases.value = ''
-  createOpen.value = true
-}
-
-/** 别名支持逗号（中英文）或换行分隔。 */
-function parseAliases(text) {
-  return String(text ?? '')
-    .split(/[,，\n]/)
-    .map(item => item.trim())
-    .filter(Boolean)
-}
-
-function resetCreateState() {
-  createOpen.value = false
-  createArtist.value = ''
-  createAliases.value = ''
-}
-
-async function submitCreate() {
-  const artist = String(createArtist.value ?? '').trim()
-  if (!artist) {
-    notify('请输入艺人主名', 'warning')
-    return
-  }
-  const aliases = parseAliases(createAliases.value)
-  creating.value = true
   try {
-    if (aliases.length) {
-      // 手工来源逐个添加，任一失败记录后端 message。
-      let failure = null
-      for (const alias of aliases) {
-        try {
-          await props.api.post(`${base.value}/alias/add`, { artist, alias })
-        } catch (error) {
-          if (!failure) failure = error?.message || `添加别名「${alias}」失败`
-        }
-      }
-      await loadRecords(true)
-      resetCreateState()
-      const record = records.value.find(item => item.artist === artist) || { artist }
-      openDetail(record)
-      if (failure) notify(failure, 'error')
-      else notify(`已为「${artist}」添加 ${aliases.length} 个别名`)
-    } else {
-      // 无别名时让 MusicBrainz 自动采集，后端对不存在的艺人也会建档。
-      const result = unwrapResponse(
-        await props.api.post(`${base.value}/alias/refresh`, { artist }),
-      )
-      await loadRecords(true)
-      resetCreateState()
-      const record =
-        records.value.find(item => item.artist === artist) || result?.record || { artist }
-      openDetail(record)
-      notify(result?.message || `已创建「${artist}」并从 MusicBrainz 采集别名`)
-    }
+    const result = unwrapResponse(
+      await props.api.post(`${base.value}/alias/update`, {
+        artist: editForm.artist,
+        old_alias: editForm.old_alias,
+        new_alias: newAlias,
+      }),
+    )
+    notify(result?.message || '已修改别名')
+    editOpen.value = false
+    await loadRecords(true)
     emit('action')
   } catch (error) {
-    notify(error?.message || '新增艺人失败', 'error')
+    notify(error?.message || '修改别名失败', 'error')
   } finally {
-    creating.value = false
+    saving.value = false
   }
 }
 
@@ -348,92 +196,66 @@ const deleteAliasOpen = ref(false)
 const pendingAlias = ref(null)
 const deletingAlias = ref(false)
 
-function askDeleteAlias(entry) {
-  pendingAlias.value = entry
+function askDeleteAlias(record, entry) {
+  pendingAlias.value = { record, entry }
   deleteAliasOpen.value = true
 }
 
 async function confirmDeleteAlias() {
-  const entry = pendingAlias.value
+  const pending = pendingAlias.value
   deleteAliasOpen.value = false
-  if (!entry || !currentArtist.value?.artist) return
+  if (!pending?.record?.artist || !pending?.entry?.value) return
   deletingAlias.value = true
-  await postAction(
-    '/alias/delete',
-    { artist: currentArtist.value.artist, alias: entry.value },
-    '删除别名',
-  )
-  deletingAlias.value = false
-  pendingAlias.value = null
+  try {
+    const result = unwrapResponse(
+      await props.api.post(`${base.value}/alias/delete`, {
+        artist: pending.record.artist,
+        alias: pending.entry.value,
+      }),
+    )
+    notify(result?.message || '已删除别名')
+    await loadRecords(true)
+    emit('action')
+  } catch (error) {
+    notify(error?.message || '删除别名失败', 'error')
+  } finally {
+    deletingAlias.value = false
+    pendingAlias.value = null
+  }
 }
 
 const deleteArtistOpen = ref(false)
+const pendingArtist = ref(null)
 const deletingArtist = ref(false)
 
+function askDeleteArtist(record) {
+  pendingArtist.value = record
+  deleteArtistOpen.value = true
+}
+
 async function confirmDeleteArtist() {
+  const record = pendingArtist.value
   deleteArtistOpen.value = false
-  const artist = currentArtist.value?.artist
-  if (!artist) return
+  if (!record?.artist) return
   deletingArtist.value = true
   try {
     const result = unwrapResponse(
-      await props.api.post(`${base.value}/artist/delete`, { artist }),
+      await props.api.post(`${base.value}/artist/delete`, { artist: record.artist }),
     )
-    notify(result?.message || '已删除该艺人')
-    emit('action')
-    view.value = 'list'
-    currentArtist.value = null
+    notify(result?.message || '已删除该艺人全部别名')
     await loadRecords(true)
+    emit('action')
   } catch (error) {
-    notify(error?.message || '删除艺人失败', 'error')
+    notify(error?.message || '删除该艺人失败', 'error')
   } finally {
     deletingArtist.value = false
+    pendingArtist.value = null
   }
 }
 
-/* ------------------------------ MB 刷新 / 复制 ------------------------------ */
-const refreshingArtist = ref(false)
-
-async function refreshArtist() {
-  const artist = currentArtist.value?.artist
-  if (!artist) return
-  refreshingArtist.value = true
-  try {
-    const result = unwrapResponse(
-      await props.api.post(`${base.value}/alias/refresh`, { artist }),
-    )
-    notify(
-      `${result?.message || '已从 MusicBrainz 刷新'}：新增 ${result?.added ?? 0} · 更新 ${result?.changed ?? 0}`,
-    )
-    if (result?.record) {
-      currentArtist.value = result.record
-      patchRecord(result.record)
-    } else {
-      await loadDetail()
-    }
-    emit('action')
-  } catch (error) {
-    notify(error?.message || '从 MusicBrainz 刷新失败', 'error')
-  } finally {
-    refreshingArtist.value = false
-  }
-}
-
-async function copyMbId() {
-  const id = currentArtist.value?.mb_artist_id
-  if (!id) return
-  try {
-    await navigator.clipboard.writeText(id)
-    notify('已复制 MusicBrainz ID')
-  } catch (error) {
-    notify('复制失败，请手动选择文本', 'warning')
-  }
-}
-
-onMounted(() => loadRecords())
-
-onUnmounted(() => {
-  disposed = true
+onMounted(() => {
+  loadRecords()
+  loadSource()
 })
 </script>
 
@@ -447,31 +269,16 @@ onUnmounted(() => {
           <div class="text-caption mlm-muted">
             跨语言艺人名匹配：主名优先，别名只参与评分，不写入音乐标签
           </div>
-          <div class="text-caption text-medium-emphasis">
-            插件配置请从插件卡片右上角 ⋮ → 设置进入
-          </div>
         </div>
       </div>
       <div class="mlm-header__actions">
         <VBtn
-          v-if="view === 'list'"
-          prepend-icon="mdi-account-plus-outline"
+          prepend-icon="mdi-plus"
           variant="tonal"
           color="primary"
-          @click="openCreate"
+          @click="openAdd()"
         >
-          新增艺人
-        </VBtn>
-        <VBtn
-          v-if="view === 'list'"
-          prepend-icon="mdi-cloud-sync-outline"
-          variant="tonal"
-          color="primary"
-          :loading="refresh.running"
-          :disabled="!records.length"
-          @click="refreshAll"
-        >
-          全量刷新
+          新增别名
         </VBtn>
         <VBtn prepend-icon="mdi-refresh" variant="text" :loading="loading" @click="loadRecords()">
           刷新
@@ -485,6 +292,13 @@ onUnmounted(() => {
         />
       </div>
     </div>
+
+    <VAlert type="info" variant="tonal" density="compact" class="mb-4">
+      {{ SOURCE_HINT }}
+      <span v-if="sourceInfo?.source" class="text-caption mlm-muted d-block mt-1">
+        接口数据源：{{ sourceInfo.source }} · 自动写入：{{ sourceInfo.readonly_auto ? '关闭' : '开启' }}
+      </span>
+    </VAlert>
 
     <VRow dense class="mlm-stats">
       <VCol cols="6" md="3">
@@ -512,9 +326,9 @@ onUnmounted(() => {
       <VCol cols="6" md="3">
         <VCard variant="tonal" class="mlm-stat">
           <VCardText class="d-flex align-center pa-3">
-            <VIcon icon="mdi-cloud-download-outline" color="success" class="mr-2" />
+            <VIcon icon="mdi-cloud-outline" color="success" class="mr-2" />
             <div>
-              <div class="text-caption">自动采集数</div>
+              <div class="text-caption">带语言/类型</div>
               <div class="mlm-stat__value">{{ overview.auto }}</div>
             </div>
           </VCardText>
@@ -525,7 +339,7 @@ onUnmounted(() => {
           <VCardText class="d-flex align-center pa-3">
             <VIcon icon="mdi-pencil-outline" color="warning" class="mr-2" />
             <div>
-              <div class="text-caption">手工数</div>
+              <div class="text-caption">手工/无元数据</div>
               <div class="mlm-stat__value">{{ overview.manual }}</div>
             </div>
           </VCardText>
@@ -533,304 +347,180 @@ onUnmounted(() => {
       </VCol>
     </VRow>
 
-    <div v-if="refresh.running" class="mlm-progress">
-      <VProgressLinear :model-value="refreshPercent" color="primary" height="8" rounded />
-      <div class="text-caption mlm-muted mt-1">
-        正在刷新 MusicBrainz：{{ refresh.done }} / {{ refresh.total }}
-        <span v-if="refresh.current">· {{ refresh.current }}</span>
-      </div>
+    <div class="mlm-toolbar">
+      <VTextField
+        v-model="keyword"
+        prepend-inner-icon="mdi-magnify"
+        placeholder="搜索规范名、别名或 MB ID"
+        clearable
+        density="comfortable"
+        hide-details
+        class="mlm-toolbar__search"
+      />
+      <VSpacer />
+      <div class="text-body-2 mlm-muted">共 {{ filteredRecords.length }} 位艺人</div>
     </div>
 
-    <!-- 视图一：艺人列表 -->
-    <template v-if="view === 'list'">
-      <div class="mlm-toolbar">
-        <VTextField
-          v-model="keyword"
-          prepend-inner-icon="mdi-magnify"
-          placeholder="搜索艺人或别名"
-          clearable
-          density="comfortable"
-          hide-details
-          class="mlm-toolbar__search"
-        />
-        <VSpacer />
-        <div class="text-body-2 mlm-muted">共 {{ filteredRecords.length }} 位艺人</div>
+    <VProgressLinear v-if="loading" indeterminate color="primary" class="mb-2" />
+
+    <div v-if="!loading && !filteredRecords.length" class="mlm-empty">
+      <VIcon icon="mdi-music-box-multiple-outline" size="42" class="mb-2 mlm-muted" />
+      <div v-if="!records.length" class="text-body-1 mlm-muted">
+        当前表为空。MP 在成功解析艺人规范名后会自动写入；你也可以在这里手工添加。
       </div>
+      <div v-else class="text-body-1 mlm-muted">没有匹配「{{ keyword }}」的艺人</div>
+    </div>
 
-      <VProgressLinear v-if="loading" indeterminate color="primary" class="mb-2" />
-
-      <div v-if="!loading && !filteredRecords.length" class="mlm-empty">
-        <VIcon icon="mdi-music-box-multiple-outline" size="42" class="mb-2 mlm-muted" />
-        <div v-if="!records.length" class="text-body-1 mlm-muted">
-          还没有采集到别名：先正常刮削一张专辑，或点全量刷新
-        </div>
-        <div v-else class="text-body-1 mlm-muted">没有匹配「{{ keyword }}」的艺人</div>
-      </div>
-
-      <VTable v-else density="comfortable" class="mlm-table">
-        <thead>
-          <tr>
-            <th>艺人</th>
-            <th>别名</th>
-            <th>来源</th>
-            <th>更新时间</th>
-            <th>命中次数</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr
-            v-for="row in filteredRecords"
-            :key="row.artist"
-            class="mlm-row"
-            @click="openDetail(row)"
-          >
-            <td>
-              <div class="mlm-artist">{{ row.artist }}</div>
-              <div class="text-caption mlm-muted">{{ row.alias_count || 0 }} 个别名</div>
-            </td>
-            <td>
-              <div class="mlm-chips">
-                <VChip
-                  v-for="name in aliasPreview(row).shown"
-                  :key="name"
-                  size="small"
-                  variant="tonal"
-                >
-                  {{ name }}
-                </VChip>
-                <VChip v-if="aliasPreview(row).more" size="small" variant="outlined">
-                  +{{ aliasPreview(row).more }}
-                </VChip>
-                <span v-if="!row.alias_count" class="text-caption mlm-muted">暂无别名</span>
-              </div>
-            </td>
-            <td>
-              <div class="mlm-chips">
-                <VChip
-                  v-for="source in row.sources || []"
-                  :key="source"
-                  size="x-small"
-                  variant="flat"
-                  :color="sourceMeta(source).color"
-                >
-                  {{ sourceMeta(source).label }}
-                </VChip>
-                <span v-if="!(row.sources || []).length" class="text-caption mlm-muted">—</span>
-              </div>
-            </td>
-            <td class="text-caption">{{ formatTimestamp(row.updated_at) }}</td>
-            <td class="text-caption">
-              {{ normalizeStats(row.stats).artist_hits }} /
-              {{ normalizeStats(row.stats).queries }}
-            </td>
-          </tr>
-        </tbody>
-      </VTable>
-      <div class="text-caption mlm-muted mt-2">命中次数：艺人命中 / 查询次数</div>
-    </template>
-
-    <!-- 视图二：艺人详情 -->
-    <template v-else>
-      <div class="mlm-detail-head">
-        <VBtn prepend-icon="mdi-arrow-left" variant="text" @click="backToList">返回</VBtn>
-        <div class="mlm-detail-title">
-          <VIcon icon="mdi-account-music" color="primary" class="mr-2" />
-          <span class="text-h6">{{ currentArtist?.artist }}</span>
-        </div>
-        <VSpacer />
-        <div v-if="currentArtist?.mb_artist_id" class="mlm-mbid">
-          <span class="text-caption mlm-muted">MB ID：{{ currentArtist.mb_artist_id }}</span>
-          <VBtn
-            size="small"
-            variant="text"
-            prepend-icon="mdi-content-copy"
-            @click="copyMbId"
-          >
-            复制
-          </VBtn>
-        </div>
-      </div>
-
-      <VProgressLinear v-if="detailLoading" indeterminate color="primary" class="mb-2" />
-
-      <VRow dense class="mb-2">
-        <VCol cols="6" sm="3">
-          <VCard variant="tonal">
-            <VCardText class="pa-3">
-              <div class="text-caption mlm-muted">查询次数</div>
-              <div class="mlm-stat__value">{{ detailStats.queries }}</div>
-            </VCardText>
-          </VCard>
-        </VCol>
-        <VCol cols="6" sm="3">
-          <VCard variant="tonal">
-            <VCardText class="pa-3">
-              <div class="text-caption mlm-muted">艺人命中</div>
-              <div class="mlm-stat__value">{{ detailStats.artist_hits }}</div>
-            </VCardText>
-          </VCard>
-        </VCol>
-        <VCol cols="6" sm="3">
-          <VCard variant="tonal">
-            <VCardText class="pa-3">
-              <div class="text-caption mlm-muted">艺人未命中</div>
-              <div class="mlm-stat__value">{{ detailStats.artist_misses }}</div>
-            </VCardText>
-          </VCard>
-        </VCol>
-        <VCol cols="6" sm="3">
-          <VCard variant="tonal">
-            <VCardText class="pa-3">
-              <div class="text-caption mlm-muted">最近出现</div>
-              <div class="text-body-2">{{ formatTimestamp(detailStats.last_seen_at) }}</div>
-            </VCardText>
-          </VCard>
-        </VCol>
-      </VRow>
-
-      <VCard variant="outlined" class="mlm-panel">
-        <VCardText>
-          <div class="d-flex align-center mb-2">
-            <div class="text-subtitle-1">别名（{{ detailEntries.length }}）</div>
-            <VSpacer />
-            <span class="text-caption mlm-muted">修改后立即写入插件数据</span>
-          </div>
-
-          <div v-if="!detailEntries.length" class="text-body-2 mlm-muted mb-2">
-            该艺人还没有别名，可在下方手工添加。
-          </div>
-
-          <div v-for="entry in detailEntries" :key="entry.value" class="mlm-alias-row">
-            <template v-if="editingAlias === entry.value">
-              <VTextField
-                v-model="editValue"
-                density="compact"
-                hide-details
-                class="mlm-alias-row__input"
-                @keyup.enter="saveEdit(entry)"
-              />
-              <VBtn
-                size="small"
-                color="primary"
-                variant="tonal"
-                :loading="saving"
-                @click="saveEdit(entry)"
-              >
-                确定
-              </VBtn>
-              <VBtn size="small" variant="text" @click="cancelEdit">取消</VBtn>
-            </template>
-            <template v-else>
-              <VChip variant="tonal" size="small">{{ entry.value }}</VChip>
+    <VTable v-else density="comfortable" class="mlm-table">
+      <thead>
+        <tr>
+          <th>规范名</th>
+          <th>MusicBrainz 艺人 ID</th>
+          <th>别名</th>
+          <th>语言</th>
+          <th>类型</th>
+          <th>首选</th>
+          <th>显示名</th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr v-for="row in tableRows" :key="row.key" class="mlm-row">
+          <td>
+            <template v-if="row.first">
+              <div class="mlm-artist">{{ row.record.artist }}</div>
               <VChip
-                v-if="entry.source"
+                v-if="row.record.sources?.length"
                 size="x-small"
                 variant="flat"
-                :color="sourceMeta(entry.source).color"
+                :color="sourceMeta(row.record.sources[0]).color"
               >
-                {{ sourceMeta(entry.source).label }}
+                {{ row.record.sources.map(item => sourceMeta(item).label).join(' / ') }}
               </VChip>
-              <span class="text-caption mlm-muted">{{ formatTimestamp(entry.added_at) }}</span>
-              <VSpacer />
+            </template>
+            <span v-else class="text-caption mlm-muted">〃</span>
+          </td>
+          <td class="text-caption mlm-mbid-cell">
+            <span v-if="row.first">{{ show(row.record.mb_artist_id) }}</span>
+            <span v-else class="mlm-muted">〃</span>
+          </td>
+          <td>
+            <VChip v-if="row.entry" variant="tonal" size="small">{{ row.entry.value }}</VChip>
+            <span v-else class="text-caption mlm-muted">暂无别名</span>
+          </td>
+          <td class="text-caption">{{ show(row.entry?.locale) }}</td>
+          <td class="text-caption">{{ show(row.entry?.type) }}</td>
+          <td class="text-caption">{{ showPrimary(row.entry?.primary) }}</td>
+          <td class="text-caption">{{ show(row.entry?.display_name) }}</td>
+          <td>
+            <div class="mlm-row-actions">
               <VBtn
+                v-if="row.first"
                 size="small"
                 variant="text"
-                prepend-icon="mdi-pencil-outline"
-                @click="startEdit(entry)"
+                color="primary"
+                prepend-icon="mdi-plus"
+                @click="openAdd(row.record)"
               >
-                编辑
+                新增别名
               </VBtn>
+              <template v-if="row.entry">
+                <VBtn
+                  size="small"
+                  variant="text"
+                  prepend-icon="mdi-pencil-outline"
+                  @click="openEdit(row.record, row.entry)"
+                >
+                  修改
+                </VBtn>
+                <VBtn
+                  size="small"
+                  variant="text"
+                  color="error"
+                  prepend-icon="mdi-delete-outline"
+                  @click="askDeleteAlias(row.record, row.entry)"
+                >
+                  删除
+                </VBtn>
+              </template>
               <VBtn
+                v-if="row.first"
                 size="small"
                 variant="text"
                 color="error"
-                prepend-icon="mdi-delete-outline"
-                @click="askDeleteAlias(entry)"
+                prepend-icon="mdi-delete-forever-outline"
+                @click="askDeleteArtist(row.record)"
               >
-                删除
+                删除该艺人全部别名
               </VBtn>
-            </template>
-          </div>
+            </div>
+          </td>
+        </tr>
+      </tbody>
+    </VTable>
 
-          <div class="mlm-alias-row mlm-alias-row--add">
-            <VTextField
-              v-model="newAlias"
-              density="compact"
-              hide-details
-              placeholder="输入新别名，例如：宋雨琦"
-              class="mlm-alias-row__input"
-              @keyup.enter="addAlias"
-            />
-            <VBtn
-              color="primary"
-              variant="tonal"
-              prepend-icon="mdi-plus"
-              :loading="adding"
-              @click="addAlias"
-            >
-              添加
-            </VBtn>
-          </div>
-        </VCardText>
-      </VCard>
-
-      <div class="mlm-detail-actions">
-        <VBtn
-          prepend-icon="mdi-cloud-sync-outline"
-          color="primary"
-          variant="tonal"
-          :loading="refreshingArtist"
-          @click="refreshArtist"
-        >
-          从 MusicBrainz 刷新
-        </VBtn>
-        <VSpacer />
-        <VBtn
-          prepend-icon="mdi-delete-forever-outline"
-          color="error"
-          variant="text"
-          :loading="deletingArtist"
-          @click="deleteArtistOpen = true"
-        >
-          删除该艺人
-        </VBtn>
-      </div>
-    </template>
-
-    <!-- 新增艺人 -->
-    <VDialog v-model="createOpen" max-width="520">
+    <!-- 新增别名 -->
+    <VDialog v-model="addOpen" max-width="540">
       <VCard>
-        <VCardTitle>新增艺人</VCardTitle>
+        <VCardTitle>新增别名</VCardTitle>
         <VCardText>
           <VTextField
-            v-model="createArtist"
-            label="艺人主名"
+            v-model="addForm.artist"
+            label="规范名"
             placeholder="例如：宋雨琦"
             density="comfortable"
             class="mb-3"
             hide-details="auto"
             autofocus
-            @keyup.enter="submitCreate"
           />
           <VTextField
-            v-model="createAliases"
-            label="别名（可选）"
-            placeholder="宋雨琦, 우기"
+            v-model="addForm.alias"
+            label="别名"
+            placeholder="例如：YUQI"
             density="comfortable"
             class="mb-3"
             hide-details="auto"
-            hint="多个别名用逗号或换行分隔"
+            @keyup.enter="submitAdd"
           />
-          <div class="text-caption mlm-muted">
-            只填艺人主名时会去 MusicBrainz 自动采集；填了别名会按手工来源逐个添加。
-          </div>
+          <VTextField
+            v-model="addForm.mb_artist_id"
+            label="MusicBrainz 艺人 ID"
+            placeholder="36 位 UUID"
+            density="comfortable"
+            hide-details="auto"
+            hint="已有规范名时可留空；新艺人必须填写 36 位 UUID"
+            persistent-hint
+          />
         </VCardText>
         <VCardActions>
           <VSpacer />
-          <VBtn variant="text" :disabled="creating" @click="createOpen = false">取消</VBtn>
-          <VBtn color="primary" variant="tonal" :loading="creating" @click="submitCreate">
-            确定
-          </VBtn>
+          <VBtn variant="text" :disabled="adding" @click="addOpen = false">取消</VBtn>
+          <VBtn color="primary" variant="tonal" :loading="adding" @click="submitAdd">确定</VBtn>
+        </VCardActions>
+      </VCard>
+    </VDialog>
+
+    <!-- 修改别名 -->
+    <VDialog v-model="editOpen" max-width="480">
+      <VCard>
+        <VCardTitle>修改别名</VCardTitle>
+        <VCardText>
+          <div class="text-caption mlm-muted mb-2">
+            {{ editForm.artist }} · 原别名：{{ editForm.old_alias }}
+          </div>
+          <VTextField
+            v-model="editForm.new_alias"
+            label="新别名"
+            density="comfortable"
+            hide-details="auto"
+            autofocus
+            @keyup.enter="submitEdit"
+          />
+        </VCardText>
+        <VCardActions>
+          <VSpacer />
+          <VBtn variant="text" :disabled="saving" @click="editOpen = false">取消</VBtn>
+          <VBtn color="primary" variant="tonal" :loading="saving" @click="submitEdit">确定</VBtn>
         </VCardActions>
       </VCard>
     </VDialog>
@@ -839,7 +529,9 @@ onUnmounted(() => {
     <VDialog v-model="deleteAliasOpen" max-width="420">
       <VCard>
         <VCardTitle>删除别名</VCardTitle>
-        <VCardText>确定删除别名「{{ pendingAlias?.value }}」吗？</VCardText>
+        <VCardText>
+          确定删除「{{ pendingAlias?.record?.artist }}」的别名「{{ pendingAlias?.entry?.value }}」吗？
+        </VCardText>
         <VCardActions>
           <VSpacer />
           <VBtn variant="text" @click="deleteAliasOpen = false">取消</VBtn>
@@ -853,9 +545,9 @@ onUnmounted(() => {
     <!-- 删除艺人确认 -->
     <VDialog v-model="deleteArtistOpen" max-width="420">
       <VCard>
-        <VCardTitle>删除艺人</VCardTitle>
+        <VCardTitle>删除该艺人全部别名</VCardTitle>
         <VCardText>
-          确定删除「{{ currentArtist?.artist }}」及其全部别名与统计吗？此操作不可撤销。
+          确定删除「{{ pendingArtist?.artist }}」在 musicartistalias 表中的全部行吗？此操作不可撤销。
         </VCardText>
         <VCardActions>
           <VSpacer />
@@ -866,38 +558,6 @@ onUnmounted(() => {
         </VCardActions>
       </VCard>
     </VDialog>
-
-    <!-- 全量刷新结果 -->
-    <VDialog v-model="refreshResultOpen" max-width="520">
-      <VCard>
-        <VCardTitle>全量刷新完成</VCardTitle>
-        <VCardText>
-          <div class="text-body-2">
-            成功 {{ refresh.ok }} 位 · 失败 {{ refresh.fail }} 位 · 共 {{ refresh.total }} 位
-          </div>
-          <VAlert
-            v-if="refresh.failures.length"
-            type="warning"
-            variant="tonal"
-            density="compact"
-            class="mt-3"
-          >
-            <div v-for="item in refresh.failures" :key="item.artist" class="text-caption">
-              {{ item.artist }}：{{ item.message }}
-            </div>
-          </VAlert>
-          <div v-else class="text-caption mlm-muted mt-2">
-            所有艺人均已从 MusicBrainz 刷新。
-          </div>
-        </VCardText>
-        <VCardActions>
-          <VSpacer />
-          <VBtn color="primary" variant="tonal" @click="refreshResultOpen = false">知道了</VBtn>
-        </VCardActions>
-      </VCard>
-    </VDialog>
-
-    <!-- 页面内配置已移除：配置统一从插件卡片 ⋮ 菜单进入 -->
 
     <VSnackbar v-model="snackbar.show" :color="snackbar.color" :timeout="3200" location="bottom">
       {{ snackbar.text }}
@@ -953,10 +613,6 @@ onUnmounted(() => {
   font-weight: 600;
 }
 
-.mlm-progress {
-  margin-bottom: 16px;
-}
-
 .mlm-toolbar {
   display: flex;
   align-items: center;
@@ -973,10 +629,6 @@ onUnmounted(() => {
   background: transparent;
 }
 
-.mlm-row {
-  cursor: pointer;
-}
-
 .mlm-row:hover {
   background: rgba(var(--v-theme-primary), 0.06);
 }
@@ -985,70 +637,20 @@ onUnmounted(() => {
   font-weight: 600;
 }
 
-.mlm-chips {
+.mlm-mbid-cell {
+  word-break: break-all;
+  max-width: 280px;
+}
+
+.mlm-row-actions {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 2px;
 }
 
 .mlm-empty {
   padding: 48px 16px;
   text-align: center;
-}
-
-.mlm-detail-head {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-bottom: 12px;
-}
-
-.mlm-detail-title {
-  display: flex;
-  align-items: center;
-  min-width: 0;
-}
-
-.mlm-mbid {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-
-.mlm-panel {
-  margin-bottom: 16px;
-}
-
-.mlm-alias-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 6px 0;
-  border-bottom: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
-}
-
-.mlm-alias-row:last-child {
-  border-bottom: none;
-}
-
-.mlm-alias-row__input {
-  flex: 1 1 220px;
-  max-width: 320px;
-}
-
-.mlm-alias-row--add {
-  margin-top: 8px;
-  border-bottom: none;
-}
-
-.mlm-detail-actions {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 12px;
 }
 </style>

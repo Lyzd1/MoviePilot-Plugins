@@ -5,7 +5,8 @@
 - ``music_lyrics`` 返回最可信的一条，用于短路内置 LRCLIB；
 - ``music_lyrics_candidates`` 每个源返回一条候选，交给宿主 LyricsChain 择优。
 
-同步实现（宿主插件接口是同步的），只读网络请求，不写任何文件。
+同步实现（宿主插件接口是同步的），只读网络请求，不写文件；艺人别名只读
+宿主 ``musicartistalias`` 表，仅页面手工操作时写入该表。
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ from app.domain.context import MusicLyrics  # type: ignore
 from app.sdk.logging import logger  # type: ignore
 from app.sdk.plugin import _PluginBase  # type: ignore
 
-from .aliases import DEFAULT_MB_BUDGET, AliasStore
+from .mp_aliases import MpAliasStore
 from .fingerprint import load_expected, verify_fingerprints
 from .cache import TTLCache
 from .httpclient import DeadlineExceeded, HttpClient
@@ -92,9 +93,12 @@ class MusicLyricsMulti(_PluginBase):
     """
 
     plugin_name = "多源歌词"
-    plugin_desc = "聚合网易云、QQ 音乐、酷狗歌词，严格匹配并支持双语合并"
+    plugin_desc = (
+        "聚合网易云、QQ 音乐、酷狗歌词，严格匹配并支持双语合并；"
+        "别名库数据来自 MP 原生 musicartistalias 表，插件只读匹配、仅页面手工写入"
+    )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.4.5"
+    plugin_version = "1.4.6"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musiclyricsmulti_"
@@ -111,14 +115,11 @@ class MusicLyricsMulti(_PluginBase):
         self._request_interval = 0.3
         self._timeout = 8
         self._max_candidates = 4
-        self._mb_query_budget = DEFAULT_MB_BUDGET
 
         self._lock = threading.Lock()
         self._http: Optional[HttpClient] = None
         self._providers: List[BaseProvider] = []
-        self._alias_store: Optional[AliasStore] = None
-        # 已经报告过「新艺人别名入库」的艺人（同一艺人只报一次）
-        self._reported_alias_artists: set = set()
+        self._alias_store: Optional[MpAliasStore] = None
         # 宿主未提供时长只提示一次（每个插件实例）
         self._warned_missing_duration = False
         self._lyric_cache = TTLCache(_LYRIC_CACHE_SIZE, _LYRIC_CACHE_TTL)
@@ -144,14 +145,8 @@ class MusicLyricsMulti(_PluginBase):
         self._request_interval = self._normalize_float(config.get("request_interval"), 0.3, 0.0, 10.0)
         self._timeout = self._normalize_int(config.get("timeout"), 8, 1, 60)
         self._max_candidates = self._normalize_int(config.get("max_candidates"), 4, 1, 10)
-        self._mb_query_budget = self._normalize_int(
-            config.get("mb_query_budget"), DEFAULT_MB_BUDGET, 0, 200
-        )
-        self._alias_store = AliasStore(
-            self.get_data,
-            self.save_data,
-            budget=self._mb_query_budget,
-        )
+        # 旧配置里的 mb_query_budget 键仍可存在，但插件已不再自动采集，一律忽略。
+        self._alias_store = MpAliasStore()
 
         with self._lock:
             old_http = self._http
@@ -388,14 +383,10 @@ class MusicLyricsMulti(_PluginBase):
     # ------------------------------------------------------------------ #
     # 内部工具
     # ------------------------------------------------------------------ #
-    def _get_alias_store(self) -> AliasStore:
-        """返回别名库实例（延迟创建，便于离线调用）。"""
+    def _get_alias_store(self) -> MpAliasStore:
+        """返回别名库实例（MP 原生 ``musicartistalias`` 只读匹配 + 手工维护）。"""
         if self._alias_store is None:
-            self._alias_store = AliasStore(
-                self.get_data,
-                self.save_data,
-                budget=self._mb_query_budget,
-            )
+            self._alias_store = MpAliasStore()
         return self._alias_store
 
     @staticmethod
@@ -522,59 +513,12 @@ class MusicLyricsMulti(_PluginBase):
         )
 
     def _prefetch_artist_aliases(self, music: Any, query: LyricsQuery) -> LyricsQuery:
-        """首次遇到新艺人时先采集别名，返回可能已补充别名的查询条件。
-
-        触发条件：``query.artists`` 里任一艺人不在别名库，且 7 天内没有查过。
-        采集本身受每小时预算与 7 天缓存约束，失败静默。
-        """
-        if not query.artists:
-            return query
-        try:
-            store = self._get_alias_store()
-            needs_collect = any(
-                store.get_record(artist) is None and store.should_check(artist)
-                for artist in query.artists
-            )
-            if not needs_collect:
-                return query
-            self._collect_with_report(music, query.artists)
-        except Exception as error:  # 别名采集绝不能阻断歌词流程
-            logger.debug(
-                f"【多源歌词】首次别名采集失败（{error.__class__.__name__}）：{error}"
-            )
-            return query
-        return self._build_query(music)
+        """别名来自 MP 原生表 ``musicartistalias``，插件不再自动采集，直接返回。"""
+        return query
 
     def _collect_with_report(self, music: Any, artists: Any) -> None:
-        """采集艺人别名；首次入库且拿到新别名时为每个艺人报一条 INFO（只报一次）。"""
-        store = self._get_alias_store()
-        before: Dict[str, Optional[set]] = {}
-        for artist in artists:
-            if artist in self._reported_alias_artists:
-                before[artist] = set()
-                continue
-            record = store.get_record(artist)
-            before[artist] = (
-                None
-                if record is None
-                else {str(alias) for alias in record.get("aliases") or []}
-            )
-        store.collect_for_music(music)
-        for artist in artists:
-            if before.get(artist) is not None or artist in self._reported_alias_artists:
-                continue
-            own = normalize_artist(artist)
-            new_names = [
-                name
-                for name in store.artist_alias_names(artist)
-                if name and normalize_artist(name) != own
-            ]
-            if not new_names:
-                continue
-            self._reported_alias_artists.add(artist)
-            logger.info(
-                f"【多源歌词】新艺人别名入库：{artist} → " + "、".join(new_names)
-            )
+        """插件不再自动采集或写入别名，保留空实现以兼容旧调用路径。"""
+        return None
 
     def _run_providers(
         self, query: LyricsQuery
@@ -755,7 +699,14 @@ class MusicLyricsMulti(_PluginBase):
                 "endpoint": self.api_alias_refresh,
                 "methods": ["POST"],
                 "auth": "bear",
-                "summary": "强制从 MusicBrainz 重新采集别名",
+                "summary": "返回「不再自动采集」提示（兼容旧前端）",
+            },
+            {
+                "path": "/source",
+                "endpoint": self.api_source,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "别名数据来源说明",
             },
             {
                 "path": "/artist/delete",
@@ -808,13 +759,19 @@ class MusicLyricsMulti(_PluginBase):
         payload: Optional[Dict[str, Any]] = None,
         artist: str = "",
         alias: str = "",
+        mb_artist_id: str = "",
     ) -> Dict[str, Any]:
-        """新增别名（source=manual，艺人不存在时自动创建）。"""
+        """手工新增别名；新艺人必须提供 36 位 MB 艺人 ID。"""
         data = self._api_args(payload)
         artist = self._pick_value(data, ["artist", "name"], artist)
         alias = self._pick_value(data, ["alias", "value"], alias)
+        mb_artist_id = self._pick_value(
+            data, ["mb_artist_id", "musicbrainz_artist_id", "mbid"], mb_artist_id
+        )
         try:
-            result = self._get_alias_store().add_alias(artist, alias, source="manual")
+            result = self._get_alias_store().add_alias(
+                artist, alias, source="manual", mb_artist_id=mb_artist_id
+            )
         except Exception as error:
             logger.warning(f"【多源歌词】新增别名失败：{error}")
             return {"success": False, "message": str(error)}
@@ -876,6 +833,14 @@ class MusicLyricsMulti(_PluginBase):
             logger.warning(f"【多源歌词】刷新别名失败：{error}")
             return {"success": False, "message": str(error)}
 
+    def api_source(self) -> Dict[str, Any]:
+        """返回别名库数据来源，供页面显示提示条。"""
+        return {
+            "source": "moviepilot.musicartistalias",
+            "readonly_auto": True,
+            "editable": True,
+        }
+
     def api_artist_delete(
         self,
         payload: Optional[Dict[str, Any]] = None,
@@ -934,7 +899,9 @@ class MusicLyricsMulti(_PluginBase):
                                                 "逐源串行探测并向宿主提供歌词候选，"
                                                 "不写入任何文件。\n"
                                                 "匹配要求标题命中且艺人对上（有艺人信息时），"
-                                                "时长差超过 10 秒的候选直接淘汰。"
+                                                "时长差超过 10 秒的候选直接淘汰。\n"
+                                                "别名库数据来自 MP 原生 musicartistalias 表，"
+                                                "插件只读匹配、仅页面手工写入。"
                                             ),
                                         },
                                     }
@@ -1056,23 +1023,6 @@ class MusicLyricsMulti(_PluginBase):
                                     }
                                 ],
                             },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "mb_query_budget",
-                                            "label": "MusicBrainz 每小时查询上限",
-                                            "type": "number",
-                                            "placeholder": "30",
-                                            "hint": "进程级预算，0 表示关闭自动采集",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
                         ],
                     },
                 ],
@@ -1085,7 +1035,6 @@ class MusicLyricsMulti(_PluginBase):
             "request_interval": 0.3,
             "timeout": 8,
             "max_candidates": 4,
-            "mb_query_budget": DEFAULT_MB_BUDGET,
         }
         return form, defaults
 

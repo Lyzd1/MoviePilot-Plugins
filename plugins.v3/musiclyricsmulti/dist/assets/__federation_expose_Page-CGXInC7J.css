@@ -1,0 +1,72 @@
+
+.mlm-root[data-v-c63437a9] {
+  padding: 4px 0;
+}
+.mlm-root--compact[data-v-c63437a9] {
+  max-width: 1100px;
+}
+.mlm-header[data-v-c63437a9] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.mlm-header__title[data-v-c63437a9] {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.mlm-header__actions[data-v-c63437a9] {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.mlm-muted[data-v-c63437a9] {
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+}
+.mlm-stats[data-v-c63437a9] {
+  margin-bottom: 12px;
+}
+.mlm-stat[data-v-c63437a9] {
+  height: 100%;
+}
+.mlm-stat__value[data-v-c63437a9] {
+  font-size: 1.25rem;
+  font-weight: 600;
+}
+.mlm-toolbar[data-v-c63437a9] {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.mlm-toolbar__search[data-v-c63437a9] {
+  max-width: 360px;
+}
+.mlm-table[data-v-c63437a9] {
+  background: transparent;
+}
+.mlm-row[data-v-c63437a9]:hover {
+  background: rgba(var(--v-theme-primary), 0.06);
+}
+.mlm-artist[data-v-c63437a9] {
+  font-weight: 600;
+}
+.mlm-mbid-cell[data-v-c63437a9] {
+  word-break: break-all;
+  max-width: 280px;
+}
+.mlm-row-actions[data-v-c63437a9] {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+}
+.mlm-empty[data-v-c63437a9] {
+  padding: 48px 16px;
+  text-align: center;
+}

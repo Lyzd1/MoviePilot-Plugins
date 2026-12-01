@@ -17,7 +17,6 @@ export const CONFIG_DEFAULTS = Object.freeze({
   request_interval: 0.3,
   timeout: 8,
   max_candidates: 4,
-  mb_query_budget: 30,
 })
 
 /** 可选的歌词源与翻译模式，用于校验历史配置。 */
@@ -58,7 +57,6 @@ export function normalizeConfig(config = {}) {
     request_interval: toNumber(source.request_interval, CONFIG_DEFAULTS.request_interval),
     timeout: toNumber(source.timeout, CONFIG_DEFAULTS.timeout),
     max_candidates: toNumber(source.max_candidates, CONFIG_DEFAULTS.max_candidates),
-    mb_query_budget: toNumber(source.mb_query_budget, CONFIG_DEFAULTS.mb_query_budget),
   }
 }
 
@@ -110,6 +108,11 @@ export function aliasEntries(record) {
         value: String(entry.value),
         source: String(entry.source || ''),
         added_at: entry.added_at ?? null,
+        locale: entry.locale ?? null,
+        type: entry.type ?? null,
+        primary: entry.primary ?? null,
+        display_name: entry.display_name ?? null,
+        mb_artist_id: entry.mb_artist_id ?? null,
       }))
   }
   return (record?.aliases || []).map(value => ({

@@ -121,20 +121,6 @@ defineExpose({
       </VCol>
     </VRow>
 
-    <VRow>
-      <VCol cols="12" md="6">
-        <VTextField
-          v-model="form.mb_query_budget"
-          label="MusicBrainz 每小时查询上限"
-          type="number"
-          placeholder="30"
-          variant="outlined"
-          hint="进程级预算，0 表示关闭自动采集"
-          persistent-hint
-          :disabled="saving"
-        />
-      </VCol>
-    </VRow>
   </div>
 </template>
 

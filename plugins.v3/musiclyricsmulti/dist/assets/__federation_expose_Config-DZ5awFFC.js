@@ -1,5 +1,5 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { _ as _export_sfc, n as normalizeConfig } from './_plugin-vue_export-helper-CAETV2nn.js';
+import { _ as _export_sfc, n as normalizeConfig } from './_plugin-vue_export-helper-CZl4s8_N.js';
 
 const {createTextVNode:_createTextVNode$1,resolveComponent:_resolveComponent$1,withCtx:_withCtx$1,createVNode:_createVNode$1,openBlock:_openBlock$1,createElementBlock:_createElementBlock$1} = await importShared('vue');
 
@@ -59,7 +59,7 @@ return (_ctx, _cache) => {
       class: "mb-4",
       style: {"white-space":"pre-line"}
     }, {
-      default: _withCtx$1(() => [...(_cache[7] || (_cache[7] = [
+      default: _withCtx$1(() => [...(_cache[6] || (_cache[6] = [
         _createTextVNode$1(" 聚合网易云、QQ 音乐、酷狗三个歌词源，逐源串行探测并向宿主提供歌词候选，不写入任何文件。 匹配要求标题命中且艺人对上（有艺人信息时），时长差超过 10 秒的候选直接淘汰。 ", -1)
       ]))]),
       _: 1
@@ -188,37 +188,13 @@ return (_ctx, _cache) => {
         })
       ]),
       _: 1
-    }),
-    _createVNode$1(_component_VRow, null, {
-      default: _withCtx$1(() => [
-        _createVNode$1(_component_VCol, {
-          cols: "12",
-          md: "6"
-        }, {
-          default: _withCtx$1(() => [
-            _createVNode$1(_component_VTextField, {
-              modelValue: form.mb_query_budget,
-              "onUpdate:modelValue": _cache[6] || (_cache[6] = $event => ((form.mb_query_budget) = $event)),
-              label: "MusicBrainz 每小时查询上限",
-              type: "number",
-              placeholder: "30",
-              variant: "outlined",
-              hint: "进程级预算，0 表示关闭自动采集",
-              "persistent-hint": "",
-              disabled: __props.saving
-            }, null, 8, ["modelValue", "disabled"])
-          ]),
-          _: 1
-        })
-      ]),
-      _: 1
     })
   ]))
 }
 }
 
 };
-const ConfigForm = /*#__PURE__*/_export_sfc(_sfc_main$1, [['__scopeId',"data-v-ac0bcef6"]]);
+const ConfigForm = /*#__PURE__*/_export_sfc(_sfc_main$1, [['__scopeId',"data-v-9f204cd9"]]);
 
 const {createElementVNode:_createElementVNode,createTextVNode:_createTextVNode,resolveComponent:_resolveComponent,createVNode:_createVNode,openBlock:_openBlock,createBlock:_createBlock,withCtx:_withCtx,withModifiers:_withModifiers,createElementBlock:_createElementBlock} = await importShared('vue');
 
