@@ -29,20 +29,17 @@ const _hoisted_13 = {
   key: 1,
   class: "text-body-1 mlm-muted"
 };
-const _hoisted_14 = { class: "mlm-artist" };
-const _hoisted_15 = {
+const _hoisted_14 = { class: "text-caption" };
+const _hoisted_15 = { class: "text-caption mlm-mbid-cell" };
+const _hoisted_16 = {
   key: 1,
   class: "text-caption mlm-muted"
 };
-const _hoisted_16 = { class: "text-caption mlm-mbid-cell" };
-const _hoisted_17 = { key: 0 };
-const _hoisted_18 = {
-  key: 1,
-  class: "mlm-muted"
-};
+const _hoisted_17 = { class: "mlm-row-actions" };
+const _hoisted_18 = { class: "ml-2" };
 const _hoisted_19 = {
-  key: 1,
-  class: "text-caption mlm-muted"
+  key: 0,
+  class: "text-body-2 mlm-muted py-4"
 };
 const _hoisted_20 = { class: "text-caption" };
 const _hoisted_21 = { class: "text-caption" };
@@ -114,28 +111,37 @@ const filteredRecords = computed(() => {
 });
 
 /**
- * 把“艺人记录 + 别名条目”摊平成表格行：每个别名一行，
- * 规范名/MB ID/艺人级操作只在首位行展示，形成按艺人分组的效果。
+ * 表格一行 = 一位艺人：别名不在这里摊平展示，只显示数量，
+ * 点规范名进入详情弹窗才展开该艺人的全部别名。
  */
-const tableRows = computed(() => {
-  const rows = [];
-  filteredRecords.value.forEach(record => {
-    const entries = aliasEntries(record);
-    if (!entries.length) {
-      rows.push({ record, entry: null, first: true, key: `${record.mb_artist_id}-empty` });
-      return
-    }
-    entries.forEach((entry, index) => {
-      rows.push({
-        record,
-        entry,
-        first: index === 0,
-        key: `${record.mb_artist_id}-${entry.value}-${index}`,
-      });
-    });
-  });
-  return rows
-});
+const tableRows = computed(() =>
+  filteredRecords.value.map(record => ({
+    record,
+    count: aliasEntries(record).length,
+    key: `${record.mb_artist_id || record.artist}`,
+  })),
+);
+
+/* ------------------------------ 艺人详情 ------------------------------ */
+const detailOpen = ref(false);
+const detailArtist = ref('');
+
+/** 详情弹窗始终从最新 records 派生，编辑/删除后自动同步。 */
+const detailRecord = computed(
+  () =>
+    records.value.find(
+      item =>
+        (item.mb_artist_id && item.mb_artist_id === detailArtist.value) ||
+        item.artist === detailArtist.value,
+    ) || null,
+);
+
+const detailEntries = computed(() => (detailRecord.value ? aliasEntries(detailRecord.value) : []));
+
+function openDetail(record) {
+  detailArtist.value = record.mb_artist_id || record.artist;
+  detailOpen.value = true;
+}
 
 /** 表格单元格展示辅助：空值统一为破折号。 */
 function show(value) {
@@ -296,6 +302,7 @@ async function confirmDeleteArtist() {
       await props.api.post(`${base.value}/artist/delete`, { artist: record.artist }),
     );
     notify(result?.message || '已删除该艺人全部别名');
+    detailOpen.value = false;
     await loadRecords(true);
     emit('action');
   } catch (error) {
@@ -325,6 +332,7 @@ return (_ctx, _cache) => {
   const _component_VChip = _resolveComponent("VChip");
   const _component_VTable = _resolveComponent("VTable");
   const _component_VCardTitle = _resolveComponent("VCardTitle");
+  const _component_VCardSubtitle = _resolveComponent("VCardSubtitle");
   const _component_VCardActions = _resolveComponent("VCardActions");
   const _component_VDialog = _resolveComponent("VDialog");
   const _component_VSnackbar = _resolveComponent("VSnackbar");
@@ -340,7 +348,7 @@ return (_ctx, _cache) => {
           color: "primary",
           class: "mr-2"
         }),
-        _cache[17] || (_cache[17] = _createElementVNode("div", null, [
+        _cache[21] || (_cache[21] = _createElementVNode("div", null, [
           _createElementVNode("div", { class: "text-h6 font-weight-medium" }, "艺人别名库"),
           _createElementVNode("div", { class: "text-caption mlm-muted" }, " 跨语言艺人名匹配：主名优先，别名只参与评分，不写入音乐标签 ")
         ], -1))
@@ -352,7 +360,7 @@ return (_ctx, _cache) => {
           color: "primary",
           onClick: _cache[0] || (_cache[0] = $event => (openAdd()))
         }, {
-          default: _withCtx(() => [...(_cache[18] || (_cache[18] = [
+          default: _withCtx(() => [...(_cache[22] || (_cache[22] = [
             _createTextVNode(" 新增别名 ", -1)
           ]))]),
           _: 1
@@ -363,7 +371,7 @@ return (_ctx, _cache) => {
           loading: loading.value,
           onClick: _cache[1] || (_cache[1] = $event => (loadRecords()))
         }, {
-          default: _withCtx(() => [...(_cache[19] || (_cache[19] = [
+          default: _withCtx(() => [...(_cache[23] || (_cache[23] = [
             _createTextVNode(" 刷新 ", -1)
           ]))]),
           _: 1
@@ -416,7 +424,7 @@ return (_ctx, _cache) => {
                       class: "mr-2"
                     }),
                     _createElementVNode("div", null, [
-                      _cache[20] || (_cache[20] = _createElementVNode("div", { class: "text-caption" }, "艺人数", -1)),
+                      _cache[24] || (_cache[24] = _createElementVNode("div", { class: "text-caption" }, "艺人数", -1)),
                       _createElementVNode("div", _hoisted_5, _toDisplayString(overview.value.artists), 1)
                     ])
                   ]),
@@ -446,7 +454,7 @@ return (_ctx, _cache) => {
                       class: "mr-2"
                     }),
                     _createElementVNode("div", null, [
-                      _cache[21] || (_cache[21] = _createElementVNode("div", { class: "text-caption" }, "别名总数", -1)),
+                      _cache[25] || (_cache[25] = _createElementVNode("div", { class: "text-caption" }, "别名总数", -1)),
                       _createElementVNode("div", _hoisted_6, _toDisplayString(overview.value.aliases), 1)
                     ])
                   ]),
@@ -476,7 +484,7 @@ return (_ctx, _cache) => {
                       class: "mr-2"
                     }),
                     _createElementVNode("div", null, [
-                      _cache[22] || (_cache[22] = _createElementVNode("div", { class: "text-caption" }, "带语言/类型", -1)),
+                      _cache[26] || (_cache[26] = _createElementVNode("div", { class: "text-caption" }, "带语言/类型", -1)),
                       _createElementVNode("div", _hoisted_7, _toDisplayString(overview.value.auto), 1)
                     ])
                   ]),
@@ -506,7 +514,7 @@ return (_ctx, _cache) => {
                       class: "mr-2"
                     }),
                     _createElementVNode("div", null, [
-                      _cache[23] || (_cache[23] = _createElementVNode("div", { class: "text-caption" }, "手工/无元数据", -1)),
+                      _cache[27] || (_cache[27] = _createElementVNode("div", { class: "text-caption" }, "手工/无元数据", -1)),
                       _createElementVNode("div", _hoisted_8, _toDisplayString(overview.value.manual), 1)
                     ])
                   ]),
@@ -560,15 +568,12 @@ return (_ctx, _cache) => {
           class: "mlm-table"
         }, {
           default: _withCtx(() => [
-            _cache[28] || (_cache[28] = _createElementVNode("thead", null, [
+            _cache[31] || (_cache[31] = _createElementVNode("thead", null, [
               _createElementVNode("tr", null, [
                 _createElementVNode("th", null, "规范名"),
+                _createElementVNode("th", null, "别名数"),
                 _createElementVNode("th", null, "MusicBrainz 艺人 ID"),
-                _createElementVNode("th", null, "别名"),
-                _createElementVNode("th", null, "语言"),
-                _createElementVNode("th", null, "类型"),
-                _createElementVNode("th", null, "首选"),
-                _createElementVNode("th", null, "显示名"),
+                _createElementVNode("th", null, "来源"),
                 _createElementVNode("th", null, "操作")
               ])
             ], -1)),
@@ -579,107 +584,73 @@ return (_ctx, _cache) => {
                   class: "mlm-row"
                 }, [
                   _createElementVNode("td", null, [
-                    (row.first)
-                      ? (_openBlock(), _createElementBlock(_Fragment, { key: 0 }, [
-                          _createElementVNode("div", _hoisted_14, _toDisplayString(row.record.artist), 1),
-                          (row.record.sources?.length)
-                            ? (_openBlock(), _createBlock(_component_VChip, {
-                                key: 0,
-                                size: "x-small",
-                                variant: "flat",
-                                color: _unref(sourceMeta)(row.record.sources[0]).color
-                              }, {
-                                default: _withCtx(() => [
-                                  _createTextVNode(_toDisplayString(row.record.sources.map(item => _unref(sourceMeta)(item).label).join(' / ')), 1)
-                                ]),
-                                _: 2
-                              }, 1032, ["color"]))
-                            : _createCommentVNode("", true)
-                        ], 64))
-                      : (_openBlock(), _createElementBlock("span", _hoisted_15, "〃"))
+                    _createVNode(_component_VBtn, {
+                      variant: "text",
+                      color: "primary",
+                      class: "mlm-artist-link",
+                      "append-icon": "mdi-chevron-right",
+                      onClick: $event => (openDetail(row.record))
+                    }, {
+                      default: _withCtx(() => [
+                        _createTextVNode(_toDisplayString(row.record.artist), 1)
+                      ]),
+                      _: 2
+                    }, 1032, ["onClick"])
                   ]),
-                  _createElementVNode("td", _hoisted_16, [
-                    (row.first)
-                      ? (_openBlock(), _createElementBlock("span", _hoisted_17, _toDisplayString(show(row.record.mb_artist_id)), 1))
-                      : (_openBlock(), _createElementBlock("span", _hoisted_18, "〃"))
-                  ]),
+                  _createElementVNode("td", _hoisted_14, _toDisplayString(row.count), 1),
+                  _createElementVNode("td", _hoisted_15, _toDisplayString(show(row.record.mb_artist_id)), 1),
                   _createElementVNode("td", null, [
-                    (row.entry)
+                    (row.record.sources?.length)
                       ? (_openBlock(), _createBlock(_component_VChip, {
                           key: 0,
-                          variant: "tonal",
-                          size: "small"
+                          size: "x-small",
+                          variant: "flat",
+                          color: _unref(sourceMeta)(row.record.sources[0]).color
                         }, {
                           default: _withCtx(() => [
-                            _createTextVNode(_toDisplayString(row.entry.value), 1)
+                            _createTextVNode(_toDisplayString(row.record.sources.map(item => _unref(sourceMeta)(item).label).join(' / ')), 1)
                           ]),
                           _: 2
-                        }, 1024))
-                      : (_openBlock(), _createElementBlock("span", _hoisted_19, "暂无别名"))
+                        }, 1032, ["color"]))
+                      : (_openBlock(), _createElementBlock("span", _hoisted_16, "—"))
                   ]),
-                  _createElementVNode("td", _hoisted_20, _toDisplayString(show(row.entry?.locale)), 1),
-                  _createElementVNode("td", _hoisted_21, _toDisplayString(show(row.entry?.type)), 1),
-                  _createElementVNode("td", _hoisted_22, _toDisplayString(showPrimary(row.entry?.primary)), 1),
-                  _createElementVNode("td", _hoisted_23, _toDisplayString(show(row.entry?.display_name)), 1),
                   _createElementVNode("td", null, [
-                    _createElementVNode("div", _hoisted_24, [
-                      (row.first)
-                        ? (_openBlock(), _createBlock(_component_VBtn, {
-                            key: 0,
-                            size: "small",
-                            variant: "text",
-                            color: "primary",
-                            "prepend-icon": "mdi-plus",
-                            onClick: $event => (openAdd(row.record))
-                          }, {
-                            default: _withCtx(() => [...(_cache[24] || (_cache[24] = [
-                              _createTextVNode(" 新增别名 ", -1)
-                            ]))]),
-                            _: 1
-                          }, 8, ["onClick"]))
-                        : _createCommentVNode("", true),
-                      (row.entry)
-                        ? (_openBlock(), _createElementBlock(_Fragment, { key: 1 }, [
-                            _createVNode(_component_VBtn, {
-                              size: "small",
-                              variant: "text",
-                              "prepend-icon": "mdi-pencil-outline",
-                              onClick: $event => (openEdit(row.record, row.entry))
-                            }, {
-                              default: _withCtx(() => [...(_cache[25] || (_cache[25] = [
-                                _createTextVNode(" 修改 ", -1)
-                              ]))]),
-                              _: 1
-                            }, 8, ["onClick"]),
-                            _createVNode(_component_VBtn, {
-                              size: "small",
-                              variant: "text",
-                              color: "error",
-                              "prepend-icon": "mdi-delete-outline",
-                              onClick: $event => (askDeleteAlias(row.record, row.entry))
-                            }, {
-                              default: _withCtx(() => [...(_cache[26] || (_cache[26] = [
-                                _createTextVNode(" 删除 ", -1)
-                              ]))]),
-                              _: 1
-                            }, 8, ["onClick"])
-                          ], 64))
-                        : _createCommentVNode("", true),
-                      (row.first)
-                        ? (_openBlock(), _createBlock(_component_VBtn, {
-                            key: 2,
-                            size: "small",
-                            variant: "text",
-                            color: "error",
-                            "prepend-icon": "mdi-delete-forever-outline",
-                            onClick: $event => (askDeleteArtist(row.record))
-                          }, {
-                            default: _withCtx(() => [...(_cache[27] || (_cache[27] = [
-                              _createTextVNode(" 删除该艺人全部别名 ", -1)
-                            ]))]),
-                            _: 1
-                          }, 8, ["onClick"]))
-                        : _createCommentVNode("", true)
+                    _createElementVNode("div", _hoisted_17, [
+                      _createVNode(_component_VBtn, {
+                        size: "small",
+                        variant: "text",
+                        color: "primary",
+                        "prepend-icon": "mdi-eye-outline",
+                        onClick: $event => (openDetail(row.record))
+                      }, {
+                        default: _withCtx(() => [...(_cache[28] || (_cache[28] = [
+                          _createTextVNode(" 查看别名 ", -1)
+                        ]))]),
+                        _: 1
+                      }, 8, ["onClick"]),
+                      _createVNode(_component_VBtn, {
+                        size: "small",
+                        variant: "text",
+                        "prepend-icon": "mdi-plus",
+                        onClick: $event => (openAdd(row.record))
+                      }, {
+                        default: _withCtx(() => [...(_cache[29] || (_cache[29] = [
+                          _createTextVNode(" 新增别名 ", -1)
+                        ]))]),
+                        _: 1
+                      }, 8, ["onClick"]),
+                      _createVNode(_component_VBtn, {
+                        size: "small",
+                        variant: "text",
+                        color: "error",
+                        "prepend-icon": "mdi-delete-forever-outline",
+                        onClick: $event => (askDeleteArtist(row.record))
+                      }, {
+                        default: _withCtx(() => [...(_cache[30] || (_cache[30] = [
+                          _createTextVNode(" 删除该艺人全部别名 ", -1)
+                        ]))]),
+                        _: 1
+                      }, 8, ["onClick"])
                     ])
                   ])
                 ]))
@@ -689,15 +660,162 @@ return (_ctx, _cache) => {
           _: 1
         })),
     _createVNode(_component_VDialog, {
+      modelValue: detailOpen.value,
+      "onUpdate:modelValue": _cache[7] || (_cache[7] = $event => ((detailOpen).value = $event)),
+      "max-width": "760",
+      scrollable: ""
+    }, {
+      default: _withCtx(() => [
+        _createVNode(_component_VCard, null, {
+          default: _withCtx(() => [
+            _createVNode(_component_VCardTitle, { class: "d-flex align-center" }, {
+              default: _withCtx(() => [
+                _createVNode(_component_VIcon, {
+                  icon: "mdi-account-music",
+                  color: "primary",
+                  class: "mr-2"
+                }),
+                _createElementVNode("span", null, _toDisplayString(detailRecord.value?.artist || detailArtist.value), 1),
+                _createVNode(_component_VSpacer),
+                _createVNode(_component_VBtn, {
+                  icon: "mdi-close",
+                  variant: "text",
+                  "aria-label": "关闭",
+                  onClick: _cache[4] || (_cache[4] = $event => (detailOpen.value = false))
+                })
+              ]),
+              _: 1
+            }),
+            _createVNode(_component_VCardSubtitle, { class: "mlm-mbid-cell" }, {
+              default: _withCtx(() => [
+                _createTextVNode(" MusicBrainz 艺人 ID：" + _toDisplayString(show(detailRecord.value?.mb_artist_id)) + " ", 1),
+                _createElementVNode("span", _hoisted_18, "别名 " + _toDisplayString(detailEntries.value.length) + " 条", 1)
+              ]),
+              _: 1
+            }),
+            _createVNode(_component_VCardText, null, {
+              default: _withCtx(() => [
+                (!detailEntries.value.length)
+                  ? (_openBlock(), _createElementBlock("div", _hoisted_19, " 该艺人暂无别名记录。 "))
+                  : (_openBlock(), _createBlock(_component_VTable, {
+                      key: 1,
+                      density: "comfortable",
+                      class: "mlm-table"
+                    }, {
+                      default: _withCtx(() => [
+                        _cache[34] || (_cache[34] = _createElementVNode("thead", null, [
+                          _createElementVNode("tr", null, [
+                            _createElementVNode("th", null, "别名"),
+                            _createElementVNode("th", null, "语言"),
+                            _createElementVNode("th", null, "类型"),
+                            _createElementVNode("th", null, "首选"),
+                            _createElementVNode("th", null, "显示名"),
+                            _createElementVNode("th", null, "操作")
+                          ])
+                        ], -1)),
+                        _createElementVNode("tbody", null, [
+                          (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(detailEntries.value, (entry, index) => {
+                            return (_openBlock(), _createElementBlock("tr", {
+                              key: `${entry.value}-${index}`
+                            }, [
+                              _createElementVNode("td", null, [
+                                _createVNode(_component_VChip, {
+                                  variant: "tonal",
+                                  size: "small"
+                                }, {
+                                  default: _withCtx(() => [
+                                    _createTextVNode(_toDisplayString(entry.value), 1)
+                                  ]),
+                                  _: 2
+                                }, 1024)
+                              ]),
+                              _createElementVNode("td", _hoisted_20, _toDisplayString(show(entry.locale)), 1),
+                              _createElementVNode("td", _hoisted_21, _toDisplayString(show(entry.type)), 1),
+                              _createElementVNode("td", _hoisted_22, _toDisplayString(showPrimary(entry.primary)), 1),
+                              _createElementVNode("td", _hoisted_23, _toDisplayString(show(entry.display_name)), 1),
+                              _createElementVNode("td", null, [
+                                _createElementVNode("div", _hoisted_24, [
+                                  _createVNode(_component_VBtn, {
+                                    size: "small",
+                                    variant: "text",
+                                    "prepend-icon": "mdi-pencil-outline",
+                                    onClick: $event => (openEdit(detailRecord.value, entry))
+                                  }, {
+                                    default: _withCtx(() => [...(_cache[32] || (_cache[32] = [
+                                      _createTextVNode(" 修改 ", -1)
+                                    ]))]),
+                                    _: 1
+                                  }, 8, ["onClick"]),
+                                  _createVNode(_component_VBtn, {
+                                    size: "small",
+                                    variant: "text",
+                                    color: "error",
+                                    "prepend-icon": "mdi-delete-outline",
+                                    onClick: $event => (askDeleteAlias(detailRecord.value, entry))
+                                  }, {
+                                    default: _withCtx(() => [...(_cache[33] || (_cache[33] = [
+                                      _createTextVNode(" 删除 ", -1)
+                                    ]))]),
+                                    _: 1
+                                  }, 8, ["onClick"])
+                                ])
+                              ])
+                            ]))
+                          }), 128))
+                        ])
+                      ]),
+                      _: 1
+                    }))
+              ]),
+              _: 1
+            }),
+            _createVNode(_component_VCardActions, null, {
+              default: _withCtx(() => [
+                (detailRecord.value)
+                  ? (_openBlock(), _createBlock(_component_VBtn, {
+                      key: 0,
+                      variant: "text",
+                      color: "error",
+                      "prepend-icon": "mdi-delete-forever-outline",
+                      onClick: _cache[5] || (_cache[5] = $event => (askDeleteArtist(detailRecord.value)))
+                    }, {
+                      default: _withCtx(() => [...(_cache[35] || (_cache[35] = [
+                        _createTextVNode(" 删除该艺人全部别名 ", -1)
+                      ]))]),
+                      _: 1
+                    }))
+                  : _createCommentVNode("", true),
+                _createVNode(_component_VSpacer),
+                _createVNode(_component_VBtn, {
+                  color: "primary",
+                  variant: "tonal",
+                  "prepend-icon": "mdi-plus",
+                  onClick: _cache[6] || (_cache[6] = $event => (openAdd(detailRecord.value)))
+                }, {
+                  default: _withCtx(() => [...(_cache[36] || (_cache[36] = [
+                    _createTextVNode(" 新增别名 ", -1)
+                  ]))]),
+                  _: 1
+                })
+              ]),
+              _: 1
+            })
+          ]),
+          _: 1
+        })
+      ]),
+      _: 1
+    }, 8, ["modelValue"]),
+    _createVNode(_component_VDialog, {
       modelValue: addOpen.value,
-      "onUpdate:modelValue": _cache[8] || (_cache[8] = $event => ((addOpen).value = $event)),
+      "onUpdate:modelValue": _cache[12] || (_cache[12] = $event => ((addOpen).value = $event)),
       "max-width": "540"
     }, {
       default: _withCtx(() => [
         _createVNode(_component_VCard, null, {
           default: _withCtx(() => [
             _createVNode(_component_VCardTitle, null, {
-              default: _withCtx(() => [...(_cache[29] || (_cache[29] = [
+              default: _withCtx(() => [...(_cache[37] || (_cache[37] = [
                 _createTextVNode("新增别名", -1)
               ]))]),
               _: 1
@@ -706,7 +824,7 @@ return (_ctx, _cache) => {
               default: _withCtx(() => [
                 _createVNode(_component_VTextField, {
                   modelValue: addForm.artist,
-                  "onUpdate:modelValue": _cache[4] || (_cache[4] = $event => ((addForm.artist) = $event)),
+                  "onUpdate:modelValue": _cache[8] || (_cache[8] = $event => ((addForm.artist) = $event)),
                   label: "规范名",
                   placeholder: "例如：宋雨琦",
                   density: "comfortable",
@@ -716,7 +834,7 @@ return (_ctx, _cache) => {
                 }, null, 8, ["modelValue"]),
                 _createVNode(_component_VTextField, {
                   modelValue: addForm.alias,
-                  "onUpdate:modelValue": _cache[5] || (_cache[5] = $event => ((addForm.alias) = $event)),
+                  "onUpdate:modelValue": _cache[9] || (_cache[9] = $event => ((addForm.alias) = $event)),
                   label: "别名",
                   placeholder: "例如：YUQI",
                   density: "comfortable",
@@ -726,7 +844,7 @@ return (_ctx, _cache) => {
                 }, null, 8, ["modelValue"]),
                 _createVNode(_component_VTextField, {
                   modelValue: addForm.mb_artist_id,
-                  "onUpdate:modelValue": _cache[6] || (_cache[6] = $event => ((addForm.mb_artist_id) = $event)),
+                  "onUpdate:modelValue": _cache[10] || (_cache[10] = $event => ((addForm.mb_artist_id) = $event)),
                   label: "MusicBrainz 艺人 ID",
                   placeholder: "36 位 UUID",
                   density: "comfortable",
@@ -743,9 +861,9 @@ return (_ctx, _cache) => {
                 _createVNode(_component_VBtn, {
                   variant: "text",
                   disabled: adding.value,
-                  onClick: _cache[7] || (_cache[7] = $event => (addOpen.value = false))
+                  onClick: _cache[11] || (_cache[11] = $event => (addOpen.value = false))
                 }, {
-                  default: _withCtx(() => [...(_cache[30] || (_cache[30] = [
+                  default: _withCtx(() => [...(_cache[38] || (_cache[38] = [
                     _createTextVNode("取消", -1)
                   ]))]),
                   _: 1
@@ -756,7 +874,7 @@ return (_ctx, _cache) => {
                   loading: adding.value,
                   onClick: submitAdd
                 }, {
-                  default: _withCtx(() => [...(_cache[31] || (_cache[31] = [
+                  default: _withCtx(() => [...(_cache[39] || (_cache[39] = [
                     _createTextVNode("确定", -1)
                   ]))]),
                   _: 1
@@ -772,14 +890,14 @@ return (_ctx, _cache) => {
     }, 8, ["modelValue"]),
     _createVNode(_component_VDialog, {
       modelValue: editOpen.value,
-      "onUpdate:modelValue": _cache[11] || (_cache[11] = $event => ((editOpen).value = $event)),
+      "onUpdate:modelValue": _cache[15] || (_cache[15] = $event => ((editOpen).value = $event)),
       "max-width": "480"
     }, {
       default: _withCtx(() => [
         _createVNode(_component_VCard, null, {
           default: _withCtx(() => [
             _createVNode(_component_VCardTitle, null, {
-              default: _withCtx(() => [...(_cache[32] || (_cache[32] = [
+              default: _withCtx(() => [...(_cache[40] || (_cache[40] = [
                 _createTextVNode("修改别名", -1)
               ]))]),
               _: 1
@@ -789,7 +907,7 @@ return (_ctx, _cache) => {
                 _createElementVNode("div", _hoisted_25, _toDisplayString(editForm.artist) + " · 原别名：" + _toDisplayString(editForm.old_alias), 1),
                 _createVNode(_component_VTextField, {
                   modelValue: editForm.new_alias,
-                  "onUpdate:modelValue": _cache[9] || (_cache[9] = $event => ((editForm.new_alias) = $event)),
+                  "onUpdate:modelValue": _cache[13] || (_cache[13] = $event => ((editForm.new_alias) = $event)),
                   label: "新别名",
                   density: "comfortable",
                   "hide-details": "auto",
@@ -805,9 +923,9 @@ return (_ctx, _cache) => {
                 _createVNode(_component_VBtn, {
                   variant: "text",
                   disabled: saving.value,
-                  onClick: _cache[10] || (_cache[10] = $event => (editOpen.value = false))
+                  onClick: _cache[14] || (_cache[14] = $event => (editOpen.value = false))
                 }, {
-                  default: _withCtx(() => [...(_cache[33] || (_cache[33] = [
+                  default: _withCtx(() => [...(_cache[41] || (_cache[41] = [
                     _createTextVNode("取消", -1)
                   ]))]),
                   _: 1
@@ -818,7 +936,7 @@ return (_ctx, _cache) => {
                   loading: saving.value,
                   onClick: submitEdit
                 }, {
-                  default: _withCtx(() => [...(_cache[34] || (_cache[34] = [
+                  default: _withCtx(() => [...(_cache[42] || (_cache[42] = [
                     _createTextVNode("确定", -1)
                   ]))]),
                   _: 1
@@ -834,14 +952,14 @@ return (_ctx, _cache) => {
     }, 8, ["modelValue"]),
     _createVNode(_component_VDialog, {
       modelValue: deleteAliasOpen.value,
-      "onUpdate:modelValue": _cache[13] || (_cache[13] = $event => ((deleteAliasOpen).value = $event)),
+      "onUpdate:modelValue": _cache[17] || (_cache[17] = $event => ((deleteAliasOpen).value = $event)),
       "max-width": "420"
     }, {
       default: _withCtx(() => [
         _createVNode(_component_VCard, null, {
           default: _withCtx(() => [
             _createVNode(_component_VCardTitle, null, {
-              default: _withCtx(() => [...(_cache[35] || (_cache[35] = [
+              default: _withCtx(() => [...(_cache[43] || (_cache[43] = [
                 _createTextVNode("删除别名", -1)
               ]))]),
               _: 1
@@ -857,9 +975,9 @@ return (_ctx, _cache) => {
                 _createVNode(_component_VSpacer),
                 _createVNode(_component_VBtn, {
                   variant: "text",
-                  onClick: _cache[12] || (_cache[12] = $event => (deleteAliasOpen.value = false))
+                  onClick: _cache[16] || (_cache[16] = $event => (deleteAliasOpen.value = false))
                 }, {
-                  default: _withCtx(() => [...(_cache[36] || (_cache[36] = [
+                  default: _withCtx(() => [...(_cache[44] || (_cache[44] = [
                     _createTextVNode("取消", -1)
                   ]))]),
                   _: 1
@@ -870,7 +988,7 @@ return (_ctx, _cache) => {
                   loading: deletingAlias.value,
                   onClick: confirmDeleteAlias
                 }, {
-                  default: _withCtx(() => [...(_cache[37] || (_cache[37] = [
+                  default: _withCtx(() => [...(_cache[45] || (_cache[45] = [
                     _createTextVNode(" 删除 ", -1)
                   ]))]),
                   _: 1
@@ -886,14 +1004,14 @@ return (_ctx, _cache) => {
     }, 8, ["modelValue"]),
     _createVNode(_component_VDialog, {
       modelValue: deleteArtistOpen.value,
-      "onUpdate:modelValue": _cache[15] || (_cache[15] = $event => ((deleteArtistOpen).value = $event)),
+      "onUpdate:modelValue": _cache[19] || (_cache[19] = $event => ((deleteArtistOpen).value = $event)),
       "max-width": "420"
     }, {
       default: _withCtx(() => [
         _createVNode(_component_VCard, null, {
           default: _withCtx(() => [
             _createVNode(_component_VCardTitle, null, {
-              default: _withCtx(() => [...(_cache[38] || (_cache[38] = [
+              default: _withCtx(() => [...(_cache[46] || (_cache[46] = [
                 _createTextVNode("删除该艺人全部别名", -1)
               ]))]),
               _: 1
@@ -909,9 +1027,9 @@ return (_ctx, _cache) => {
                 _createVNode(_component_VSpacer),
                 _createVNode(_component_VBtn, {
                   variant: "text",
-                  onClick: _cache[14] || (_cache[14] = $event => (deleteArtistOpen.value = false))
+                  onClick: _cache[18] || (_cache[18] = $event => (deleteArtistOpen.value = false))
                 }, {
-                  default: _withCtx(() => [...(_cache[39] || (_cache[39] = [
+                  default: _withCtx(() => [...(_cache[47] || (_cache[47] = [
                     _createTextVNode("取消", -1)
                   ]))]),
                   _: 1
@@ -922,7 +1040,7 @@ return (_ctx, _cache) => {
                   loading: deletingArtist.value,
                   onClick: confirmDeleteArtist
                 }, {
-                  default: _withCtx(() => [...(_cache[40] || (_cache[40] = [
+                  default: _withCtx(() => [...(_cache[48] || (_cache[48] = [
                     _createTextVNode(" 删除 ", -1)
                   ]))]),
                   _: 1
@@ -938,7 +1056,7 @@ return (_ctx, _cache) => {
     }, 8, ["modelValue"]),
     _createVNode(_component_VSnackbar, {
       modelValue: snackbar.show,
-      "onUpdate:modelValue": _cache[16] || (_cache[16] = $event => ((snackbar.show) = $event)),
+      "onUpdate:modelValue": _cache[20] || (_cache[20] = $event => ((snackbar.show) = $event)),
       color: snackbar.color,
       timeout: 3200,
       location: "bottom"
@@ -953,6 +1071,6 @@ return (_ctx, _cache) => {
 }
 
 };
-const Page = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-c63437a9"]]);
+const Page = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-486c13d4"]]);
 
 export { Page as default };

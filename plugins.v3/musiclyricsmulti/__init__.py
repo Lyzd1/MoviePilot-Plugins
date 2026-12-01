@@ -98,7 +98,7 @@ class MusicLyricsMulti(_PluginBase):
         "别名库数据来自 MP 原生 musicartistalias 表，插件只读匹配、仅页面手工写入"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.4.8"
+    plugin_version = "1.4.9"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musiclyricsmulti_"

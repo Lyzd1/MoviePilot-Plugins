@@ -1,11 +1,11 @@
 
-.mlm-root[data-v-c63437a9] {
+.mlm-root[data-v-486c13d4] {
   padding: 4px 0;
 }
-.mlm-root--compact[data-v-c63437a9] {
+.mlm-root--compact[data-v-486c13d4] {
   max-width: 1100px;
 }
-.mlm-header[data-v-c63437a9] {
+.mlm-header[data-v-486c13d4] {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -13,60 +13,66 @@
   gap: 12px;
   margin-bottom: 16px;
 }
-.mlm-header__title[data-v-c63437a9] {
+.mlm-header__title[data-v-486c13d4] {
   display: flex;
   align-items: center;
   min-width: 0;
 }
-.mlm-header__actions[data-v-c63437a9] {
+.mlm-header__actions[data-v-486c13d4] {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
 }
-.mlm-muted[data-v-c63437a9] {
+.mlm-muted[data-v-486c13d4] {
   color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
 }
-.mlm-stats[data-v-c63437a9] {
+.mlm-stats[data-v-486c13d4] {
   margin-bottom: 12px;
 }
-.mlm-stat[data-v-c63437a9] {
+.mlm-stat[data-v-486c13d4] {
   height: 100%;
 }
-.mlm-stat__value[data-v-c63437a9] {
+.mlm-stat__value[data-v-486c13d4] {
   font-size: 1.25rem;
   font-weight: 600;
 }
-.mlm-toolbar[data-v-c63437a9] {
+.mlm-toolbar[data-v-486c13d4] {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 12px;
   margin-bottom: 12px;
 }
-.mlm-toolbar__search[data-v-c63437a9] {
+.mlm-toolbar__search[data-v-486c13d4] {
   max-width: 360px;
 }
-.mlm-table[data-v-c63437a9] {
+.mlm-table[data-v-486c13d4] {
   background: transparent;
 }
-.mlm-row[data-v-c63437a9]:hover {
+.mlm-row[data-v-486c13d4]:hover {
   background: rgba(var(--v-theme-primary), 0.06);
 }
-.mlm-artist[data-v-c63437a9] {
+.mlm-artist[data-v-486c13d4] {
   font-weight: 600;
 }
-.mlm-mbid-cell[data-v-c63437a9] {
+.mlm-artist-link[data-v-486c13d4] {
+  font-weight: 600;
+  padding-left: 0;
+  text-transform: none;
+  justify-content: flex-start;
+}
+.mlm-mbid-cell[data-v-486c13d4] {
   word-break: break-all;
   max-width: 280px;
 }
-.mlm-row-actions[data-v-c63437a9] {
+.mlm-row-actions[data-v-486c13d4] {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 2px;
 }
-.mlm-empty[data-v-c63437a9] {
+.mlm-empty[data-v-486c13d4] {
   padding: 48px 16px;
   text-align: center;
 }

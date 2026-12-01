@@ -61,28 +61,37 @@ const filteredRecords = computed(() => {
 })
 
 /**
- * 把“艺人记录 + 别名条目”摊平成表格行：每个别名一行，
- * 规范名/MB ID/艺人级操作只在首位行展示，形成按艺人分组的效果。
+ * 表格一行 = 一位艺人：别名不在这里摊平展示，只显示数量，
+ * 点规范名进入详情弹窗才展开该艺人的全部别名。
  */
-const tableRows = computed(() => {
-  const rows = []
-  filteredRecords.value.forEach(record => {
-    const entries = aliasEntries(record)
-    if (!entries.length) {
-      rows.push({ record, entry: null, first: true, key: `${record.mb_artist_id}-empty` })
-      return
-    }
-    entries.forEach((entry, index) => {
-      rows.push({
-        record,
-        entry,
-        first: index === 0,
-        key: `${record.mb_artist_id}-${entry.value}-${index}`,
-      })
-    })
-  })
-  return rows
-})
+const tableRows = computed(() =>
+  filteredRecords.value.map(record => ({
+    record,
+    count: aliasEntries(record).length,
+    key: `${record.mb_artist_id || record.artist}`,
+  })),
+)
+
+/* ------------------------------ 艺人详情 ------------------------------ */
+const detailOpen = ref(false)
+const detailArtist = ref('')
+
+/** 详情弹窗始终从最新 records 派生，编辑/删除后自动同步。 */
+const detailRecord = computed(
+  () =>
+    records.value.find(
+      item =>
+        (item.mb_artist_id && item.mb_artist_id === detailArtist.value) ||
+        item.artist === detailArtist.value,
+    ) || null,
+)
+
+const detailEntries = computed(() => (detailRecord.value ? aliasEntries(detailRecord.value) : []))
+
+function openDetail(record) {
+  detailArtist.value = record.mb_artist_id || record.artist
+  detailOpen.value = true
+}
 
 /** 表格单元格展示辅助：空值统一为破折号。 */
 function show(value) {
@@ -243,6 +252,7 @@ async function confirmDeleteArtist() {
       await props.api.post(`${base.value}/artist/delete`, { artist: record.artist }),
     )
     notify(result?.message || '已删除该艺人全部别名')
+    detailOpen.value = false
     await loadRecords(true)
     emit('action')
   } catch (error) {
@@ -375,76 +385,58 @@ onMounted(() => {
       <thead>
         <tr>
           <th>规范名</th>
+          <th>别名数</th>
           <th>MusicBrainz 艺人 ID</th>
-          <th>别名</th>
-          <th>语言</th>
-          <th>类型</th>
-          <th>首选</th>
-          <th>显示名</th>
+          <th>来源</th>
           <th>操作</th>
         </tr>
       </thead>
       <tbody>
         <tr v-for="row in tableRows" :key="row.key" class="mlm-row">
           <td>
-            <template v-if="row.first">
-              <div class="mlm-artist">{{ row.record.artist }}</div>
-              <VChip
-                v-if="row.record.sources?.length"
-                size="x-small"
-                variant="flat"
-                :color="sourceMeta(row.record.sources[0]).color"
-              >
-                {{ row.record.sources.map(item => sourceMeta(item).label).join(' / ') }}
-              </VChip>
-            </template>
-            <span v-else class="text-caption mlm-muted">〃</span>
+            <VBtn
+              variant="text"
+              color="primary"
+              class="mlm-artist-link"
+              append-icon="mdi-chevron-right"
+              @click="openDetail(row.record)"
+            >
+              {{ row.record.artist }}
+            </VBtn>
           </td>
-          <td class="text-caption mlm-mbid-cell">
-            <span v-if="row.first">{{ show(row.record.mb_artist_id) }}</span>
-            <span v-else class="mlm-muted">〃</span>
-          </td>
+          <td class="text-caption">{{ row.count }}</td>
+          <td class="text-caption mlm-mbid-cell">{{ show(row.record.mb_artist_id) }}</td>
           <td>
-            <VChip v-if="row.entry" variant="tonal" size="small">{{ row.entry.value }}</VChip>
-            <span v-else class="text-caption mlm-muted">暂无别名</span>
+            <VChip
+              v-if="row.record.sources?.length"
+              size="x-small"
+              variant="flat"
+              :color="sourceMeta(row.record.sources[0]).color"
+            >
+              {{ row.record.sources.map(item => sourceMeta(item).label).join(' / ') }}
+            </VChip>
+            <span v-else class="text-caption mlm-muted">—</span>
           </td>
-          <td class="text-caption">{{ show(row.entry?.locale) }}</td>
-          <td class="text-caption">{{ show(row.entry?.type) }}</td>
-          <td class="text-caption">{{ showPrimary(row.entry?.primary) }}</td>
-          <td class="text-caption">{{ show(row.entry?.display_name) }}</td>
           <td>
             <div class="mlm-row-actions">
               <VBtn
-                v-if="row.first"
                 size="small"
                 variant="text"
                 color="primary"
+                prepend-icon="mdi-eye-outline"
+                @click="openDetail(row.record)"
+              >
+                查看别名
+              </VBtn>
+              <VBtn
+                size="small"
+                variant="text"
                 prepend-icon="mdi-plus"
                 @click="openAdd(row.record)"
               >
                 新增别名
               </VBtn>
-              <template v-if="row.entry">
-                <VBtn
-                  size="small"
-                  variant="text"
-                  prepend-icon="mdi-pencil-outline"
-                  @click="openEdit(row.record, row.entry)"
-                >
-                  修改
-                </VBtn>
-                <VBtn
-                  size="small"
-                  variant="text"
-                  color="error"
-                  prepend-icon="mdi-delete-outline"
-                  @click="askDeleteAlias(row.record, row.entry)"
-                >
-                  删除
-                </VBtn>
-              </template>
               <VBtn
-                v-if="row.first"
                 size="small"
                 variant="text"
                 color="error"
@@ -458,6 +450,91 @@ onMounted(() => {
         </tr>
       </tbody>
     </VTable>
+
+    <!-- 艺人详情：别名放在弹窗里，不摊在列表上 -->
+    <VDialog v-model="detailOpen" max-width="760" scrollable>
+      <VCard>
+        <VCardTitle class="d-flex align-center">
+          <VIcon icon="mdi-account-music" color="primary" class="mr-2" />
+          <span>{{ detailRecord?.artist || detailArtist }}</span>
+          <VSpacer />
+          <VBtn icon="mdi-close" variant="text" aria-label="关闭" @click="detailOpen = false" />
+        </VCardTitle>
+        <VCardSubtitle class="mlm-mbid-cell">
+          MusicBrainz 艺人 ID：{{ show(detailRecord?.mb_artist_id) }}
+          <span class="ml-2">别名 {{ detailEntries.length }} 条</span>
+        </VCardSubtitle>
+        <VCardText>
+          <div v-if="!detailEntries.length" class="text-body-2 mlm-muted py-4">
+            该艺人暂无别名记录。
+          </div>
+          <VTable v-else density="comfortable" class="mlm-table">
+            <thead>
+              <tr>
+                <th>别名</th>
+                <th>语言</th>
+                <th>类型</th>
+                <th>首选</th>
+                <th>显示名</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(entry, index) in detailEntries" :key="`${entry.value}-${index}`">
+                <td>
+                  <VChip variant="tonal" size="small">{{ entry.value }}</VChip>
+                </td>
+                <td class="text-caption">{{ show(entry.locale) }}</td>
+                <td class="text-caption">{{ show(entry.type) }}</td>
+                <td class="text-caption">{{ showPrimary(entry.primary) }}</td>
+                <td class="text-caption">{{ show(entry.display_name) }}</td>
+                <td>
+                  <div class="mlm-row-actions">
+                    <VBtn
+                      size="small"
+                      variant="text"
+                      prepend-icon="mdi-pencil-outline"
+                      @click="openEdit(detailRecord, entry)"
+                    >
+                      修改
+                    </VBtn>
+                    <VBtn
+                      size="small"
+                      variant="text"
+                      color="error"
+                      prepend-icon="mdi-delete-outline"
+                      @click="askDeleteAlias(detailRecord, entry)"
+                    >
+                      删除
+                    </VBtn>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </VTable>
+        </VCardText>
+        <VCardActions>
+          <VBtn
+            v-if="detailRecord"
+            variant="text"
+            color="error"
+            prepend-icon="mdi-delete-forever-outline"
+            @click="askDeleteArtist(detailRecord)"
+          >
+            删除该艺人全部别名
+          </VBtn>
+          <VSpacer />
+          <VBtn
+            color="primary"
+            variant="tonal"
+            prepend-icon="mdi-plus"
+            @click="openAdd(detailRecord)"
+          >
+            新增别名
+          </VBtn>
+        </VCardActions>
+      </VCard>
+    </VDialog>
 
     <!-- 新增别名 -->
     <VDialog v-model="addOpen" max-width="540">
@@ -635,6 +712,13 @@ onMounted(() => {
 
 .mlm-artist {
   font-weight: 600;
+}
+
+.mlm-artist-link {
+  font-weight: 600;
+  padding-left: 0;
+  text-transform: none;
+  justify-content: flex-start;
 }
 
 .mlm-mbid-cell {
