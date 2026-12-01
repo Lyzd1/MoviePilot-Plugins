@@ -100,12 +100,13 @@ class MusicTagGuard(_PluginBase):
 
     plugin_name = "音乐整理优化"
     plugin_desc = (
-        "音乐整理走本地标签前加一道准入闸门：只校验封面与逐曲/专辑级元数据"
-        "（含多碟碟号），不再按艺人脚本拦截；不通过时先让宿主原生识别，再调用"
-        "已配置的 LLM 从 MusicBrainz 候选补齐身份；只改内存，不写源文件"
+        "音乐整理的无身份决策插件：默认先校验标签，不通过再在线识别与 AI；"
+        "开启在线优先后先做艺人名最小清洗、再在线识别，分数达标直接用，"
+        "仅低分/未命中/歧义才调用 LLM 在真实候选中判断，最后才回落完整标签；"
+        "只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.5.0"
+    plugin_version = "0.5.1"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -1861,14 +1862,14 @@ class MusicTagGuard(_PluginBase):
                         "class": "mb-2",
                         "style": "white-space: pre-line;",
                         "text": (
-                            "在「没有 MusicBrainz 身份、准备使用本地标签整理」时加一道准入闸门："
-                            "只校验封面、逐曲/专辑级元数据与多碟碟号；艺人只要求字段存在，"
-                            "不再按文字脚本拦截，也不为艺人合规查询 MusicBrainz；"
-                            "不通过时先让原生识别尝试，再调用 MP 已配置的 LLM "
-                            "从 MusicBrainz 候选补齐身份。\n"
+                            "音乐整理的「无 MusicBrainz 身份」决策插件。默认行为：先校验封面/元数据，"
+                            "不通过才交宿主在线识别，再 AI，最后回落标签。\n"
+                            "开启「在线优先」后：无身份时不再区分标签是否完整，先做艺人名最小清洗，"
+                            "再交宿主在线识别；分数达标直接用（不调 AI），仅低于阈值/未命中/歧义才交 AI，"
+                            "AI 仍失败才回落本地标签。单曲目录默认豁免。\n"
                             "• 只写入内存 meta/info，不修改、不移动、不删除任何音频文件。\n"
                             "• AI 超时/异常/校验不通过一律放行，执行原始 local_tags，不做任何修改。\n"
-                            "• dry_run 默认开启：只判定和记录，不改变整理结果。\n"
+                            "• 先开 dry_run 观察一轮再正式启用。\n"
                             "• move 模式下身份修正可能影响做种目录，请自行评估。"
                         ),
                     },
