@@ -106,7 +106,7 @@ class MusicTagGuard(_PluginBase):
         "只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.6.0"
+    plugin_version = "0.6.1"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -1343,6 +1343,10 @@ class MusicTagGuard(_PluginBase):
             if not rgid:
                 continue
             score = item.get("score")
+            try:
+                score_value = float(score) if score is not None else None
+            except (TypeError, ValueError):
+                score_value = None
             candidates.append(
                 ai_stage.Candidate(
                     rgid=rgid,
@@ -1350,6 +1354,7 @@ class MusicTagGuard(_PluginBase):
                     artist=item.get("artist"),
                     year=item.get("year"),
                     source=f"宿主候选(score={score})" if score is not None else "宿主候选",
+                    score=score_value,
                 )
             )
         return candidates

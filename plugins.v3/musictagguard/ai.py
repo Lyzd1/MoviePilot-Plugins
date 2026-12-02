@@ -86,6 +86,8 @@ class Candidate:
     track_count: Optional[int] = None
     duration: Optional[float] = None
     source: str = ""
+    #: 与目录的匹配分数（0-100）：宿主识别带回的 score，或本地按同口径计算
+    score: Optional[float] = None
     #: 候选艺人自带的别名（来自 MusicBrainz 搜索结果）
     aliases: List[str] = field(default_factory=list)
 
@@ -423,6 +425,59 @@ def artist_affiliated(
     return bool(_candidate_artist_keys(candidate, album, alias_provider) & file_keys)
 
 
+def score_candidate(
+    *,
+    candidate: Candidate,
+    directory_facts: Dict[str, Any],
+    album: Optional[AlbumDetail] = None,
+    alias_provider: Optional[Callable[[str], Sequence[str]]] = None,
+) -> float:
+    """给候选打分（0-100，与宿主同口径），用于「分数领先直接采用」。
+
+    基础 40 + 专辑名 25 + 艺人 15 + 时长 10 + 曲目数 5 + 年份 5。
+    """
+    score = 40.0
+    dir_album = str(directory_facts.get("album") or "")
+    title = (album.title if album is not None and album.title else candidate.title) or ""
+    if dir_album and title:
+        score += 25.0 * _title_similar(_to_simplified(title), _to_simplified(dir_album))
+
+    if artist_affiliated(
+        candidate=candidate,
+        album=album,
+        directory_facts=directory_facts,
+        alias_provider=alias_provider,
+    ):
+        score += 15.0
+
+    dir_duration = float(directory_facts.get("duration") or 0.0)
+    cand_duration = (_album_duration(album) if album is not None else None) or candidate.duration
+    if dir_duration and cand_duration:
+        ratio = abs(float(cand_duration) - dir_duration) / max(float(cand_duration), dir_duration)
+        if ratio <= 0.02:
+            score += 10.0
+        elif ratio <= 0.10:
+            score += 10.0 * (1.0 - (ratio - 0.02) / 0.08)
+
+    dir_count = directory_facts.get("track_count")
+    cand_count = (album.track_count if album is not None and album.track_count else None) or candidate.track_count
+    try:
+        if dir_count is not None and cand_count is not None:
+            diff = abs(int(cand_count) - int(dir_count))
+            score += 5.0 if diff == 0 else (2.0 if diff == 1 else 0.0)
+    except (TypeError, ValueError):
+        pass
+
+    dir_year = directory_facts.get("year")
+    cand_year = (album.year if album is not None and album.year else None) or candidate.year
+    try:
+        if dir_year is not None and cand_year is not None and int(dir_year) == int(cand_year):
+            score += 5.0
+    except (TypeError, ValueError):
+        pass
+    return round(min(score, 100.0), 1)
+
+
 def validate_candidate(
     *,
     candidate: Candidate,
@@ -534,47 +589,68 @@ def decide_ai(
             eliminated=eliminated,
         )
 
-    # 唯一候选且校验通过：直接采用，不再调用 LLM（省 token，也不会被超时拖死）
-    if len(valid) == 1:
-        only = valid[0]
-        only_album = _safe_fetch(fetch_album, only.rgid)
+    def _accept(item: Candidate, reason: str) -> AIStageResult:
+        """直接采用某候选（仍用专辑详情复核一次，失败则放弃）。"""
+        detail = _safe_fetch(fetch_album, item.rgid)
         decision = AIDecision(
             decision="apply",
-            release_group_id=only.rgid,
+            release_group_id=item.rgid,
             confidence=1.0,
-            reason="唯一候选，直接采用",
+            reason=reason,
         )
-        if only_album is None:
+        if detail is None:
             return AIStageResult(
                 True,
-                "唯一候选直接采用（无专辑详情，走 A 落地）",
+                f"{reason}（无专辑详情，走 A 落地）",
                 decision=decision,
-                candidate=only,
+                candidate=item,
                 eliminated=eliminated,
             )
         ok, reasons = validate_candidate(
-            candidate=only,
+            candidate=item,
             directory_facts=directory_facts,
-            album=only_album,
+            album=detail,
             alias_provider=alias_provider,
             track_match=track_match,
         )
         if not ok:
             return AIStageResult(
                 False,
-                "唯一候选详情校验不通过：" + "；".join(reasons),
+                f"{reason}，但详情复核不通过：" + "；".join(reasons),
                 decision=decision,
-                album=only_album,
-                candidate=only,
+                album=detail,
+                candidate=item,
                 eliminated=eliminated,
             )
         return AIStageResult(
             True,
-            "唯一候选直接采用",
+            reason,
             decision=decision,
-            album=only_album,
-            candidate=only,
+            album=detail,
+            candidate=item,
             eliminated=eliminated,
+        )
+
+    # 唯一候选且校验通过：直接采用，不再调用 LLM（省 token，也不会被超时拖死）
+    if len(valid) == 1:
+        return _accept(valid[0], "唯一候选，直接采用")
+
+    # 多候选：按分数排序，最高分明显领先时直接采用，只在分数接近（真歧义）时交 AI
+    ranked: List[tuple[float, Candidate]] = []
+    for item in valid:
+        score = item.score if item.score is not None else score_candidate(
+            candidate=item,
+            directory_facts=directory_facts,
+            alias_provider=alias_provider,
+        )
+        ranked.append((float(score), item))
+    ranked.sort(key=lambda pair: -pair[0])
+    top_score, top_item = ranked[0]
+    second_score = ranked[1][0]
+    if top_score >= 75.0 and (top_score - second_score) >= 20.0:
+        return _accept(
+            top_item,
+            f"分数领先直接采用（{top_score:g} vs {second_score:g}）",
         )
 
     prompt = build_prompt(

@@ -35,7 +35,7 @@ COVER_STEMS = {"cover", "folder", "front"}
 COVER_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 
 #: 判定规则版本。规则变化时递增，使旧的目录判定缓存立即失效。
-RULES_VERSION = "0.4.7"
+RULES_VERSION = "0.6.1"
 
 
 def _local_text_key(value: Any) -> str:
@@ -327,6 +327,49 @@ def _has_artist_fields(facts_list: Sequence[AudioFacts]) -> bool:
     return False
 
 
+#: 多艺人署名的常见分隔符（"&"、"/"、逗号、顿号、feat./ft. 等）
+_CREDIT_SPLIT_RE = re.compile(
+    r"\s*(?:&|＆|/|／|,|，|、|;|；|\+|\bfeat\.?|\bft\.?)\s*", re.IGNORECASE
+)
+
+#: 合辑署名：不参与"共同艺人"回落
+_COLLECTIVE_KEYS = {
+    "群星", "众艺人", "眾藝人", "various artists", "various", "va",
+}
+_COLLECTIVE_KEY_SET = {_local_text_key(name) for name in _COLLECTIVE_KEYS}
+
+
+def _credit_parts(value: str) -> List[str]:
+    """拆分多艺人署名串（``A & B`` / ``A, B`` / ``A feat. B``）。"""
+    return [part.strip() for part in _CREDIT_SPLIT_RE.split(value or "") if part.strip()]
+
+
+def _common_credit(facts_list: List[AudioFacts]) -> Optional[str]:
+    """所有曲目共有的唯一艺人（无则返回 None）。
+
+    用于多艺人专辑的专辑艺术家回落：每首都由同一位艺人参与时，他就是专辑艺术家。
+    """
+    sets: List[set] = []
+    display: Dict[str, str] = {}
+    for facts in facts_list:
+        names: set = set()
+        for raw in list(facts.artists or []):
+            for part in _credit_parts(raw):
+                key = _local_text_key(part)
+                if not key or key in _COLLECTIVE_KEY_SET:
+                    continue
+                names.add(key)
+                display.setdefault(key, part)
+        if names:
+            sets.append(names)
+    if len(sets) < 2:
+        return None
+    common = set.intersection(*sets)
+    if len(common) != 1:
+        return None
+    return display.get(next(iter(common)))
+
+
 def judge_directory(
     directory: str | os.PathLike[str],
     *,
@@ -389,7 +432,7 @@ def judge_directory(
     result.album = next((f.album for f in facts_list if f.album), None)
     result.album_artist = next((f.album_artist for f in facts_list if f.album_artist), None)
     if not result.album_artist:
-        # 与宿主 _album_artist() 一致的回落：整目录只有唯一曲目艺人时，用它充当专辑署名。
+        # 与宿主 _album_artist() 一致的回落 1：整目录只有唯一曲目艺人时，用它充当专辑署名。
         unique_artists: List[str] = []
         for facts in facts_list:
             for name in list(facts.artists or []):
@@ -398,6 +441,12 @@ def judge_directory(
                     unique_artists.append(text)
         if len(unique_artists) == 1:
             result.album_artist = unique_artists[0]
+    if not result.album_artist:
+        # 回落 2：多艺人专辑里，若每一首曲目都有同一位艺人参与（如每首都是
+        # 「薛之谦 & 某某」），以该共同艺人作为专辑艺术家，避免合作曲把署名拼散。
+        common = _common_credit(facts_list)
+        if common:
+            result.album_artist = common
     result.tag_year = next((f.year for f in facts_list if f.year), None)
 
     album_level_missing: List[str] = []
