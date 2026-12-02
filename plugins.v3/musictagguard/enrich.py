@@ -242,6 +242,65 @@ def cover_url_for(rgid: str, release_id: Optional[str] = None) -> List[str]:
     return urls
 
 
+def is_musicbrainz_source(source: Any) -> bool:
+    """判断 media_source 是否表示 MusicBrainz（兼容枚举、枚举 .value 与字符串）。"""
+    if source is None:
+        return False
+    if isinstance(source, str):
+        return source.strip().casefold() == "musicbrainz"
+    value = getattr(source, "value", None)
+    if isinstance(value, str) and value.strip().casefold() == "musicbrainz":
+        return True
+    name = getattr(source, "name", None)
+    if isinstance(name, str) and name.strip().casefold() == "musicbrainz":
+        return True
+    return str(source).strip().casefold() in {"musicbrainz", "mediasource.musicbrainz"}
+
+
+def musicbrainz_rgid(info: Any) -> Optional[str]:
+    """从 info 取可拼封面的 MusicBrainz release-group id；没有则返回 None。"""
+    rgid = _get(info, "musicbrainz_release_group_id")
+    if rgid is not None and str(rgid).strip():
+        return str(rgid).strip()
+    if is_musicbrainz_source(_get(info, "media_source")):
+        media_id = _get(info, "media_id")
+        if media_id is not None and str(media_id).strip():
+            return str(media_id).strip()
+    return None
+
+
+def cover_url_for_rgid(rgid: Any, base: Optional[str] = None) -> Optional[str]:
+    """纯字符串拼接 release-group front-500 地址；不发网络请求。"""
+    text = str(rgid or "").strip()
+    if not text:
+        return None
+    root = str(base or _CAA_ROOT).rstrip("/")
+    return f"{root}/release-group/{urllib.parse.quote(text)}/front-500"
+
+
+def fill_cover_url(info: Any, base: Optional[str] = None) -> Optional[str]:
+    """
+    若 info.cover_url 为空，按 MusicBrainz 身份补一个 CAA 封面 URL。
+
+    - 绝不覆盖已有非空值；无 rgid / 非 MB 来源不动；
+    - 纯字符串拼接，不发起网络请求、不探测、不下载；
+    - 返回写入的 URL；未写入返回 None。
+    """
+    if info is None:
+        return None
+    current = _get(info, "cover_url")
+    if current is not None and str(current).strip():
+        return None
+    url = cover_url_for_rgid(musicbrainz_rgid(info), base)
+    if not url:
+        return None
+    try:
+        setattr(info, "cover_url", url)
+    except Exception:
+        return None
+    return url
+
+
 def _disc_map(album: Any, gate_files: Sequence[Any]) -> Dict[str, int]:
     """按曲序为缺碟号的文件匹配 disc_number（碟号唯一时才采用）。"""
     tracks = list(_get(album, "tracks") or [])

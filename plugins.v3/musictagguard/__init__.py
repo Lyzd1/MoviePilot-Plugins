@@ -130,7 +130,7 @@ class MusicTagGuard(_PluginBase):
         "只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.7.0"
+    plugin_version = "0.7.1"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -1074,7 +1074,24 @@ class MusicTagGuard(_PluginBase):
                 f"【音乐整理优化】收口重放 AI 落地字段失败，保留宿主结果"
                 f"（{error.__class__.__name__}）：{error}"
             )
+        # 宿主用 info.cover_url 作为整理记录的封面；AI 只写了 MB 身份，
+        # 这里补一个纯拼接的 CAA 地址，避免记录有身份却显示默认音符图标。
+        try:
+            if info is not None:
+                enrich_stage.fill_cover_url(info, self._music_cover_base())
+        except Exception as error:
+            logger.debug(f"【音乐整理优化】补写封面地址失败，保留原值：{error}")
         return meta, info
+
+    @staticmethod
+    def _music_cover_base() -> Optional[str]:
+        """取音乐封面代理地址；未配置或读取失败时返回 None（由拼接方回落默认）。"""
+        try:
+            from app.runtime.settings import get_runtime_setting  # type: ignore
+
+            return str(get_runtime_setting("MUSIC_COVER_PROXY") or "").strip() or None
+        except Exception:
+            return None
 
     # ------------------------------------------------------------------ #
     # 目录判定

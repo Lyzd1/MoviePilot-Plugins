@@ -864,6 +864,104 @@ class EnrichMappingTest(unittest.TestCase):
         )
 
 
+class CoverFillTest(unittest.TestCase):
+    """收口补封面纯逻辑：只补空值、只按 MB 身份、纯拼接。"""
+
+    def test_fills_empty_cover_from_release_group_id(self):
+        info = SimpleNamespace(
+            cover_url=None,
+            musicbrainz_release_group_id="rg-1",
+            media_source="vb",
+            media_id="other",
+        )
+        url = enrich_mod.fill_cover_url(info)
+        self.assertEqual(url, "https://coverartarchive.org/release-group/rg-1/front-500")
+        self.assertEqual(info.cover_url, url)
+
+    def test_blank_cover_is_treated_as_empty(self):
+        info = SimpleNamespace(
+            cover_url="   ",
+            musicbrainz_release_group_id="rg-2",
+            media_source=None,
+            media_id=None,
+        )
+        self.assertEqual(
+            enrich_mod.fill_cover_url(info),
+            "https://coverartarchive.org/release-group/rg-2/front-500",
+        )
+
+    def test_existing_cover_is_never_overwritten(self):
+        info = SimpleNamespace(
+            cover_url="https://douban/cover.jpg",
+            musicbrainz_release_group_id="rg-1",
+            media_source="musicbrainz",
+            media_id="rg-1",
+        )
+        self.assertIsNone(enrich_mod.fill_cover_url(info))
+        self.assertEqual(info.cover_url, "https://douban/cover.jpg")
+
+    def test_no_identity_leaves_cover_untouched(self):
+        info = SimpleNamespace(
+            cover_url=None,
+            musicbrainz_release_group_id=None,
+            media_source=None,
+            media_id=None,
+        )
+        self.assertIsNone(enrich_mod.fill_cover_url(info))
+        self.assertIsNone(info.cover_url)
+
+    def test_media_id_used_when_source_is_musicbrainz_string(self):
+        info = SimpleNamespace(
+            cover_url=None,
+            musicbrainz_release_group_id=None,
+            media_source="musicbrainz",
+            media_id="rg-str",
+        )
+        self.assertEqual(
+            enrich_mod.fill_cover_url(info),
+            "https://coverartarchive.org/release-group/rg-str/front-500",
+        )
+
+    def test_media_id_used_when_source_is_musicbrainz_enum(self):
+        class FakeMediaSource:
+            value = "musicbrainz"
+            name = "MusicBrainz"
+
+            def __str__(self):
+                return "MediaSource.MusicBrainz"
+
+        info = SimpleNamespace(
+            cover_url=None,
+            musicbrainz_release_group_id=None,
+            media_source=FakeMediaSource(),
+            media_id="rg-enum",
+        )
+        self.assertEqual(
+            enrich_mod.fill_cover_url(info),
+            "https://coverartarchive.org/release-group/rg-enum/front-500",
+        )
+
+    def test_media_id_ignored_for_non_musicbrainz_source(self):
+        info = SimpleNamespace(
+            cover_url=None,
+            musicbrainz_release_group_id=None,
+            media_source="doubanmusic",
+            media_id="12345",
+        )
+        self.assertIsNone(enrich_mod.fill_cover_url(info))
+        self.assertIsNone(info.cover_url)
+
+    def test_proxy_base_is_respected(self):
+        info = SimpleNamespace(
+            cover_url=None,
+            musicbrainz_release_group_id="rg-3",
+            media_source=None,
+            media_id=None,
+        )
+        url = enrich_mod.fill_cover_url(info, "http://proxy.local/covers/")
+        self.assertEqual(url, "http://proxy.local/covers/release-group/rg-3/front-500")
+
+
 class MultiDiscGateTest(unittest.TestCase):
     def _judge(self, directory, facts_by_name):
         return gate_mod.judge_directory(
