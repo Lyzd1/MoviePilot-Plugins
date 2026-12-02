@@ -131,7 +131,7 @@ class MusicTagGuard(_PluginBase):
         "只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.7.3"
+    plugin_version = "0.7.4"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -988,13 +988,15 @@ class MusicTagGuard(_PluginBase):
                 except Exception:
                     pass
             target = landing.updates.get("media_id") or landing.updates.get("album") or ""
-            adopt = (landing.reason or "").strip()
-            auto = adopt.startswith("唯一候选") or adopt.startswith("分数领先")
-            action = "直采" if auto else "AI成功"
-            how = "候选直采" if auto else "AI 选中"
-            detail = f"{landing.path} 路径；置信度 {landing.confidence:.2f}；目标 {target}"
-            if adopt:
-                detail += f"；{adopt}"
+            adopt = (getattr(landing, "adopt_reason", "") or "").strip()
+            action, how = self._adopt_kind(adopt)
+            # 落地文案（如「写入 MusicBrainz 身份并对齐曲目」）恒非空，
+            # 采用来源（唯一候选/分数领先/LLM）必须单独拼接，不能靠 or 兜底。
+            source = f"；{adopt}" if adopt else ""
+            detail = (
+                f"{landing.path} 路径；置信度 {landing.confidence:.2f}；目标 {target}"
+                f"{source}；{landing.reason}"
+            )
             self._record(pending["directory"], action, detail)
             self._log_dir_once(
                 pending["directory"],
@@ -1023,6 +1025,11 @@ class MusicTagGuard(_PluginBase):
             if pending is not None:
                 return pending["local_ctx"]
             return result
+
+    @staticmethod
+    def _adopt_kind(adopt_reason: str) -> tuple:
+        """按采用来源区分展示：唯一候选/分数领先=直采，其余=AI 选中。"""
+        return ai_stage.adopt_kind(adopt_reason)
 
     @staticmethod
     def _music_info_from_meta(owner: Any, meta: Any) -> Any:
@@ -1318,8 +1325,7 @@ class MusicTagGuard(_PluginBase):
         if not landing.applied:
             return None, landing.reason
         # 记录采用来源（唯一候选直采 / 分数领先直采 / LLM 选中），供展示区分，不参与落地
-        if not landing.reason:
-            landing.reason = stage.reason or ""
+        landing.adopt_reason = stage.reason or ""
         return landing, ""
 
     @staticmethod
@@ -2004,6 +2010,7 @@ class MusicTagGuard(_PluginBase):
             "block_count": 0,
             "online_first_count": 0,
             "online_first_dry_count": 0,
+            "auto_pick_count": 0,
             "ai_success": 0,
             "ai_failed": 0,
             "fingerprint_state": "unknown",

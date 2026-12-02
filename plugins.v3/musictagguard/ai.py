@@ -169,6 +169,8 @@ class Landing:
     target: Dict[str, Any] = field(default_factory=dict)
     #: AI 给出的判定依据（应说明命中的别名证据）
     evidence: str = ""
+    #: 采用来源（唯一候选直采 / 分数领先直采 / LLM 选中），仅用于展示区分
+    adopt_reason: str = ""
 
 
 # --------------------------------------------------------------------------- #
@@ -801,6 +803,16 @@ def match_album_track(album: AlbumDetail, file_facts: Dict[str, Any]) -> Optiona
     return best
 
 
+def adopt_kind(adopt_reason: str) -> tuple:
+    """按采用来源区分展示：唯一候选 / 分数领先 = 直采，其余 = AI 选中。
+
+    :return: (记录动作, 展示用词)，如 ("直采", "候选直采")
+    """
+    text = (adopt_reason or "").strip()
+    auto = text.startswith("唯一候选") or text.startswith("分数领先")
+    return ("直采", "候选直采") if auto else ("AI成功", "AI 选中")
+
+
 def build_landing(
     *,
     decision: AIDecision,
@@ -833,7 +845,7 @@ def build_landing(
         return Landing(
             path="A",
             applied=True,
-            reason="AI 仅修正专辑级字段",
+            reason="仅修正专辑级字段",
             updates=updates,
             confidence=decision.confidence,
             target=target,
@@ -876,7 +888,7 @@ def build_landing(
     return Landing(
         path="C",
         applied=True,
-        reason="AI 写入 MusicBrainz 身份" + ("并对齐曲目" if matched else "（未对齐到具体曲目）"),
+        reason="写入 MusicBrainz 身份" + ("并对齐曲目" if matched else "（未对齐到具体曲目）"),
         updates=updates,
         track_matched=matched is not None,
         confidence=decision.confidence,

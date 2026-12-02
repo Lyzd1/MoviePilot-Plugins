@@ -493,6 +493,41 @@ class AITest(unittest.TestCase):
         self.assertTrue(result.ok, result.reason)
         self.assertEqual(len(calls), 1)
 
+    def test_unique_candidate_reason_maps_to_direct_pick(self):
+        result = ai_stage.decide_ai(
+            directory="/x",
+            directory_facts=self.facts(),
+            candidates=self.candidates()[:1],
+            ask_llm=lambda prompt, timeout: "{}",
+            fetch_album=lambda rgid: self.album(),
+        )
+        self.assertTrue(result.ok, result.reason)
+        self.assertEqual(ai_stage.adopt_kind(result.reason), ("直采", "候选直采"))
+
+    def test_leading_candidate_reason_maps_to_direct_pick(self):
+        strong = ai_stage.Candidate(
+            rgid="rg-1", title="Album", artist="Adele", year=2023,
+            track_count=2, duration=400.0,
+        )
+        weak = ai_stage.Candidate(
+            rgid="rg-2", title="Unrelated", artist="Adele", year=2010,
+            track_count=2, duration=400.0,
+        )
+        result = ai_stage.decide_ai(
+            directory="/x",
+            directory_facts=self.facts(),
+            candidates=[weak, strong],
+            ask_llm=lambda prompt, timeout: "{}",
+            fetch_album=lambda rgid: self.album(),
+        )
+        self.assertTrue(result.ok, result.reason)
+        self.assertEqual(ai_stage.adopt_kind(result.reason), ("直采", "候选直采"))
+
+    def test_llm_reason_maps_to_ai_pick(self):
+        result = self.decide(lambda prompt, timeout: self.reply("apply", rgid="rg-1"))
+        self.assertTrue(result.ok, result.reason)
+        self.assertEqual(ai_stage.adopt_kind(result.reason), ("AI成功", "AI 选中"))
+
     def test_no_detail_keeps_album_fields_for_landing(self):
         result = ai_stage.decide_ai(
             directory="/x",
@@ -705,6 +740,39 @@ class AITest(unittest.TestCase):
         self.assertFalse(stage.ok)
         # 失败时调用方不会调用 build_landing/apply_updates
         self.assertEqual((meta.artist, meta.album_artist), before)
+
+
+class AdoptKindTest(unittest.TestCase):
+    def test_unique_candidate_reason_is_direct_pick(self):
+        self.assertEqual(
+            ai_stage.adopt_kind("唯一候选，直接采用"), ("直采", "候选直采")
+        )
+
+    def test_leading_score_reason_is_direct_pick(self):
+        self.assertEqual(
+            ai_stage.adopt_kind("分数领先直接采用（100 vs 70）"),
+            ("直采", "候选直采"),
+        )
+
+    def test_llm_reason_is_ai_pick(self):
+        self.assertEqual(
+            ai_stage.adopt_kind("AI 采纳 b3b8..."), ("AI成功", "AI 选中")
+        )
+
+    def test_empty_reason_falls_back_to_ai_pick(self):
+        self.assertEqual(ai_stage.adopt_kind(""), ("AI成功", "AI 选中"))
+        self.assertEqual(ai_stage.adopt_kind("   "), ("AI成功", "AI 选中"))
+
+    def test_landing_adopt_reason_defaults_empty(self):
+        landing = ai_stage.Landing()
+        self.assertEqual(landing.adopt_reason, "")
+        # 新增字段不得改变既有默认值
+        self.assertEqual(landing.path, "")
+        self.assertFalse(landing.applied)
+        self.assertEqual(landing.reason, "")
+        self.assertEqual(landing.confidence, 0.0)
+        self.assertEqual(landing.updates, {})
+        self.assertEqual(landing.evidence, "")
 
 
 class AIInfoLandingTest(unittest.TestCase):
