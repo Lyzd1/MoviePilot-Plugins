@@ -131,7 +131,7 @@ class MusicTagGuard(_PluginBase):
         "只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.7.2"
+    plugin_version = "0.7.3"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -710,11 +710,6 @@ class MusicTagGuard(_PluginBase):
                     )
                     self._conclude_dir(online_directory, "在线优先(dry-run)，仅记录")
                     return local_ctx
-                self._record(
-                    online_directory,
-                    "在线优先",
-                    "无身份：跳过 local_tags，交宿主在线识别",
-                )
                 self._remember_pending(
                     file_item, file_path, online_directory, online_gate, local_ctx, file_meta
                 )
@@ -993,20 +988,23 @@ class MusicTagGuard(_PluginBase):
                 except Exception:
                     pass
             target = landing.updates.get("media_id") or landing.updates.get("album") or ""
-            self._record(
-                pending["directory"],
-                "AI成功",
-                f"{landing.path} 路径；置信度 {landing.confidence:.2f}；目标 {target}",
-            )
+            adopt = (landing.reason or "").strip()
+            auto = adopt.startswith("唯一候选") or adopt.startswith("分数领先")
+            action = "直采" if auto else "AI成功"
+            how = "候选直采" if auto else "AI 选中"
+            detail = f"{landing.path} 路径；置信度 {landing.confidence:.2f}；目标 {target}"
+            if adopt:
+                detail += f"；{adopt}"
+            self._record(pending["directory"], action, detail)
             self._log_dir_once(
                 pending["directory"],
                 "ai_ok",
-                f"【音乐整理优化】AI 筛选：选中 {target}（{landing.path}，"
+                f"【音乐整理优化】{how}：{target}（{landing.path}，"
                 f"置信度 {landing.confidence:.2f}）",
             )
             self._conclude_dir(
                 pending["directory"],
-                f"AI 修正（{landing.path}，置信度 {landing.confidence:.2f}，"
+                f"{how}（{landing.path}，置信度 {landing.confidence:.2f}，"
                 f"目标 {target}）",
             )
             if landing.evidence:
@@ -1319,6 +1317,9 @@ class MusicTagGuard(_PluginBase):
         )
         if not landing.applied:
             return None, landing.reason
+        # 记录采用来源（唯一候选直采 / 分数领先直采 / LLM 选中），供展示区分，不参与落地
+        if not landing.reason:
+            landing.reason = stage.reason or ""
         return landing, ""
 
     @staticmethod
@@ -1915,6 +1916,8 @@ class MusicTagGuard(_PluginBase):
                 self._state["pass_count"] = int(self._state.get("pass_count", 0)) + 1
             elif action == "拦截":
                 self._state["block_count"] = int(self._state.get("block_count", 0)) + 1
+            elif action == "直采":
+                self._state["auto_pick_count"] = int(self._state.get("auto_pick_count", 0)) + 1
             elif action == "AI成功":
                 self._state["ai_success"] = int(self._state.get("ai_success", 0)) + 1
             elif action == "AI失败":
@@ -2202,9 +2205,8 @@ class MusicTagGuard(_PluginBase):
         stats = [
             ("放行", state.get("pass_count", 0)),
             ("拦截", state.get("block_count", 0)),
-            ("在线优先", state.get("online_first_count", 0)),
-            ("在线优先(dry)", state.get("online_first_dry_count", 0)),
-            ("AI 成功", state.get("ai_success", 0)),
+            ("直采", state.get("auto_pick_count", 0)),
+            ("AI 选中", state.get("ai_success", 0)),
             ("AI 失败", state.get("ai_failed", 0)),
         ]
         stat_row = {

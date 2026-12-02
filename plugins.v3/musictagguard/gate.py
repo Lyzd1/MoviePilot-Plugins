@@ -35,7 +35,7 @@ COVER_STEMS = {"cover", "folder", "front"}
 COVER_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 
 #: 判定规则版本。规则变化时递增，使旧的目录判定缓存立即失效。
-RULES_VERSION = "0.7.2"
+RULES_VERSION = "0.7.3"
 
 
 def _local_text_key(value: Any) -> str:
