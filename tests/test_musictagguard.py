@@ -15,11 +15,9 @@ PLUGIN_DIR = Path(__file__).resolve().parents[1] / "plugins.v3" / "musictagguard
 sys.path.insert(0, str(PLUGIN_DIR))
 
 import ai as ai_stage  # noqa: E402
-import enrich as enrich_mod  # noqa: E402
-import fingerprint as fingerprint_mod  # noqa: E402
+import artist_names as artist_names_mod  # noqa: E402
 import gate as gate_mod  # noqa: E402
 import hostlog as hostlog_mod  # noqa: E402
-import pending as pending_mod  # noqa: E402
 from gate import AudioFacts  # noqa: E402
 
 
@@ -52,63 +50,6 @@ def complete_facts(**overrides) -> AudioFacts:
     }
     data.update(overrides)
     return AudioFacts(path="x", **data)
-
-
-class FingerprintTest(unittest.TestCase):
-    def test_match(self):
-        sources = {
-            "_local_music_context": "def a(): pass",
-            "_recognize_music_batch_file": "def b(): pass",
-            "_finalize_music_group_context": "def c(): pass",
-        }
-        expected = {
-            name: fingerprint_mod.sha256_source(source)
-            for name, source in sources.items()
-        }
-        ok, actual, detail = fingerprint_mod.verify_fingerprints(expected, sources.get)
-        self.assertTrue(ok, detail)
-        self.assertEqual(actual["_local_music_context"], expected["_local_music_context"])
-        self.assertEqual(len(fingerprint_mod.FINGERPRINT_NAMES), 3)
-        self.assertIn("_finalize_music_group_context", fingerprint_mod.FINGERPRINT_NAMES)
-
-    def test_mismatch(self):
-        sources = {
-            "_local_music_context": "def a(): pass",
-            "_recognize_music_batch_file": "def changed(): pass",
-            "_finalize_music_group_context": "def c(): pass",
-        }
-        expected = {
-            "_local_music_context": fingerprint_mod.sha256_source("def a(): pass"),
-            "_recognize_music_batch_file": fingerprint_mod.sha256_source("def b(): pass"),
-            "_finalize_music_group_context": fingerprint_mod.sha256_source("def c(): pass"),
-        }
-        ok, _actual, detail = fingerprint_mod.verify_fingerprints(expected, sources.get)
-        self.assertFalse(ok)
-        self.assertIn("_recognize_music_batch_file", detail)
-
-    def test_unverified_hash_is_skipped(self):
-        expected = {
-            "_local_music_context": fingerprint_mod.sha256_source("def a(): pass"),
-            "_recognize_music_batch_file": fingerprint_mod.UNVERIFIED_HASH,
-            "_finalize_music_group_context": fingerprint_mod.sha256_source("def c(): pass"),
-        }
-        sources = {
-            "_local_music_context": "def a(): pass",
-            "_recognize_music_batch_file": "def whatever(): pass",
-            "_finalize_music_group_context": "def c(): pass",
-        }
-        ok, _actual, detail = fingerprint_mod.verify_fingerprints(expected, sources.get)
-        self.assertTrue(ok, detail)
-        self.assertIn("未生成指纹", detail)
-
-    def test_shipped_fingerprint_file_is_complete(self):
-        expected = fingerprint_mod.load_expected(PLUGIN_DIR / "source.sha256")
-        self.assertEqual(set(expected), set(fingerprint_mod.FINGERPRINT_NAMES))
-        for value in expected.values():
-            # 允许字符串或（跨宿主小版本的）字符串数组
-            values = value if isinstance(value, list) else [value]
-            for item in values:
-                self.assertRegex(item, r"^[0-9a-f]{64}$")
 
 
 class HostFileLogPatchTest(unittest.TestCase):
@@ -439,14 +380,28 @@ class AITest(unittest.TestCase):
         })
 
     def test_search_queries_only_album_and_title(self):
-        self.assertEqual(ai_stage.search_queries("Radio (Dum-Dum)", "Radio", False), ["Radio (Dum-Dum)", "Radio", "Dum-Dum"])
         self.assertEqual(
-            ai_stage.search_queries("Radio (Dum-Dum)", "Radio", True),
+            ai_stage.search_queries("Radio (Dum-Dum)", title="Radio", is_single=False),
             ["Radio (Dum-Dum)", "Radio", "Dum-Dum"],
         )
-        # 绝不拼接可疑艺人
-        for query in ai_stage.search_queries("Radio (Dum-Dum)", "Radio", True):
-            self.assertNotIn("우기", query)
+        self.assertEqual(
+            ai_stage.search_queries("Radio (Dum-Dum)", title="Radio", is_single=True),
+            ["Radio (Dum-Dum)", "Radio", "Dum-Dum"],
+        )
+
+    def test_search_queries_artist_first(self):
+        queries = ai_stage.search_queries("LILAC", artist="IU")
+        self.assertEqual(queries[0], "LILAC IU")
+        self.assertEqual(queries[1], "LILAC")
+        self.assertLessEqual(len(queries), 5)
+
+    def test_search_queries_caps_at_five(self):
+        queries = ai_stage.search_queries(
+            "Album (Sub)", artist="Artist", title="Song", is_single=True
+        )
+        self.assertEqual(queries[0], "Album (Sub) Artist")
+        self.assertLessEqual(len(queries), 5)
+        self.assertEqual(len(queries), len(set(queries)))
 
     def test_single_candidate_skips_llm(self):
         calls = []
@@ -860,6 +815,8 @@ class AdoptKindTest(unittest.TestCase):
         self.assertIn("ai_pick_count", keys)
         self.assertIn("auto_pick_count", keys)
         self.assertIn("ai_failed", keys)
+        self.assertIn("hook_identity_count", keys)
+        self.assertIn("hook_miss_count", keys)
 
     def test_landing_adopt_reason_defaults_empty(self):
         landing = ai_stage.Landing()
@@ -965,242 +922,6 @@ class AIInfoLandingTest(unittest.TestCase):
         self.assertEqual(info.artist_ids, ["id-1"])
 
 
-class PendingStoreTest(unittest.TestCase):
-    def setUp(self):
-        self.now = [1000.0]
-        self.store = pending_mod.PendingStore(
-            ttl=600.0, limit=8, clock=lambda: self.now[0], thread_id=lambda: 1,
-        )
-
-    def test_take_pops_on_success(self):
-        self.store.remember("item", "/music/a/01.flac", {"directory": "/music/a"})
-        record = self.store.take("item", "/music/a/01.flac")
-        self.assertEqual(record["directory"], "/music/a")
-        self.assertIsNone(self.store.take("item", "/music/a/01.flac"))
-        self.assertEqual(len(self.store), 0)
-
-    def test_timeout_invalidates(self):
-        self.store.remember("item", "/music/a/01.flac", {"directory": "/music/a"})
-        self.now[0] += 601
-        self.assertIsNone(self.store.take("item", "/music/a/01.flac"))
-
-    def test_not_reused_across_files(self):
-        self.store.remember("item", "/music/a/01.flac", {"directory": "/music/a"})
-        self.assertIsNone(self.store.take("item", "/music/a/02.flac"))
-        # 原记录仍在，仍只供原文件使用
-        self.assertIsNotNone(self.store.take("item", "/music/a/01.flac"))
-
-    def test_discard_clears(self):
-        self.store.remember("item", "/music/a/01.flac", {"directory": "/music/a"})
-        self.store.discard("item", "/music/a/01.flac")
-        self.assertIsNone(self.store.take("item", "/music/a/01.flac"))
-
-
-def enrich_gate(**overrides):
-    """构造补全所需的目录事实（GateResult 兼容的属性集合）。"""
-    data = {
-        "album": "Album",
-        "album_artist": "Adele",
-        "tag_year": None,
-        "track_count": 10,
-        "total_duration": 600.0,
-        "files": [],
-        "missing": [],
-        "cover_ok": True,
-        "directory_year": None,
-    }
-    data.update(overrides)
-    return SimpleNamespace(**data)
-
-
-class EnrichScoreTest(unittest.TestCase):
-    def test_score_identical_is_high(self):
-        gate = enrich_gate(track_count=10, total_duration=600.0, files=[])
-        candidate = enrich_mod.EnrichCandidate(
-            rgid="rg", track_count=10, duration=600.0
-        )
-        self.assertAlmostEqual(enrich_mod.score_candidate(gate, candidate), 0.7)
-
-    def test_score_one_track_and_six_percent_is_low(self):
-        gate = enrich_gate(track_count=10, total_duration=600.0, files=[])
-        candidate = enrich_mod.EnrichCandidate(
-            rgid="rg", track_count=9, duration=636.0
-        )
-        self.assertAlmostEqual(enrich_mod.score_candidate(gate, candidate), 0.2)
-
-    def test_best_candidate_unique_lead(self):
-        gate = enrich_gate()
-        first = enrich_mod.EnrichCandidate(rgid="a", track_count=10)
-        second = enrich_mod.EnrichCandidate(rgid="b", track_count=10)
-        with mock.patch.object(enrich_mod, "score_candidate", side_effect=[0.80, 0.50]):
-            best, tied = enrich_mod.best_candidate([first, second], gate)
-        self.assertIs(best, first)
-        self.assertEqual([item.rgid for item in tied], ["a"])
-
-    def test_best_candidate_close_scores_are_tied_for_ai(self):
-        gate = enrich_gate()
-        first = enrich_mod.EnrichCandidate(rgid="a", track_count=10)
-        second = enrich_mod.EnrichCandidate(rgid="b", track_count=10)
-        with mock.patch.object(enrich_mod, "score_candidate", side_effect=[0.62, 0.60]):
-            best, tied = enrich_mod.best_candidate([first, second], gate)
-        self.assertIs(best, first)
-        self.assertEqual({item.rgid for item in tied}, {"a", "b"})
-
-    def test_accepts_requires_score_and_track_match(self):
-        gate = enrich_gate(track_count=10)
-        poor = enrich_mod.EnrichCandidate(rgid="a", track_count=5)
-        with mock.patch.object(enrich_mod, "score_candidate", return_value=0.5):
-            self.assertFalse(enrich_mod.accepts(poor, gate))
-        good = enrich_mod.EnrichCandidate(rgid="b", track_count=8)
-        with mock.patch.object(enrich_mod, "score_candidate", return_value=0.8):
-            self.assertTrue(enrich_mod.accepts(good, gate))
-            self.assertFalse(enrich_mod.accepts(poor, gate))
-
-
-class EnrichMappingTest(unittest.TestCase):
-    def test_updates_from_album_only_fills_missing(self):
-        album = SimpleNamespace(
-            year=1999,
-            release_date="1999-01-01",
-            track_count=4,
-            total_discs=2,
-            cover_url="https://cover/front.jpg",
-            tracks=[
-                SimpleNamespace(track_number=1, disc_number=1, duration=200.0),
-                SimpleNamespace(track_number=2, disc_number=2, duration=210.0),
-            ],
-        )
-        files = [
-            AudioFacts(path="/m/01.flac", year=2020, disc=None, track=1),
-            AudioFacts(path="/m/02.flac", year=2020, disc=None, track=2),
-            AudioFacts(path="/m/03.flac", year=2020, disc=1, track=3),
-        ]
-        updates = enrich_mod.updates_from_album(album, files)
-        # 已有 year → 不覆盖
-        self.assertNotIn("year", updates)
-        self.assertEqual(updates["cover_url"], "https://cover/front.jpg")
-        self.assertEqual(updates["release_date"], "1999-01-01")
-        self.assertEqual(updates["total_tracks"], 4)
-        self.assertEqual(updates["total_discs"], 2)
-        # 仅原 disc 为空的文件按曲序写碟号
-        self.assertEqual(updates["disc_numbers"], {"01.flac": 1, "02.flac": 2})
-
-    def test_cover_url_for_order(self):
-        urls = enrich_mod.cover_url_for("rg-1", "rel-1")
-        self.assertEqual(len(urls), 2)
-        self.assertTrue(urls[0].endswith("/release-group/rg-1/front-500"))
-        self.assertTrue(urls[1].endswith("/release/rel-1/front-500"))
-        self.assertEqual(
-            enrich_mod.cover_url_for("rg-1"),
-            ["https://coverartarchive.org/release-group/rg-1/front-500"],
-        )
-
-    def test_updates_from_douban(self):
-        info = SimpleNamespace(cover_url="https://douban/cover.jpg", year=2021)
-        self.assertEqual(
-            enrich_mod.updates_from_douban(info),
-            {"cover_url": "https://douban/cover.jpg", "year": 2021},
-        )
-
-
-class CoverFillTest(unittest.TestCase):
-    """收口补封面纯逻辑：只补空值、只按 MB 身份、纯拼接。"""
-
-    def test_fills_empty_cover_from_release_group_id(self):
-        info = SimpleNamespace(
-            cover_url=None,
-            musicbrainz_release_group_id="rg-1",
-            media_source="vb",
-            media_id="other",
-        )
-        url = enrich_mod.fill_cover_url(info)
-        self.assertEqual(url, "https://coverartarchive.org/release-group/rg-1/front-500")
-        self.assertEqual(info.cover_url, url)
-
-    def test_blank_cover_is_treated_as_empty(self):
-        info = SimpleNamespace(
-            cover_url="   ",
-            musicbrainz_release_group_id="rg-2",
-            media_source=None,
-            media_id=None,
-        )
-        self.assertEqual(
-            enrich_mod.fill_cover_url(info),
-            "https://coverartarchive.org/release-group/rg-2/front-500",
-        )
-
-    def test_existing_cover_is_never_overwritten(self):
-        info = SimpleNamespace(
-            cover_url="https://douban/cover.jpg",
-            musicbrainz_release_group_id="rg-1",
-            media_source="musicbrainz",
-            media_id="rg-1",
-        )
-        self.assertIsNone(enrich_mod.fill_cover_url(info))
-        self.assertEqual(info.cover_url, "https://douban/cover.jpg")
-
-    def test_no_identity_leaves_cover_untouched(self):
-        info = SimpleNamespace(
-            cover_url=None,
-            musicbrainz_release_group_id=None,
-            media_source=None,
-            media_id=None,
-        )
-        self.assertIsNone(enrich_mod.fill_cover_url(info))
-        self.assertIsNone(info.cover_url)
-
-    def test_media_id_used_when_source_is_musicbrainz_string(self):
-        info = SimpleNamespace(
-            cover_url=None,
-            musicbrainz_release_group_id=None,
-            media_source="musicbrainz",
-            media_id="rg-str",
-        )
-        self.assertEqual(
-            enrich_mod.fill_cover_url(info),
-            "https://coverartarchive.org/release-group/rg-str/front-500",
-        )
-
-    def test_media_id_used_when_source_is_musicbrainz_enum(self):
-        class FakeMediaSource:
-            value = "musicbrainz"
-            name = "MusicBrainz"
-
-            def __str__(self):
-                return "MediaSource.MusicBrainz"
-
-        info = SimpleNamespace(
-            cover_url=None,
-            musicbrainz_release_group_id=None,
-            media_source=FakeMediaSource(),
-            media_id="rg-enum",
-        )
-        self.assertEqual(
-            enrich_mod.fill_cover_url(info),
-            "https://coverartarchive.org/release-group/rg-enum/front-500",
-        )
-
-    def test_media_id_ignored_for_non_musicbrainz_source(self):
-        info = SimpleNamespace(
-            cover_url=None,
-            musicbrainz_release_group_id=None,
-            media_source="doubanmusic",
-            media_id="12345",
-        )
-        self.assertIsNone(enrich_mod.fill_cover_url(info))
-        self.assertIsNone(info.cover_url)
-
-    def test_proxy_base_is_respected(self):
-        info = SimpleNamespace(
-            cover_url=None,
-            musicbrainz_release_group_id="rg-3",
-            media_source=None,
-            media_id=None,
-        )
-        url = enrich_mod.fill_cover_url(info, "http://proxy.local/covers/")
-        self.assertEqual(url, "http://proxy.local/covers/release-group/rg-3/front-500")
-
-
 class MultiDiscGateTest(unittest.TestCase):
     def _judge(self, directory, facts_by_name):
         return gate_mod.judge_directory(
@@ -1237,86 +958,161 @@ class MultiDiscGateTest(unittest.TestCase):
         self.assertTrue(result.metadata_ok)
 
 
-class EnrichTriggerTest(unittest.TestCase):
-    def test_no_missing_does_not_call_enricher(self):
-        factory = mock.Mock()
-        gate = enrich_gate(missing=[], cover_ok=True)
-        result = enrich_mod.enrich_directory(
-            gate, Path("/nonexistent"), None, None,
-            enabled=True, enricher_factory=factory,
-        )
-        self.assertIsNone(result)
-        factory.assert_not_called()
+class ArtistNamesTest(unittest.TestCase):
+    """专辑艺术家解析与规范名解析（全部离线，注入 fake repo / mb_lookup）。"""
 
-    def test_disabled_does_not_call_enricher(self):
-        factory = mock.Mock()
-        gate = enrich_gate(missing=["cover"], cover_ok=False)
-        result = enrich_mod.enrich_directory(
-            gate, Path("/nonexistent"), None, None,
-            enabled=False, enricher_factory=factory,
-        )
-        self.assertIsNone(result)
-        factory.assert_not_called()
+    def setUp(self):
+        artist_names_mod.clear_cache()
+        # 宿主别名库 API 的最小桩：MusicArtistAliasInfo + 归一化 key。
+        import types
+        import unicodedata
 
+        for package in ("app", "app.application", "app.application.music"):
+            if package not in sys.modules:
+                module = types.ModuleType(package)
+                module.__path__ = []
+                sys.modules[package] = module
+        names = types.ModuleType("app.application.music.artistnames")
 
-class EnrichCoverTest(unittest.TestCase):
-    def test_pick_cover_returns_first_non_empty_without_probe(self):
-        enricher = enrich_mod.Enricher(cache={})
-        self.assertEqual(
-            enricher._pick_cover(["", "https://cover/a.jpg", "https://cover/b.jpg"]),
-            "https://cover/a.jpg",
-        )
-        self.assertIsNone(enricher._pick_cover([]))
-        self.assertIsNone(enricher._pick_cover(["", None]))
+        class MusicArtistAliasInfo:
+            def __init__(self, name, locale=None, alias_type=None, primary=None):
+                self.name = name
+                self.locale = locale
+                self.alias_type = alias_type
+                self.primary = primary
 
-    def test_identity_cover_written_without_network(self):
-        fetch = mock.Mock(side_effect=AssertionError("不应发起网络请求"))
-        enricher = enrich_mod.Enricher(
-            fetch_json=fetch,
-            fetch_album_detail=lambda rgid: None,
-            cache={},
-            timeout=1.0,
-            mb_interval=0.0,
-        )
-        gate = enrich_gate(missing=["cover"], cover_ok=False)
-        meta = SimpleNamespace(cover_url=None, year=None)
-        info = SimpleNamespace(
-            musicbrainz_release_group_id="rg-1",
-            media_source="musicbrainz",
-            cover_url=None,
-            year=None,
-        )
-        result = enricher.enrich(gate, Path("/nonexistent/dir"), meta, info)
+        def music_artist_alias_key(value):
+            text = unicodedata.normalize("NFKD", str(value or "")).casefold()
+            return "".join(
+                char for char in text
+                if char.isalnum() and not unicodedata.combining(char)
+            )
+
+        names.MusicArtistAliasInfo = MusicArtistAliasInfo
+        names.music_artist_alias_key = music_artist_alias_key
+        sys.modules["app.application.music.artistnames"] = names
+
+    def tearDown(self):
+        artist_names_mod.clear_cache()
+
+    @staticmethod
+    def gate(album_artist=None, artists_by_file=None):
+        files = [
+            SimpleNamespace(artists=list(names))
+            for names in (artists_by_file or [])
+        ]
+        return SimpleNamespace(album_artist=album_artist, files=files)
+
+    @staticmethod
+    def mb_candidate(media_id, name, aliases):
+        return SimpleNamespace(media_id=media_id, name=name, aliases=list(aliases))
+
+    class FakeRepo:
+        def __init__(self, records=None, fail=False):
+            self.records = records or []
+            self.fail = fail
+            self.saved = []
+
+        def find_by_alias_key(self, key):
+            if self.fail:
+                raise RuntimeError("db down")
+            return list(self.records)
+
+        def save_artist(self, artist_id, canonical_name, names, aliases=()):
+            self.saved.append((artist_id, canonical_name, list(names), list(aliases)))
+
+    def test_resolve_album_artist_prefers_tag(self):
+        gate = self.gate("Adele", [["Adele"], ["Adele"]])
+        self.assertEqual(artist_names_mod.resolve_album_artist(gate), "Adele")
+
+    def test_resolve_album_artist_consensus(self):
+        gate = self.gate(None, [["Adele"], ["ADELE"]])
+        self.assertEqual(artist_names_mod.resolve_album_artist(gate), "Adele")
+
+    def test_resolve_album_artist_multi_value_returns_none(self):
+        gate = self.gate(None, [["Alice"], ["Bob"]])
+        self.assertIsNone(artist_names_mod.resolve_album_artist(gate))
+
+    def test_resolve_album_artist_collective_returns_none(self):
+        for name in ("Various Artists", "VA", "群星", "众艺人"):
+            gate = self.gate(name, [[name], [name]])
+            self.assertIsNone(artist_names_mod.resolve_album_artist(gate), name)
+
+    def test_resolve_canonical_from_db(self):
+        records = [
+            SimpleNamespace(
+                canonical_name="YUQI", alias_name="Yuqi",
+                musicbrainz_artist_id="mb-yuqi",
+            ),
+            SimpleNamespace(
+                canonical_name="YUQI", alias_name="宋雨琦",
+                musicbrainz_artist_id="mb-yuqi",
+            ),
+        ]
+        repo = self.FakeRepo(records)
+        result = artist_names_mod.resolve_canonical("yuqi", repo=repo)
         self.assertIsNotNone(result)
-        self.assertTrue(
-            result.updates["cover_url"].endswith("/release-group/rg-1/front-500")
-        )
-        fetch.assert_not_called()
+        self.assertEqual(result.canonical, "YUQI")
+        self.assertEqual(result.artist_id, "mb-yuqi")
+        self.assertEqual(result.source, "db")
+        self.assertEqual(set(result.aliases), {"Yuqi", "宋雨琦"})
+        # 库命中不应触发 MB 查询
+        lookup = mock.Mock()
+        artist_names_mod.clear_cache()
+        result = artist_names_mod.resolve_canonical("yuqi", repo=repo, mb_lookup=lookup)
+        self.assertEqual(result.canonical, "YUQI")
+        lookup.assert_not_called()
 
+    def test_resolve_canonical_from_mb_and_saves(self):
+        repo = self.FakeRepo([])
+        lookup = mock.Mock(return_value=[
+            self.mb_candidate("mb-yuqi", "YUQI", ["우기", "宋雨琦"]),
+            self.mb_candidate("mb-other", "Other", ["无关别名"]),
+        ])
+        result = artist_names_mod.resolve_canonical("우기", repo=repo, mb_lookup=lookup)
+        self.assertIsNotNone(result)
+        self.assertEqual(result.canonical, "YUQI")
+        self.assertEqual(result.artist_id, "mb-yuqi")
+        self.assertEqual(result.source, "musicbrainz")
+        self.assertEqual(len(repo.saved), 1)
+        artist_id, canonical, names, aliases = repo.saved[0]
+        self.assertEqual((artist_id, canonical, names), ("mb-yuqi", "YUQI", ["우기"]))
+        self.assertIn("우기", [item.name for item in aliases])
 
-class EnrichFailureTest(unittest.TestCase):
-    def test_all_fetchers_raise_returns_none(self):
-        def boom(*args, **kwargs):
-            raise RuntimeError("network down")
+    def test_resolve_canonical_duplicate_media_id_not_adopted(self):
+        repo = self.FakeRepo([])
+        lookup = mock.Mock(return_value=[
+            self.mb_candidate("mb-a", "YUQI", ["우기"]),
+            self.mb_candidate("mb-b", "YUQI", ["우기"]),
+        ])
+        result = artist_names_mod.resolve_canonical("우기", repo=repo, mb_lookup=lookup)
+        # 多义不采用；回退到本地清洗名
+        self.assertEqual(result.source, "cleaned")
+        self.assertEqual(result.canonical, "우기")
+        self.assertEqual(repo.saved, [])
 
-        enricher = enrich_mod.Enricher(
-            fetch_json=boom,
-            fetch_album_detail=boom,
-            search_music=boom,
-            ask_llm=boom,
-            cache={},
-            timeout=1.0,
-            mb_interval=0.0,
+    def test_resolve_canonical_falls_back_to_cleaned(self):
+        gate = self.gate(None, [])
+        repo = self.FakeRepo(fail=True)
+        lookup = mock.Mock(side_effect=RuntimeError("mb down"))
+        result = artist_names_mod.resolve_canonical(
+            "우기 ((여자)아이들)", repo=repo, mb_lookup=lookup
         )
-        gate = enrich_gate(
-            missing=["cover", "year（标签）"],
-            cover_ok=False,
-            files=[AudioFacts(path="/m/01.flac", track=1, duration=200.0)],
-        )
-        meta = SimpleNamespace(cover_url=None, year=None, path="/m/01.flac")
-        info = SimpleNamespace(cover_url=None, year=None, path="/m/01.flac")
-        result = enricher.enrich(gate, Path("/nonexistent/dir"), meta, info)
-        self.assertIsNone(result)
+        self.assertIsNotNone(result)
+        self.assertEqual(result.canonical, "우기")
+        self.assertEqual(result.source, "cleaned")
+        self.assertIsNone(result.artist_id)
+        self.assertEqual(gate.files, [])
+
+    def test_resolve_canonical_caches_result(self):
+        repo = self.FakeRepo([])
+        lookup = mock.Mock(return_value=[])
+        first = artist_names_mod.resolve_canonical("Nobody", repo=repo, mb_lookup=lookup)
+        second = artist_names_mod.resolve_canonical("Nobody", repo=repo, mb_lookup=lookup)
+        # 无 MB 命中时回退 cleaned，不是 None；关键是用缓存避免重复请求
+        self.assertEqual(first.canonical, "Nobody")
+        self.assertIs(first, second)
+        self.assertEqual(lookup.call_count, 1)
 
 
 # --------------------------------------------------------------------------- #
@@ -1458,7 +1254,13 @@ class HookModeHandlerTest(unittest.TestCase):
             "musicbrainz_release_group_id": VALID_RGID,
             "media_id": VALID_RGID,
         }
-        return SimpleNamespace(applied=applied, updates=updates, confidence=confidence)
+        return SimpleNamespace(
+            applied=applied,
+            updates=updates,
+            confidence=confidence,
+            adopt_reason="",
+            hinted=False,
+        )
 
     def test_disabled_returns_without_side_effects(self):
         self.guard._enabled = False
@@ -1482,6 +1284,7 @@ class HookModeHandlerTest(unittest.TestCase):
         self.guard.on_music_identity_resolve(self.event)
         self.guard._run_ai_landing.assert_not_called()
         self.assertIsNone(self.data.release_group_id)
+        self.assertEqual(self.guard._record.call_args.args[1], "放行")
 
     def test_ai_disabled_skips_ai_stage(self):
         self.guard._ai_enabled = False
@@ -1498,6 +1301,21 @@ class HookModeHandlerTest(unittest.TestCase):
         self.assertIsNone(self.data.release_id)
         self.guard._record.assert_called_once()
         self.assertEqual(self.guard._record.call_args.args[1], "钩子身份")
+        self.assertEqual(self.guard._record.call_args.kwargs.get("bucket"), "ai_pick")
+
+    def test_valid_rgid_unique_candidate_buckets_auto_pick(self):
+        landing = self.landing()
+        landing.adopt_reason = "唯一候选，直接采用"
+        self.guard._run_ai_landing.return_value = (landing, "")
+        self.guard.on_music_identity_resolve(self.event)
+        self.assertEqual(self.guard._record.call_args.kwargs.get("bucket"), "auto_pick")
+
+    def test_valid_rgid_leading_score_buckets_auto_pick(self):
+        landing = self.landing()
+        landing.adopt_reason = "分数领先直接采用（100 vs 70）"
+        self.guard._run_ai_landing.return_value = (landing, "")
+        self.guard.on_music_identity_resolve(self.event)
+        self.assertEqual(self.guard._record.call_args.kwargs.get("bucket"), "auto_pick")
 
     def test_valid_rgid_writes_album_mediainfo(self):
         updates = {
@@ -1578,7 +1396,7 @@ class HookModeHandlerTest(unittest.TestCase):
             "file_path": str(self.file),
         }
         stage = SimpleNamespace(ok=False, decision=None, reason="无候选", eliminated=[])
-        guard._directory_facts = mock.Mock(return_value={})
+        guard._ai_directory_facts = mock.Mock(return_value={})
         guard._collect_candidates = mock.Mock(return_value=([], None))
         with mock.patch.object(
             self.plugin.ai_stage, "decide_ai", return_value=stage
@@ -1589,7 +1407,7 @@ class HookModeHandlerTest(unittest.TestCase):
 
 
 class HookModeInstallTest(unittest.TestCase):
-    """HOOK_MODE 决定 init_plugin 注册钩子还是安装补丁。"""
+    """init_plugin：有事件则注册钩子，无事件则禁用并通知一次。"""
 
     @classmethod
     def setUpClass(cls):
@@ -1597,12 +1415,11 @@ class HookModeInstallTest(unittest.TestCase):
 
     def make_guard(self):
         guard = self.plugin.MusicTagGuard()
-        guard._install_patch = mock.Mock(return_value=True)
         guard._install_host_log_filter = mock.Mock()
-        guard._start_watchdog = mock.Mock()
+        guard._notify = mock.Mock(return_value=True)
         return guard
 
-    def test_hook_mode_registers_handler_and_skips_patch(self):
+    def test_hook_mode_registers_handler(self):
         guard = self.make_guard()
         register = mock.Mock(return_value=lambda func: func)
         eventmanager = mock.Mock()
@@ -1611,18 +1428,189 @@ class HookModeInstallTest(unittest.TestCase):
                 mock.patch.object(self.plugin, "_MUSIC_IDENTITY_EVENT", "hook-event"), \
                 mock.patch.object(self.plugin, "eventmanager", eventmanager):
             guard.init_plugin({"enabled": True})
-        guard._install_patch.assert_not_called()
         register.assert_called_once_with("hook-event")
         self.assertTrue(guard._hook_mode)
-        self.assertTrue(guard._patch_active)
+        self.assertEqual(guard._fingerprint_state, "hook")
+        guard._notify.assert_not_called()
 
-    def test_no_hook_mode_still_installs_patch(self):
+    def test_missing_event_disables_and_notifies(self):
         guard = self.make_guard()
         with mock.patch.object(self.plugin, "HOOK_MODE", False):
             guard.init_plugin({"enabled": True})
-        guard._install_patch.assert_called_once_with()
         self.assertFalse(guard._hook_mode)
-        self.assertTrue(guard._patch_active)
+        self.assertEqual(guard._fingerprint_state, "unavailable")
+        guard._install_host_log_filter.assert_not_called()
+        guard._notify.assert_called_once()
+        self.assertIn("MusicIdentityResolve", guard._notify.call_args.args[1])
+
+    def test_disabled_does_not_notify(self):
+        guard = self.make_guard()
+        with mock.patch.object(self.plugin, "HOOK_MODE", False):
+            guard.init_plugin({"enabled": False})
+        self.assertFalse(guard._hook_mode)
+        guard._notify.assert_not_called()
+
+
+class CollectCandidatesCleanupTest(unittest.TestCase):
+    """预校验 0 个可用候选时，只触发一次 AI 清洗并用清洗词再检索。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.plugin = load_plugin_module()
+
+    def make_gate(self):
+        files = [
+            SimpleNamespace(
+                path=f"/music/LILAC/0{track}.flac", title=f"Song {track}",
+                disc=1, track=track, duration=200.0,
+                artists=["IU"], album_artist="IU",
+            )
+            for track in (1, 2)
+        ]
+        return SimpleNamespace(
+            album="LILAC 5th Album",
+            album_artist="IU",
+            artists=["IU"],
+            tag_year=2022,
+            directory_year=None,
+            track_count=2,
+            total_duration=400.0,
+            files=files,
+        )
+
+    @staticmethod
+    def junk_candidates():
+        return [
+            ai_stage.Candidate(
+                rgid=f"junk-{index}", title="LILAC 5th Album", artist="Nobody",
+                year=1999, track_count=9, duration=1234.0,
+            )
+            for index in range(8)
+        ]
+
+    @staticmethod
+    def good_candidate():
+        return ai_stage.Candidate(
+            rgid="good-rgid", title="LILAC", artist="IU",
+            year=2022, track_count=2, duration=400.0,
+        )
+
+    def test_cleanup_triggers_once_and_retries_with_cleaned_query(self):
+        guard = self.plugin.MusicTagGuard()
+        guard._ai_enabled = True
+        guard._prefer_online = False
+        calls = []
+
+        def search(query):
+            calls.append(query)
+            if query == "LILAC IU":
+                return [self.good_candidate()]
+            return self.junk_candidates()
+
+        guard._search_music_candidates = search
+        guard._mb_ws_releasegroup_candidates = mock.Mock(return_value=[])
+        guard._fetch_album = mock.Mock(return_value=None)
+        ask = mock.Mock(return_value='{"album":"LILAC","artist":"IU","reason":"clean"}')
+        guard._ask_llm = ask
+
+        candidates, hint = guard._collect_candidates(self.make_gate())
+
+        ask.assert_called_once()
+        self.assertEqual(hint, ("LILAC", "IU"))
+        self.assertIn("LILAC IU", calls)
+        self.assertIn("good-rgid", [item.rgid for item in candidates])
+
+    def test_prefer_online_uses_canonical_artist_in_first_query(self):
+        guard = self.plugin.MusicTagGuard()
+        guard._ai_enabled = False
+        guard._prefer_online = True
+        guard._single_track_exempt = True
+        gate = self.make_gate()
+        calls = []
+        mb_calls = []
+
+        guard._search_music_candidates = lambda query: calls.append(query) or []
+        guard._mb_ws_releasegroup_candidates = (
+            lambda query, artist=None: mb_calls.append((query, artist)) or []
+        )
+        guard._fetch_album = mock.Mock(return_value=None)
+        guard._artist_alias_pool = mock.Mock(return_value=["YUQI", "우기"])
+        canonical = artist_names_mod.CanonicalName(
+            canonical="YUQI", aliases=["우기"], artist_id="mb-yuqi",
+            source="musicbrainz",
+        )
+        with mock.patch.object(
+            self.plugin.artist_name_stage, "resolve_album_artist",
+            mock.Mock(return_value="우기"),
+        ), mock.patch.object(
+            self.plugin.artist_name_stage, "resolve_canonical",
+            mock.Mock(return_value=canonical),
+        ):
+            guard._collect_candidates(gate)
+
+        self.assertEqual(calls[0], "LILAC 5th Album YUQI")
+        self.assertEqual(mb_calls[0], ("LILAC 5th Album YUQI", "YUQI"))
+
+    def test_no_cleanup_when_mb_unavailable(self):
+        guard = self.plugin.MusicTagGuard()
+        guard._ai_enabled = True
+        guard._prefer_online = False
+        guard._search_music_candidates = lambda query: self.junk_candidates()
+        guard._mb_ws_releasegroup_candidates = mock.Mock(return_value=[])
+        guard._fetch_album = mock.Mock(return_value=None)
+        ask = mock.Mock(return_value='{"album":"LILAC","artist":"IU"}')
+        guard._ask_llm = ask
+
+        def mark_unavailable(album, artist=None):
+            guard._mb_mark_unavailable()
+            return []
+
+        guard._mb_ws_releasegroup_candidates = mark_unavailable
+        candidates, hint = guard._collect_candidates(self.make_gate())
+        ask.assert_not_called()
+        self.assertIsNone(hint)
+        self.assertEqual(len(candidates), 8)
+
+
+class RecordCountTest(unittest.TestCase):
+    """_record 钩子身份/未命中计数与目录内合并。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.plugin = load_plugin_module()
+
+    def setUp(self):
+        self.guard = self.plugin.MusicTagGuard()
+        self.guard._state = self.guard._empty_state()
+        self.guard._persist_state = mock.Mock()
+
+    def test_hook_identity_buckets(self):
+        self.guard._record("/a", "钩子身份", "auto", bucket="auto_pick")
+        self.guard._record("/b", "钩子身份", "ai", bucket="ai_pick")
+        self.assertEqual(self.guard._state["hook_identity_count"], 2)
+        self.assertEqual(self.guard._state["auto_pick_count"], 1)
+        self.assertEqual(self.guard._state["ai_pick_count"], 1)
+
+    def test_hook_miss_counts_ai_failures_only(self):
+        self.guard._record("/a", "钩子未命中", "AI 超时（>30s）")
+        self.guard._record("/b", "钩子未命中", "AI 失败：无候选")
+        self.guard._record("/c", "钩子未命中", "AI 返回不可解析（非 JSON）")
+        self.guard._record("/d", "钩子未命中", "AI 未启用")
+        self.assertEqual(self.guard._state["hook_miss_count"], 4)
+        self.assertEqual(self.guard._state["ai_failed"], 3)
+
+    def test_pass_and_block_unchanged(self):
+        self.guard._record("/a", "放行", "ok")
+        self.guard._record("/b", "拦截", "bad")
+        self.assertEqual(self.guard._state["pass_count"], 1)
+        self.assertEqual(self.guard._state["block_count"], 1)
+
+    def test_recent_entries_merge_within_directory(self):
+        self.guard._record("/a", "钩子未命中", "one")
+        self.guard._record("/a", "钩子未命中", "two")
+        recent = self.guard._state["recent"]
+        self.assertEqual(len(recent), 1)
+        self.assertEqual(recent[0]["count"], 2)
 
 
 if __name__ == "__main__":

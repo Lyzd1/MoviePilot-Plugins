@@ -346,13 +346,18 @@ def parse_query_hint(text: Any) -> Optional[tuple[str, str]]:
 
 def search_queries(
     album: Optional[str],
+    artist: Optional[str] = None,
     title: Optional[str] = None,
     is_single: bool = False,
 ) -> List[str]:
     """
-    候选检索查询词：专辑名为主，并补充括号内外名称与繁简变体。
+    候选检索查询词：带艺人时首词是「专辑 + 艺人」，其后为专辑名各变体。
 
-    绝不拼接艺人名（可疑韩文/假名艺人会把搜索带到无关专辑）。
+    - 传入 ``artist``（已解析的规范名）时第一个查询词是 ``"{album} {artist}"``，
+      避免通用专辑名被同名垃圾占满；
+    - 随后是专辑名、括号内外名、繁简变体；
+    - 单曲目录再补曲名及变体；
+    - 总长上限 5。
 
     典型资源名形如 ``Message in a Bottle (伟大的渺小)``，而 MusicBrainz 上的
     正式标题可能是 ``偉大的渺小``；只搜原文会命中一堆同名影视原声。
@@ -367,16 +372,25 @@ def search_queries(
             queries.append(text)
 
     album_text = str(album or "").strip()
+    artist_text = str(artist or "").strip()
+
+    album_forms: List[str] = []
     if album_text:
-        add(album_text)
+        album_forms.append(album_text)
         match = re.match(r"^(.*?)\s*[（(]([^()（）]+)[)）]\s*$", album_text)
         if match:
-            add(match.group(1))
-            add(match.group(2))
-        # 繁简变体：MB 中文标题常为繁体，标签常为简体（或相反）
-        for value in list(queries):
-            add(_to_simplified(value))
-            add(_to_traditional(value))
+            album_forms.extend([match.group(1), match.group(2)])
+
+    # 带艺人查询词排最前；宿主搜索与 MB WS 都会先跑它。
+    if album_text and artist_text:
+        add(f"{album_text} {artist_text}")
+    for value in album_forms:
+        add(value)
+    # 繁简变体：MB 中文标题常为繁体，标签常为简体（或相反）
+    for value in album_forms:
+        add(_to_simplified(value))
+        add(_to_traditional(value))
+
     title_text = str(title or "").strip()
     if is_single and title_text and title_text.casefold() != album_text.casefold():
         add(title_text)
@@ -591,7 +605,7 @@ def decide_ai(
     if not candidates:
         return AIStageResult(
             False,
-            "没有可用的 MusicBrainz 候选",
+            "没有通过预校验的 MusicBrainz 候选",
             hint_album=hint_album,
             hint_artist=hint_artist,
             hinted=hinted,
