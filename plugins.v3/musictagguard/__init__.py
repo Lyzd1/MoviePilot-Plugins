@@ -106,7 +106,7 @@ class MusicTagGuard(_PluginBase):
         "只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.6.2"
+    plugin_version = "0.6.3"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -149,7 +149,6 @@ class MusicTagGuard(_PluginBase):
         self._ai_cache: Dict[str, ai_stage.AIStageResult] = {}
         self._enrich_cache: Dict[str, Optional[enrich_stage.EnrichResult]] = {}
         self._pending = PendingStore(ttl=_PENDING_TTL, limit=_PENDING_LIMIT)
-        self._notified: set = set()
         self._warned: set = set()
         self._logged: set = set()
 
@@ -197,7 +196,6 @@ class MusicTagGuard(_PluginBase):
         self._enrich_cache.clear()
         self._artist_name_cache.clear()
         self._pending.clear()
-        self._notified.clear()
         self._warned.clear()
         self._logged.clear()
         self._patch_active = False
@@ -615,13 +613,6 @@ class MusicTagGuard(_PluginBase):
                         "在线优先(dry-run)",
                         "将跳过 local_tags，交宿主在线识别（仅记录）",
                     )
-                    self._notify_dir_once(
-                        online_directory,
-                        "prefer_online_dry",
-                        f"MusicTagGuard：在线优先（dry-run，仅记录）\n{online_directory}",
-                        "dry-run：本次仍按 local_tags 整理。正式启用后会先在线识别，"
-                        "失败再由 AI 判断，最后才回落本地标签。",
-                    )
                     return local_ctx
                 self._record(
                     online_directory,
@@ -649,21 +640,9 @@ class MusicTagGuard(_PluginBase):
                     self._record(directory, "放行", detail)
                 else:
                     self._record(directory, "拦截", "dry-run，仅记录：" + detail)
-                    self._notify_dir_once(
-                        directory,
-                        "dryrun",
-                        f"MusicTagGuard：闸门不通过（dry-run，仅记录）\n{gate.directory}",
-                        self._gate_notice_text(gate),
-                    )
                 return local_ctx
 
             self._record(directory, "拦截", gate.summary())
-            self._notify_dir_once(
-                directory,
-                "blocked",
-                f"MusicTagGuard：闸门不通过，已尝试识别/AI\n{gate.directory}",
-                self._gate_notice_text(gate),
-            )
             # 让原生专辑目录匹配跑一次：返回 None
             self._remember_pending(file_item, file_path, directory, gate, local_ctx, file_meta)
             return None
@@ -841,12 +820,6 @@ class MusicTagGuard(_PluginBase):
                 return result
             if not self._ai_enabled:
                 self._record(pending["directory"], "AI失败", "AI 未启用，已放行")
-                self._notify_dir_once(
-                    pending["directory"],
-                    "ai_failed",
-                    f"MusicTagGuard：AI 未启用，已放行 local_tags\n{pending['directory']}",
-                    "AI 阶段已关闭，保持原始 local_tags 行为，未做任何修改。",
-                )
                 return pending["local_ctx"]
 
             landing, failure = self._run_ai_landing(
@@ -857,12 +830,6 @@ class MusicTagGuard(_PluginBase):
                 self._record(pending["directory"], "AI失败", reason + "，已放行")
                 # 同一目录只打一条：整理是逐文件调用的，逐首刷屏没有信息量。
                 self._warn_dir_once(pending["directory"], f"【音乐整理优化】{reason}，已放行")
-                self._notify_dir_once(
-                    pending["directory"],
-                    "ai_failed",
-                    f"MusicTagGuard：AI 超时/失败，已放行\n{pending['directory']}",
-                    f"原因：{reason}\n已执行原始 local_tags 逻辑，未做任何修改。",
-                )
                 return pending["local_ctx"]
 
             # 单曲（discard_shared_identity=False）时宿主 _recognize_music_batch_file
@@ -907,26 +874,6 @@ class MusicTagGuard(_PluginBase):
                     pending["directory"],
                     "ai_evidence",
                     f"【音乐整理优化】AI 别名证据：{landing.evidence}",
-                )
-            self._notify_dir_once(
-                pending["directory"],
-                "ai_success",
-                f"MusicTagGuard：AI 身份已修正（{landing.path}）\n{pending['directory']}",
-                (
-                    f"置信度：{landing.confidence:.2f}\n"
-                    f"目标身份：{target}\n"
-                    + (f"AI 别名证据：{landing.evidence}\n" if landing.evidence else "")
-                    + f"写入字段：{', '.join(sorted(landing.updates))}\n"
-                    "仅写入内存 meta/info，未写任何音频文件。"
-                ),
-            )
-            if self._detect_move_mode(args, kwargs) and info is not None:
-                self._notify_dir_once(
-                    pending["directory"],
-                    "move",
-                    f"MusicTagGuard：move 模式风险提示\n{pending['directory']}",
-                    "本次整理为 move（移动）模式，身份修正可能影响做种目录的后续校验；"
-                    "插件本身不会移动或修改任何文件。",
                 )
             return meta, info
         except Exception as error:
@@ -1184,24 +1131,8 @@ class MusicTagGuard(_PluginBase):
             logger.info(f"【音乐整理优化】元数据补全：{detail}；目录 {path}")
             if self._dry_run:
                 self._record(path, "补全", "dry-run，仅记录：" + detail)
-                self._notify_dir_once(
-                    path,
-                    "enrich",
-                    f"MusicTagGuard：可补全元数据（dry-run，仅记录）\n{path}",
-                    f"补到字段：{fields}\n来源：{result.source}\n"
-                    + (f"证据：{result.evidence}\n" if result.evidence else "")
-                    + "dry-run 下不写入内存，仅记录。",
-                )
                 return {}
             self._record(path, "补全", detail)
-            self._notify_dir_once(
-                path,
-                "enrich",
-                f"MusicTagGuard：已补全元数据\n{path}",
-                f"补到字段：{fields}\n来源：{result.source}\n"
-                + (f"证据：{result.evidence}\n" if result.evidence else "")
-                + "仅写入内存 meta/info；封面由宿主 music_poster/with_cover 下载嵌入。",
-            )
             return updates
         except Exception as error:
             logger.warning(
@@ -1446,10 +1377,16 @@ class MusicTagGuard(_PluginBase):
                     existing.add(ai_stage._text_key(query))
                     for item in self._search_music_candidates(query):
                         add(item)
-                if cleaned_album and ai_stage._text_key(cleaned_album) not in {
-                    ai_stage._text_key(album)
-                }:
-                    for item in self._mb_ws_releasegroup_candidates(cleaned_album):
+                # MB 直查：带清洗后的艺人一起检索，不再退回纯专辑名
+                # （纯专辑名首轮已经试过了，重复一次只会浪费请求并命中同名干扰项）。
+                same_album = ai_stage._text_key(cleaned_album) == ai_stage._text_key(album)
+                same_artist = ai_stage._text_key(cleaned_artist) == ai_stage._text_key(
+                    gate.album_artist or ""
+                )
+                if cleaned_album and not (same_album and (same_artist or not cleaned_artist)):
+                    for item in self._mb_ws_releasegroup_candidates(
+                        cleaned_album, cleaned_artist
+                    ):
                         add(item)
 
         # WS 搜索结果常缺曲目数/总时长，预校验会因此淘汰正确候选。
@@ -1528,12 +1465,22 @@ class MusicTagGuard(_PluginBase):
             )
         return candidates
 
-    def _mb_ws_releasegroup_candidates(self, album: str) -> List[ai_stage.Candidate]:
-        """MusicBrainz WS release-group 查询（只用专辑名，不拼艺人）。"""
+    def _mb_ws_releasegroup_candidates(
+        self, album: str, artist: Optional[str] = None
+    ) -> List[ai_stage.Candidate]:
+        """MusicBrainz WS release-group 查询。
+
+        传入 ``artist`` 时按「专辑名 + 艺人」联合检索（``LILAC`` + ``IU`` 这类
+        通用专辑名必须带艺人，否则会被同名专辑占满）；不传时只按专辑名。
+        """
         if not album:
             return []
         escaped = album.replace("\\", "\\\\").replace('"', '\\"')
         query = f'releasegroup:"{escaped}"'
+        artist_text = (artist or "").strip()
+        if artist_text:
+            escaped_artist = artist_text.replace("\\", "\\\\").replace('"', '\\"')
+            query += f' AND artist:"{escaped_artist}"'
         url = f"{_MB_WS_ROOT}/release-group?" + urllib.parse.urlencode({
             "query": query,
             "fmt": "json",
@@ -1906,15 +1853,6 @@ class MusicTagGuard(_PluginBase):
                 self._warned.clear()
             self._warned.add(key)
         logger.warning(f"{message}：{directory}")
-
-    def _notify_dir_once(self, directory: Path, kind: str, title: str, text: str) -> None:
-        """同一目录同一事件只通知一次。"""
-        key = (str(directory), kind)
-        with self._lock:
-            if key in self._notified:
-                return
-            self._notified.add(key)
-        self._notify(title, text)
 
     def _notify(self, title: str, text: str) -> bool:
         """经插件基类发 MP 原生通知；失败只记日志并返回 False。"""
