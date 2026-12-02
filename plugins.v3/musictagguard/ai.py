@@ -381,9 +381,12 @@ def search_queries(
         if match:
             album_forms.extend([match.group(1), match.group(2)])
 
-    # 带艺人查询词排最前；宿主搜索与 MB WS 都会先跑它。
+    # 带艺人查询词排最前：每个专辑写法都先试「写法 + 规范艺人」，
+    # 这样括号里的通用短名（如《二十七 (27)》里的 27）也能带上艺人检索；
+    # 宿主搜索与 MB WS 都会先跑这一批，0 个可用候选时再退回纯专辑名。
     if album_text and artist_text:
-        add(f"{album_text} {artist_text}")
+        for value in album_forms:
+            add(f"{value} {artist_text}")
     for value in album_forms:
         add(value)
     # 繁简变体：MB 中文标题常为繁体，标签常为简体（或相反）
@@ -393,10 +396,12 @@ def search_queries(
 
     title_text = str(title or "").strip()
     if is_single and title_text and title_text.casefold() != album_text.casefold():
+        if artist_text:
+            add(f"{title_text} {artist_text}")
         add(title_text)
         add(_to_simplified(title_text))
         add(_to_traditional(title_text))
-    return queries[:5]
+    return queries[:8]
 
 
 def _directory_artist_keys(directory_facts: Dict[str, Any]) -> Set[str]:

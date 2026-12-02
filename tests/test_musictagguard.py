@@ -395,13 +395,23 @@ class AITest(unittest.TestCase):
         self.assertEqual(queries[1], "LILAC")
         self.assertLessEqual(len(queries), 5)
 
-    def test_search_queries_caps_at_five(self):
+    def test_search_queries_caps_at_eight(self):
         queries = ai_stage.search_queries(
             "Album (Sub)", artist="Artist", title="Song", is_single=True
         )
         self.assertEqual(queries[0], "Album (Sub) Artist")
-        self.assertLessEqual(len(queries), 5)
+        # 括号内外写法都要先带艺人检索，否则通用短名会被同名专辑占满
+        self.assertIn("Sub Artist", queries)
+        self.assertLessEqual(len(queries), 8)
         self.assertEqual(len(queries), len(set(queries)))
+
+    def test_search_queries_artist_variants_cover_bracket_inner(self):
+        queries = ai_stage.search_queries("二十七 (27)", artist="YUQI")
+        self.assertEqual(queries[0], "二十七 (27) YUQI")
+        self.assertIn("二十七 YUQI", queries)
+        self.assertIn("27 YUQI", queries)
+        # 纯专辑名兜底仍在，但排在带艺人查询之后
+        self.assertLess(queries.index("27 YUQI"), queries.index("27"))
 
     def test_single_candidate_skips_llm(self):
         calls = []

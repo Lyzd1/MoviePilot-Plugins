@@ -746,7 +746,7 @@ class MusicTagGuard(_PluginBase):
         hint: Optional[tuple] = None
         seen: set = set()
 
-        def add(item: ai_stage.Candidate) -> None:
+        def add(item: "ai_stage.Candidate") -> None:
             key = item.rgid or f"{item.title}|{item.artist}"
             if key in seen:
                 return
@@ -756,8 +756,23 @@ class MusicTagGuard(_PluginBase):
         for item in seed or []:
             add(item)
 
-        searched = self._run_search_queries(queries, artist, add)
-        self._fill_details(candidates, gate, title)
+        artist_text = str(artist or "").strip()
+        combined = [
+            query for query in queries
+            if artist_text and query.casefold().endswith(f" {artist_text.casefold()}")
+        ]
+        plain = [query for query in queries if query not in combined]
+        searched: set = set()
+
+        # 第一批：「专辑/专辑各写法 + 规范艺人」联合检索。
+        if combined:
+            self._run_search_queries(combined, artist_text, add, searched)
+            self._fill_details(candidates, gate, title)
+        # 第二批：纯专辑名（含括号内外/繁简），仅在带艺人检索没有可用候选时跑。
+        if not self._has_valid_candidates(candidates, directory_facts) and plain:
+            if not self._mb_is_unavailable():
+                self._run_search_queries(plain, None, add, searched)
+                self._fill_details(candidates, gate, title)
 
         # 预校验 0 个可用候选：可能是标签带了版本前缀/格式说明，或同名垃圾占满。
         # MB 本身不可用（503/繁忙）时不做这一步。
@@ -799,17 +814,19 @@ class MusicTagGuard(_PluginBase):
         """执行 host 搜索与 MB WS 检索；返回已搜索过的查询词键集合。"""
         searched = searched if searched is not None else set()
         mb_seen: set = set()
-        for index, query in enumerate(queries):
+        for query in queries:
             # 去重只用原文（繁简变体是真实要跑的检索词，不能被归一成一词）。
             query_key = str(query or "").strip().casefold()
             if query_key and query_key not in searched:
                 searched.add(query_key)
                 for item in self._search_music_candidates(query):
                     add(item)
-            # 前两个查询带规范艺人做联合检索，后续退回纯专辑名。
-            mb_artist = artist if index < 2 else None
+            # 同一批查询词共用同一个艺人语义：带艺人批次全部走
+            # releasegroup + artist 联合检索（组合词里的艺人尾巴由
+            # _mb_ws_releasegroup_candidates 去掉），纯专辑名批次不传艺人。
+            mb_artist = artist
             mb_album = query
-            if mb_artist and mb_album.casefold().endswith(mb_artist.casefold()):
+            if mb_artist and mb_album.casefold().endswith(" " + mb_artist.casefold()):
                 mb_album = mb_album[: -len(mb_artist)].strip() or mb_album
             mb_key = (
                 str(mb_album or "").strip().casefold(),
