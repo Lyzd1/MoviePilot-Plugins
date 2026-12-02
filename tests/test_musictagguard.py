@@ -1561,6 +1561,44 @@ class CollectCandidatesCleanupTest(unittest.TestCase):
         self.assertEqual(calls[0], "LILAC 5th Album YUQI")
         self.assertEqual(mb_calls[0], ("LILAC 5th Album YUQI", "YUQI"))
 
+    def test_no_plain_album_fallback_when_artist_known(self):
+        guard = self.plugin.MusicTagGuard()
+        guard._ai_enabled = True
+        guard._prefer_online = True
+        gate = self.make_gate()
+        calls = []
+        mb_calls = []
+
+        guard._search_music_candidates = (
+            lambda query: calls.append(query) or self.junk_candidates()
+        )
+        guard._mb_ws_releasegroup_candidates = (
+            lambda query, artist=None: mb_calls.append((query, artist)) or []
+        )
+        guard._fetch_album = mock.Mock(return_value=None)
+        guard._artist_alias_pool = mock.Mock(return_value=["YUQI"])
+        guard._ask_llm = mock.Mock(
+            return_value='{"album":"LILAC","artist":"IU","reason":"clean"}'
+        )
+        canonical = artist_names_mod.CanonicalName(
+            canonical="YUQI", aliases=["YUQI"], artist_id="mb-yuqi", source="db"
+        )
+        with mock.patch.object(
+            self.plugin.artist_name_stage, "resolve_album_artist",
+            mock.Mock(return_value="YUQI"),
+        ), mock.patch.object(
+            self.plugin.artist_name_stage, "resolve_canonical",
+            mock.Mock(return_value=canonical),
+        ):
+            guard._collect_candidates(gate)
+
+        # 有艺人时只发「专辑 + 艺人」检索词，不再单独发纯专辑名
+        self.assertTrue(calls)
+        for query in calls:
+            self.assertTrue(query.endswith(" YUQI") or query.endswith(" IU"), query)
+        # 预校验 0 个可用候选后进入 AI 清洗
+        guard._ask_llm.assert_called_once()
+
     def test_no_cleanup_when_mb_unavailable(self):
         guard = self.plugin.MusicTagGuard()
         guard._ai_enabled = True

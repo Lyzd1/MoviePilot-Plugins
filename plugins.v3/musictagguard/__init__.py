@@ -79,7 +79,7 @@ _GATE_CACHE_LIMIT = 256
 #: 检索类日志/展示使用的主站与 beta 回退地址。
 _MB_WS_ROOT = "https://musicbrainz.org/ws/2"
 _MB_WS_ROOTS = ("https://musicbrainz.org/ws/2", "https://beta.musicbrainz.org/ws/2")
-_MB_USER_AGENT = "MusicTagGuard/0.9.1 ( https://github.com/Lyzd1/MoviePilot-Plugins )"
+_MB_USER_AGENT = "MusicTagGuard/0.9.2 ( https://github.com/Lyzd1/MoviePilot-Plugins )"
 #: MusicBrainz WS 限流：约 1 req/s。所有 WS 请求共用这个节拍，避免 busy。
 _MB_MIN_INTERVAL = 1.05
 _MB_RATE_LOCK = threading.Lock()
@@ -147,7 +147,7 @@ class MusicTagGuard(_PluginBase):
         "只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.1"
+    plugin_version = "0.9.2"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -753,11 +753,12 @@ class MusicTagGuard(_PluginBase):
         """
         收集候选（合并去重，最多 8 个），返回 ``(candidates, hint)``。
 
-        1. 在线优先时先解析专辑艺术家规范名，首轮查询词为「专辑 + 艺人」；
-        2. 宿主 ``search_music`` 与 MusicBrainz WS 都先跑带艺人的查询词；
-        3. 补详情后做一次预校验；0 个可用候选且 MB 可用时，让 AI 清洗
-           专辑/艺人名再检索一次（只做一次，不循环）；
-        4. 排序时把「艺人归属匹配」的候选排到前面，再按相关度排序后截断 8。
+        1. 在线优先时先解析专辑艺术家规范名，检索词固定为「专辑各写法 + 艺人」；
+        2. 宿主 ``search_music`` 与 MusicBrainz WS 都只跑带艺人的查询词；
+        3. 预校验 0 个可用候选且 MB 可用时，让 AI 清洗专辑/艺人名，再按
+           「清洗后的专辑 + 艺人」检索一次（只做一次，不循环）；
+        4. 只有完全解析不出艺人名时，才退回纯专辑名检索。
+        5. 排序时把「艺人归属匹配」的候选排到前面，再按相关度排序后截断 8。
         """
         album = (gate.album or "").strip()
         title = ""
@@ -791,18 +792,17 @@ class MusicTagGuard(_PluginBase):
             query for query in queries
             if artist_text and query.casefold().endswith(f" {artist_text.casefold()}")
         ]
+        # 没有解析出艺人名时才退回纯专辑名；有艺人就不再做纯专辑名兜底，
+        # 直接由后面的 AI 清洗换一组「专辑 + 艺人」再检索。
         plain = [query for query in queries if query not in combined]
         searched: set = set()
 
-        # 第一批：「专辑/专辑各写法 + 规范艺人」联合检索。
         if combined:
             self._run_search_queries(combined, artist_text, add, searched)
             self._fill_details(candidates, gate, title)
-        # 第二批：纯专辑名（含括号内外/繁简），仅在带艺人检索没有可用候选时跑。
-        if not self._has_valid_candidates(candidates, directory_facts) and plain:
-            if not self._mb_is_unavailable():
-                self._run_search_queries(plain, None, add, searched)
-                self._fill_details(candidates, gate, title)
+        elif plain:
+            self._run_search_queries(plain, None, add, searched)
+            self._fill_details(candidates, gate, title)
 
         # 预校验 0 个可用候选：可能是标签带了版本前缀/格式说明，或同名垃圾占满。
         # MB 本身不可用（503/繁忙）时不做这一步。
@@ -817,8 +817,14 @@ class MusicTagGuard(_PluginBase):
                     title=title,
                     is_single=is_single,
                 )
+                retry_combined = [
+                    query for query in retry_queries
+                    if cleaned_artist and query.casefold().endswith(
+                        f" {str(cleaned_artist).casefold()}"
+                    )
+                ]
                 self._run_search_queries(
-                    retry_queries,
+                    retry_combined or retry_queries,
                     cleaned_artist or None,
                     add,
                     searched=searched,
