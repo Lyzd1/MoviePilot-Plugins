@@ -275,6 +275,55 @@ def _album_duration(album: AlbumDetail) -> Optional[float]:
     return sum(durations) if durations else None
 
 
+def build_query_hint_prompt(directory_facts: Dict[str, Any]) -> str:
+    """让 LLM 只做「标签清洗」：给出可用于 MusicBrainz 检索的专辑名与艺人名。
+
+    仅当首轮检索 0 候选时使用；AI 不编造 ID、不编造曲目，只做命名规整。
+    """
+    album = (directory_facts.get("album") or "").strip()
+    album_artist = (directory_facts.get("album_artist") or "").strip()
+    artists = [str(x).strip() for x in (directory_facts.get("artists") or []) if str(x).strip()]
+    files = directory_facts.get("files") or []
+    titles = [str(f.get("title")).strip() for f in files if f.get("title")][:12]
+    return (
+        "你是音乐元数据清洗助手。用户本地文件的专辑名/艺人名可能带有版本前缀、"
+        "格式说明或多余修饰，导致在 MusicBrainz 检索不到。\n"
+        "请只输出 JSON：{\"album\": \"用于检索的专辑名\", \"artist\": \"用于检索的主艺人名\", "
+        "\"reason\": \"简短说明\"}。\n"
+        "规则：\n"
+        "1. 去掉版本/介质/渠道说明（如 5th Album、Vol.1、Deluxe Edition、16bit 44.1khz、"
+        "WEB、FLAC、OST 之外的噪声），保留真正的专辑名；\n"
+        "2. 艺人名用该专辑的主艺人（不要拼合多位艺人）；\n"
+        "3. 不要翻译、不要音译、不要补全你不确定的信息；无法判断时原样返回；\n"
+        "4. 只输出 JSON，不要任何解释性文字。\n\n"
+        f"原始专辑名：{album or '(空)'}\n"
+        f"原始专辑艺人：{album_artist or '(空)'}\n"
+        f"曲目艺人：{' / '.join(artists[:5]) or '(空)'}\n"
+        f"曲目样例：{' / '.join(titles) or '(无)'}\n"
+    )
+
+
+def parse_query_hint(text: Any) -> Optional[tuple[str, str]]:
+    """解析 LLM 的清洗结果，返回 (album, artist)；无法解析时返回 None。"""
+    if not text:
+        return None
+    raw = str(text).strip()
+    match = re.search(r"\{.*\}", raw, re.S)
+    if not match:
+        return None
+    try:
+        data = json.loads(match.group(0))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    album = str(data.get("album") or "").strip()
+    artist = str(data.get("artist") or "").strip()
+    if not album:
+        return None
+    return album, artist
+
+
 def search_queries(
     album: Optional[str],
     title: Optional[str] = None,
@@ -380,12 +429,16 @@ def validate_candidate(
     directory_facts: Dict[str, Any],
     album: Optional[AlbumDetail] = None,
     alias_provider: Optional[Callable[[str], Sequence[str]]] = None,
+    track_match: str = "strict",
 ) -> tuple[bool, List[str]]:
     """
     候选校验（任一不满足即淘汰）：
     - 专辑类型/曲目数：单曲目录要求 1 首；专辑要求曲目数差 ≤1；
-    - 总时长：单曲差 ≤3s；专辑差 ≤10%；
+    - 总时长：单曲差 ≤3s；专辑差 ≤10%（宿主配置为忽略时长时不校验）；
     - 艺人归属：候选别名集合与标签艺人整名相等有交集。
+
+    ``track_match`` 对应宿主 ``MUSIC_TRACK_MATCH``：``ignore_duration`` 表示
+    不再用总时长淘汰候选（曲目数/艺人仍校验）。
     """
     reasons: List[str] = []
     dir_count = directory_facts.get("track_count")
@@ -409,7 +462,14 @@ def validate_candidate(
 
     dir_duration = float(directory_facts.get("duration") or 0.0)
     cand_duration = (_album_duration(album) if album is not None else None) or candidate.duration
-    if not dir_duration or not cand_duration:
+    # 宿主配置为「忽略时长」时不再按时长淘汰（fallback_ignore_duration 同样视为可接受）
+    skip_duration = str(track_match or "").strip().lower() in {
+        "ignore_duration",
+        "fallback_ignore_duration",
+    }
+    if skip_duration:
+        pass
+    elif not dir_duration or not cand_duration:
         reasons.append("缺少总时长，无法校验")
     else:
         diff = abs(float(cand_duration) - dir_duration)
@@ -440,6 +500,7 @@ def decide_ai(
     timeout: float = 30.0,
     min_confidence: float = 0.75,
     alias_provider: Optional[Callable[[str], Sequence[str]]] = None,
+    track_match: str = "strict",
 ) -> AIStageResult:
     """
     执行 AI 决策与校验。
@@ -460,6 +521,7 @@ def decide_ai(
             directory_facts=directory_facts,
             album=None,
             alias_provider=alias_provider,
+            track_match=track_match,
         )
         if ok:
             valid.append(item)
@@ -469,6 +531,49 @@ def decide_ai(
         return AIStageResult(
             False,
             "没有通过预校验的 MusicBrainz 候选",
+            eliminated=eliminated,
+        )
+
+    # 唯一候选且校验通过：直接采用，不再调用 LLM（省 token，也不会被超时拖死）
+    if len(valid) == 1:
+        only = valid[0]
+        only_album = _safe_fetch(fetch_album, only.rgid)
+        decision = AIDecision(
+            decision="apply",
+            release_group_id=only.rgid,
+            confidence=1.0,
+            reason="唯一候选，直接采用",
+        )
+        if only_album is None:
+            return AIStageResult(
+                True,
+                "唯一候选直接采用（无专辑详情，走 A 落地）",
+                decision=decision,
+                candidate=only,
+                eliminated=eliminated,
+            )
+        ok, reasons = validate_candidate(
+            candidate=only,
+            directory_facts=directory_facts,
+            album=only_album,
+            alias_provider=alias_provider,
+            track_match=track_match,
+        )
+        if not ok:
+            return AIStageResult(
+                False,
+                "唯一候选详情校验不通过：" + "；".join(reasons),
+                decision=decision,
+                album=only_album,
+                candidate=only,
+                eliminated=eliminated,
+            )
+        return AIStageResult(
+            True,
+            "唯一候选直接采用",
+            decision=decision,
+            album=only_album,
+            candidate=only,
             eliminated=eliminated,
         )
 
@@ -543,6 +648,7 @@ def decide_ai(
             directory_facts=directory_facts,
             album=album,
             alias_provider=alias_provider,
+            track_match=track_match,
         )
         if not ok:
             return AIStageResult(

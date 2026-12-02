@@ -388,6 +388,16 @@ def judge_directory(
             per_file_missing.append(f"{Path(facts.path).name}: {'/'.join(missing)}")
     result.album = next((f.album for f in facts_list if f.album), None)
     result.album_artist = next((f.album_artist for f in facts_list if f.album_artist), None)
+    if not result.album_artist:
+        # 与宿主 _album_artist() 一致的回落：整目录只有唯一曲目艺人时，用它充当专辑署名。
+        unique_artists: List[str] = []
+        for facts in facts_list:
+            for name in list(facts.artists or []):
+                text = (name or "").strip()
+                if text and text not in unique_artists:
+                    unique_artists.append(text)
+        if len(unique_artists) == 1:
+            result.album_artist = unique_artists[0]
     result.tag_year = next((f.year for f in facts_list if f.year), None)
 
     album_level_missing: List[str] = []

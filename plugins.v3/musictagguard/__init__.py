@@ -106,7 +106,7 @@ class MusicTagGuard(_PluginBase):
         "只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.5.7"
+    plugin_version = "0.6.0"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -120,7 +120,8 @@ class MusicTagGuard(_PluginBase):
         self._enabled = False
         self._dry_run = True
         self._ai_enabled = True
-        self._ai_timeout = 30.0
+        self._mb_unavailable = False
+        self._ai_timeout = 60.0
         self._min_confidence = 0.75
         self._notify_enabled = True
         self._enrich_enabled = True
@@ -162,7 +163,7 @@ class MusicTagGuard(_PluginBase):
         self._dry_run = self._parse_bool(config.get("dry_run"), True)
         self._ai_enabled = self._parse_bool(config.get("ai_enabled"), True)
         self._notify_enabled = self._parse_bool(config.get("notify"), True)
-        self._ai_timeout = self._parse_float(config.get("ai_timeout_seconds"), 30.0, 3.0, 300.0)
+        self._ai_timeout = self._parse_float(config.get("ai_timeout_seconds"), 60.0, 3.0, 300.0)
         self._min_confidence = self._parse_float(config.get("min_confidence"), 0.75, 0.0, 1.0)
         self._enrich_enabled = self._parse_bool(config.get("enrich_missing_metadata"), True)
         raw_sources = config.get("enrich_sources")
@@ -1241,6 +1242,7 @@ class MusicTagGuard(_PluginBase):
                 timeout=self._ai_timeout,
                 min_confidence=self._min_confidence,
                 alias_provider=self._alias_names_for,
+                track_match=self._track_match_mode(),
             )
             for item in stage.eliminated:
                 logger.info(f"【音乐整理优化】候选淘汰：{item}")
@@ -1259,6 +1261,23 @@ class MusicTagGuard(_PluginBase):
         if not landing.applied:
             return None, landing.reason
         return landing, ""
+
+    @staticmethod
+    def _track_match_mode() -> str:
+        """读取宿主的曲目对齐策略（MUSIC_TRACK_MATCH）。
+
+        strict=按时长校验；ignore_duration=忽略时长；fallback_ignore_duration=
+        严格失败后回落忽略时长。后两者在插件里都视为「不按时长淘汰」。
+        """
+        try:
+            from app.runtime.settings import get_runtime_setting  # type: ignore
+
+            raw = str(get_runtime_setting("MUSIC_TRACK_MATCH", "") or "").strip().lower()
+        except Exception:
+            return "strict"
+        if raw in {"ignore_duration", "fallback_ignore_duration"}:
+            return raw
+        return "strict"
 
     @staticmethod
     def _directory_facts(gate: GateResult) -> Dict[str, Any]:
@@ -1335,6 +1354,24 @@ class MusicTagGuard(_PluginBase):
             )
         return candidates
 
+    def _ai_query_hint(self, gate: GateResult) -> Optional[tuple[str, str]]:
+        """首轮检索 0 候选时，让 AI 清洗专辑名/艺人名，供第二轮检索。"""
+        if not self._ai_enabled:
+            return None
+        facts = self._directory_facts(gate)
+        prompt = ai_stage.build_query_hint_prompt(facts)
+        try:
+            reply = self._ask_llm(prompt, min(self._ai_timeout, 30.0))
+        except Exception as error:
+            logger.warning(f"【音乐整理优化】AI 清洗查询词失败：{error.__class__.__name__}: {error}")
+            return None
+        hint = ai_stage.parse_query_hint(reply)
+        if hint:
+            logger.info(
+                f"【音乐整理优化】首轮 0 候选，AI 清洗为：专辑「{hint[0]}」艺人「{hint[1] or '-'}」"
+            )
+        return hint
+
     def _collect_candidates(
         self, gate: GateResult, seed: Optional[List["ai_stage.Candidate"]] = None
     ) -> List[ai_stage.Candidate]:
@@ -1349,6 +1386,7 @@ class MusicTagGuard(_PluginBase):
         """
         album = (gate.album or "").strip()
         title = ""
+        self._mb_unavailable = False
         if gate.track_count == 1 and gate.files:
             title = (gate.files[0].title or "").strip()
 
@@ -1375,6 +1413,20 @@ class MusicTagGuard(_PluginBase):
         if album:
             for query in queries[:2]:
                 for item in self._mb_ws_releasegroup_candidates(query):
+                    add(item)
+
+        # 首轮 0 候选：可能是标签带了版本前缀/格式说明。让 AI 只做命名清洗，
+        # 再用清洗后的专辑名检索一次；MB 本身不可用（503/繁忙）时不做这一步。
+        if not candidates and not self._mb_unavailable:
+            hint = self._ai_query_hint(gate)
+            if hint:
+                cleaned_album, _cleaned_artist = hint
+                for query in ai_stage.search_queries(
+                    cleaned_album, title, is_single=gate.track_count == 1
+                ):
+                    for item in self._search_music_candidates(query):
+                        add(item)
+                for item in self._mb_ws_releasegroup_candidates(cleaned_album):
                     add(item)
 
         # WS 搜索结果常缺曲目数/总时长，预校验会因此淘汰正确候选。
@@ -1539,6 +1591,7 @@ class MusicTagGuard(_PluginBase):
                 except Exception:
                     continue
             time.sleep(1.0)
+        self._mb_unavailable = True
         return None
 
     def _fetch_album_ws(self, rgid: str) -> Optional[ai_stage.AlbumDetail]:
@@ -2025,7 +2078,7 @@ class MusicTagGuard(_PluginBase):
             "single_track_exempt": True,
             "dry_run": True,
             "ai_enabled": True,
-            "ai_timeout_seconds": 30,
+            "ai_timeout_seconds": 60,
             "min_confidence": 0.75,
             "enrich_missing_metadata": True,
             "enrich_sources": "musicbrainz,doubanmusic",
