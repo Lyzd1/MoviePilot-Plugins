@@ -75,11 +75,13 @@ from .gate import (
 
 _RECENT_LIMIT = 20
 _GATE_CACHE_LIMIT = 256
+#: AI 失败结果缓存时长（秒）：避免一次 MusicBrainz 503 长期毒化同目录
+_AI_FAIL_CACHE_TTL = 300
 
 #: 检索类日志/展示使用的主站与 beta 回退地址。
 _MB_WS_ROOT = "https://musicbrainz.org/ws/2"
 _MB_WS_ROOTS = ("https://musicbrainz.org/ws/2", "https://beta.musicbrainz.org/ws/2")
-_MB_USER_AGENT = "MusicTagGuard/0.9.2 ( https://github.com/Lyzd1/MoviePilot-Plugins )"
+_MB_USER_AGENT = "MusicTagGuard/0.9.3 ( https://github.com/Lyzd1/MoviePilot-Plugins )"
 #: MusicBrainz WS 限流：约 1 req/s。所有 WS 请求共用这个节拍，避免 busy。
 _MB_MIN_INTERVAL = 1.05
 _MB_RATE_LOCK = threading.Lock()
@@ -147,7 +149,7 @@ class MusicTagGuard(_PluginBase):
         "只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.2"
+    plugin_version = "0.9.3"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -176,7 +178,7 @@ class MusicTagGuard(_PluginBase):
         self._state: Dict[str, Any] = self._empty_state()
 
         self._gate_cache: Dict[str, GateResult] = {}
-        self._ai_cache: Dict[str, ai_stage.AIStageResult] = {}
+        self._ai_cache: Dict[str, Tuple[ai_stage.AIStageResult, float]] = {}
         self._alias_cache: Dict[str, List[str]] = {}
         self._logged: set = set()
         self._host_log_filter_loggers: List[logging.Logger] = []
@@ -553,9 +555,10 @@ class MusicTagGuard(_PluginBase):
                 add(getattr(row, "alias_name", None))
         except Exception as error:
             logger.debug(f"【音乐整理优化】读取系统别名库失败：{error}")
-        # MusicBrainz：补充候选校验用的跨语言别名。
-        for value in self._alias_names_for(canonical.canonical):
-            add(value)
+        # MusicBrainz：系统库已有别名时不再查 MB（避免 503 busy 拖慢整理）。
+        if len(pool) <= 1 or canonical.source != "db":
+            for value in self._alias_names_for(canonical.canonical):
+                add(value)
         return pool
 
     # ------------------------------------------------------------------ #
@@ -593,7 +596,12 @@ class MusicTagGuard(_PluginBase):
         gate: GateResult = pending["gate"]
         directory: Path = pending["directory"]
         key = gate_cache_key(directory)
-        stage = self._ai_cache.get(key)
+        stage = None
+        cached = self._ai_cache.get(key)
+        if cached is not None:
+            cached_stage, cached_at = cached
+            if cached_stage.ok or (time.time() - cached_at) <= _AI_FAIL_CACHE_TTL:
+                stage = cached_stage
         if stage is None:
             directory_facts = self._ai_directory_facts(gate)
             candidates, hint = self._collect_candidates(
@@ -619,7 +627,7 @@ class MusicTagGuard(_PluginBase):
             with self._lock:
                 if len(self._ai_cache) >= _GATE_CACHE_LIMIT:
                     self._ai_cache.clear()
-                self._ai_cache[key] = stage
+                self._ai_cache[key] = (stage, time.time())
         if not stage.ok or stage.decision is None:
             return None, stage.reason
         file_facts = self._file_facts_for(pending["file_path"], gate)
@@ -1033,23 +1041,29 @@ class MusicTagGuard(_PluginBase):
         candidates: List[ai_stage.Candidate] = []
         payload = None
         failed_all = True
-        for root in _MB_WS_ROOTS:
-            try:
-                candidate_url = url.replace(_MB_WS_ROOT, root, 1)
-                request = urllib.request.Request(
-                    candidate_url, headers={"User-Agent": _MB_USER_AGENT}
-                )
-                _mb_throttle()
-                with urllib.request.urlopen(request, timeout=10) as response:
-                    payload = json.loads(response.read().decode("utf-8"))
-                if isinstance(payload, dict) and payload.get("error"):
+        for attempt in range(3):
+            payload = None
+            for root in _MB_WS_ROOTS:
+                try:
+                    candidate_url = url.replace(_MB_WS_ROOT, root, 1)
+                    request = urllib.request.Request(
+                        candidate_url, headers={"User-Agent": _MB_USER_AGENT}
+                    )
+                    _mb_throttle()
+                    with urllib.request.urlopen(request, timeout=10) as response:
+                        payload = json.loads(response.read().decode("utf-8"))
+                    if isinstance(payload, dict) and payload.get("error"):
+                        payload = None
+                        continue
+                    failed_all = False
+                    if payload:
+                        break
+                except Exception:
                     payload = None
-                    continue
-                failed_all = False
-                if payload:
-                    break
-            except Exception:
-                payload = None
+            if payload or not failed_all:
+                break
+            # busy 常持续数秒：退避后重试，避免一次 503 让整张专辑漏掉
+            time.sleep(2.0 * (attempt + 1))
         if failed_all:
             # 主站与 beta 全部请求失败（503/超时）：标记 MB 不可用，
             # 后续不再做「AI 清洗名字二次检索」，直接按标签放行。
@@ -1099,7 +1113,7 @@ class MusicTagGuard(_PluginBase):
         注意 MB 的限流/繁忙常以 HTTP 200 + ``{"error": "...busy..."}`` 表达，
         不能只看 HTTP 状态；这里显式识别 error 体并换源重试。
         """
-        for attempt in range(2):
+        for attempt in range(3):
             for root in _MB_WS_ROOTS:
                 url = f"{root}{path}"
                 try:
@@ -1116,7 +1130,7 @@ class MusicTagGuard(_PluginBase):
                         return payload
                 except Exception:
                     continue
-            time.sleep(1.0)
+            time.sleep(2.0 * (attempt + 1))
         self._mb_mark_unavailable()
         return None
 
