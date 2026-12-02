@@ -1499,6 +1499,55 @@ class HookModeHandlerTest(unittest.TestCase):
         self.guard._record.assert_called_once()
         self.assertEqual(self.guard._record.call_args.args[1], "钩子身份")
 
+    def test_valid_rgid_writes_album_mediainfo(self):
+        updates = {
+            "album": "Album X",
+            "album_artist": "Artist A",
+            "artist": "Artist A",
+            "year": 2024,
+            "musicbrainz_release_group_id": VALID_RGID,
+            "media_id": VALID_RGID,
+            "cover_url": "https://example.com/cover.jpg",
+        }
+        self.guard._run_ai_landing.return_value = (self.landing(updates), "")
+        self.guard.on_music_identity_resolve(self.event)
+        info = self.data.mediainfo
+        self.assertEqual(info["album"], "Album X")
+        self.assertEqual(info["album_artist"], "Artist A")
+        self.assertEqual(info["artists"], ["Artist A"])
+        self.assertEqual(info["year"], 2024)
+        self.assertEqual(info["media_source"], "musicbrainz")
+        self.assertEqual(info["media_id"], VALID_RGID)
+        self.assertEqual(info["music_type"], "album")
+        self.assertEqual(info["musicbrainz_release_group_id"], VALID_RGID)
+        self.assertEqual(info["cover_url"], "https://example.com/cover.jpg")
+
+    def test_missing_fields_omitted_from_mediainfo(self):
+        self.guard._run_ai_landing.return_value = (self.landing(), "")
+        self.guard.on_music_identity_resolve(self.event)
+        info = self.data.mediainfo
+        self.assertNotIn("album", info)
+        self.assertNotIn("album_artist", info)
+        self.assertNotIn("artists", info)
+        self.assertNotIn("year", info)
+        self.assertNotIn("cover_url", info)
+        self.assertIsNone(info.get("album"))
+        for value in info.values():
+            self.assertIsNotNone(value)
+        self.assertEqual(info["media_id"], VALID_RGID)
+        self.assertEqual(info["media_source"], "musicbrainz")
+        self.assertEqual(info["music_type"], "album")
+
+    def test_mediainfo_exception_keeps_rgid(self):
+        self.data.mediainfo = None
+        self.guard._hook_mediainfo = mock.Mock(side_effect=RuntimeError("boom"))
+        self.guard._run_ai_landing.return_value = (self.landing(), "")
+        self.guard.on_music_identity_resolve(self.event)  # 不应抛出
+        self.assertEqual(self.data.release_group_id, VALID_RGID)
+        self.assertIsNone(self.data.mediainfo)
+        self.guard._record.assert_called_once()
+        self.assertEqual(self.guard._record.call_args.args[1], "钩子身份")
+
     def test_invalid_rgid_is_not_written(self):
         self.guard._run_ai_landing.return_value = (
             self.landing({"media_id": "not-a-uuid"}), ""

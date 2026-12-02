@@ -151,7 +151,7 @@ class MusicTagGuard(_PluginBase):
         "只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.8.1"
+    plugin_version = "0.8.2"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -395,6 +395,12 @@ class MusicTagGuard(_PluginBase):
             if rgid and _MB_ID_PATTERN.match(rgid):
                 data.release_group_id = rgid
                 data.source = "musictagguard"
+                # 专辑级字段包：宿主逐曲对位失败时用它兜底身份；异常绝不影响 ID 回写。
+                data.mediainfo = None
+                try:
+                    data.mediainfo = self._hook_mediainfo(rgid, landing, gate)
+                except Exception:
+                    pass
                 self._record(
                     directory,
                     "钩子身份",
@@ -420,6 +426,33 @@ class MusicTagGuard(_PluginBase):
                 f"【音乐整理优化】钩子身份解析异常，交由宿主原生流程"
                 f"（{error.__class__.__name__}）：{error}"
             )
+
+    def _hook_mediainfo(
+        self, rgid: str, landing: Any, gate: GateResult
+    ) -> Dict[str, Any]:
+        """把 landing 的专辑级字段整理成宿主可解析的 MusicInfo dict（只填非空项）。"""
+        updates = dict(getattr(landing, "updates", None) or {})
+        info: Dict[str, Any] = {}
+        for key in ("album", "album_artist", "year"):
+            value = updates.get(key)
+            if value not in (None, ""):
+                info[key] = value
+        artist = updates.get("artist")
+        if artist not in (None, ""):
+            info["artists"] = [str(artist)]
+        album_type = updates.get("album_type") or getattr(gate, "album_type", None)
+        if album_type not in (None, ""):
+            info["album_type"] = album_type
+        info["media_source"] = "musicbrainz"
+        info["media_id"] = rgid
+        info["music_type"] = "album"
+        info["musicbrainz_release_group_id"] = (
+            updates.get("musicbrainz_release_group_id") or rgid
+        )
+        cover_url = updates.get("cover_url")
+        if cover_url not in (None, ""):
+            info["cover_url"] = cover_url
+        return info
 
     def get_state(self) -> bool:
         """返回插件总开关。"""
