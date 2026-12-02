@@ -52,6 +52,21 @@ try:  # 宿主通知类型；导入失败时通知降级为无 mtype
 except Exception:  # pragma: no cover - 依赖宿主版本
     NotificationType = None  # type: ignore
 
+try:  # 宿主链式事件枚举；旧宿主没有 MusicIdentityResolve 时保持补丁模式
+    from app.schemas.types import ChainEventType  # type: ignore
+except Exception:  # pragma: no cover - 依赖宿主版本
+    ChainEventType = None  # type: ignore
+
+try:  # 宿主事件总线；缺 event_data 时处理器直接返回
+    from app.sdk.events import Event, eventmanager  # type: ignore
+except Exception:  # pragma: no cover - 依赖宿主版本
+    Event = Any  # type: ignore
+    eventmanager = None  # type: ignore
+
+#: 宿主新增的链式事件。存在时只回身份 ID，不再安装 monkeypatch / 校验指纹。
+_MUSIC_IDENTITY_EVENT = getattr(ChainEventType, "MusicIdentityResolve", None)
+HOOK_MODE = _MUSIC_IDENTITY_EVENT is not None
+
 from . import ai as ai_stage
 from . import enrich as enrich_stage
 from . import hostlog as host_log_patch
@@ -85,6 +100,11 @@ _MB_USER_AGENT = "MusicTagGuard/0.3.0 ( https://github.com/Lyzd1/MoviePilot-Plug
 
 #: 宿主逐首打的「使用完整音频标签整理」日志前缀（app/chain/transfer/music.py）。
 _HOST_MUSIC_TAG_LOG_MARKER = "使用完整音频标签整理"
+
+#: MusicBrainz 身份 ID 形态（与宿主 app/chain/transfer/music.py 一致）。
+_MB_ID_PATTERN = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
 
 
 class _HostMusicLogFilter(logging.Filter):
@@ -131,7 +151,7 @@ class MusicTagGuard(_PluginBase):
         "只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.7.5"
+    plugin_version = "0.8.0"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -160,6 +180,7 @@ class MusicTagGuard(_PluginBase):
         self._single_track_exempt = True
 
         self._patch_active = False
+        self._hook_mode = False
         self._album_patch_ok = False
         self._artist_name_cache: Dict[str, Optional[str]] = {}
         self._entry_dirs: set = set()
@@ -183,6 +204,8 @@ class MusicTagGuard(_PluginBase):
     def init_plugin(self, config: Optional[Dict[str, Any]] = None) -> None:
         """读取配置、恢复状态，并在源码指纹匹配时安装补丁。"""
         config = config or {}
+        # 同一实例重复初始化时先注销旧钩子，避免停用后仍响应事件。
+        self._deactivate_hook_mode()
         self._enabled = self._parse_bool(config.get("enabled"), False)
         self._dry_run = self._parse_bool(config.get("dry_run"), True)
         self._ai_enabled = self._parse_bool(config.get("ai_enabled"), True)
@@ -224,6 +247,7 @@ class MusicTagGuard(_PluginBase):
         self._logged.clear()
         self._remove_host_log_filter()
         self._patch_active = False
+        self._hook_mode = False
         self._album_patch_ok = False
         self._entry_dirs: set = set()
         self._watchdog_stop = threading.Event()
@@ -238,6 +262,22 @@ class MusicTagGuard(_PluginBase):
             except Exception:
                 pass
             logger.info("【音乐整理优化】插件未启用，闸门不生效")
+            return
+
+        if HOOK_MODE:
+            # 宿主已提供链式事件：只注册处理器，不装补丁、不校验源码指纹。
+            try:
+                self._activate_hook_mode()
+                self._install_host_log_filter()
+            except Exception as error:  # 注册失败不影响 MP 启动
+                self._hook_mode = False
+                self._patch_active = False
+                self._remove_host_log_filter()
+                logger.warning(
+                    f"【音乐整理优化】钩子注册失败，闸门未启用"
+                    f"（{error.__class__.__name__}）：{error}"
+                )
+            self._persist_state()
             return
 
         try:
@@ -263,13 +303,112 @@ class MusicTagGuard(_PluginBase):
             self._fingerprint_state = "error"
             self._fingerprint_detail = f"{error.__class__.__name__}: {error}"
             logger.warning(f"【音乐整理优化】安装补丁失败，闸门未启用：{error}")
-            self._notify_once(
-                "error",
+            self._notify(
                 "MusicTagGuard：闸门未启用",
                 f"安装补丁失败（{type(error).__name__}: {error}），已保持 MP 原生行为。",
             )
 
         self._persist_state()
+
+    def _deactivate_hook_mode(self) -> None:
+        """注销钩子处理器（幂等）；补丁模式下为空操作。"""
+        if not self._hook_mode:
+            return
+        self._hook_mode = False
+        try:
+            if eventmanager is not None and _MUSIC_IDENTITY_EVENT is not None:
+                eventmanager.remove_event_listener(
+                    _MUSIC_IDENTITY_EVENT, self.on_music_identity_resolve
+                )
+        except Exception as error:
+            logger.debug(f"【音乐整理优化】注销钩子处理器失败：{error}")
+
+    def _activate_hook_mode(self) -> None:
+        """注册 MusicIdentityResolve 处理器（B 模式），不安装任何 monkeypatch。"""
+        event = _MUSIC_IDENTITY_EVENT
+        if event is None or eventmanager is None:
+            raise RuntimeError("宿主不支持 MusicIdentityResolve 或事件总线不可用")
+        # 装饰器返回原函数，这里只借它完成注册；处理器仍可被直接调用。
+        eventmanager.register(event)(self.on_music_identity_resolve)
+        self._hook_mode = True
+        self._patch_active = True
+        self._fingerprint_state = "hook"
+        logger.info("【音乐整理优化】钩子模式已启用（MusicIdentityResolve）")
+
+    def on_music_identity_resolve(self, event: Event) -> None:
+        """在宿主进入本地标签直通前提供 MusicBrainz 身份（只回 release-group ID）。
+
+        有手选/下载身份时宿主不会触发本事件；插件只写回 ID，逐曲对位与
+        详情仍由宿主原生识别完成，对位失败时宿主静默回落原有流程。
+        """
+        try:
+            if not self.get_state():
+                return
+            data = getattr(event, "event_data", None)
+            if data is None:
+                return
+            directory_text = getattr(data, "directory", None)
+            if not directory_text:
+                return
+            directory = Path(str(directory_text))
+            if not directory.is_dir():
+                return
+
+            # 与 _patched_local 完全一致的目录级判定；放行时不参与，交宿主 local_tags。
+            gate = self._judge_cached(directory)
+            if decision_for_gate(gate, self._dry_run) == "pass":
+                return
+            if not self._ai_enabled:
+                self._record(directory, "钩子未命中", "AI 未启用")
+                self._log_dir_once(
+                    directory,
+                    "hook_miss",
+                    "【音乐整理优化】钩子未命中：AI 未启用，交由宿主原生流程",
+                )
+                return
+
+            pending = {
+                "gate": gate,
+                "directory": directory,
+                "file_path": getattr(data, "path", None),
+            }
+            # _run_ai_landing 内部按 gate_cache_key 缓存，同一目录只调一次 LLM。
+            landing, failure = self._run_ai_landing(pending, None, None)
+            rgid = ""
+            if landing is not None and landing.applied:
+                rgid = str(
+                    landing.updates.get("musicbrainz_release_group_id")
+                    or landing.updates.get("media_id")
+                    or ""
+                ).strip()
+            if rgid and _MB_ID_PATTERN.match(rgid):
+                data.release_group_id = rgid
+                data.source = "musictagguard"
+                self._record(
+                    directory,
+                    "钩子身份",
+                    f"提供 {rgid}（置信度 {landing.confidence:.2f}）",
+                )
+                self._log_dir_once(
+                    directory,
+                    "hook_identity",
+                    f"【音乐整理优化】钩子提供身份：{rgid}"
+                    f"（置信度 {landing.confidence:.2f}）",
+                )
+                return
+
+            reason = failure or "AI 未产生可用身份"
+            self._record(directory, "钩子未命中", reason)
+            self._log_dir_once(
+                directory,
+                "hook_miss",
+                f"【音乐整理优化】钩子未命中：{reason}，交由宿主原生流程",
+            )
+        except Exception as error:  # 钩子异常绝不影响宿主整理
+            logger.warning(
+                f"【音乐整理优化】钩子身份解析异常，交由宿主原生流程"
+                f"（{error.__class__.__name__}）：{error}"
+            )
 
     def get_state(self) -> bool:
         """返回插件总开关。"""
@@ -283,6 +422,7 @@ class MusicTagGuard(_PluginBase):
         if _ACTIVE is self:
             _ACTIVE = None
         self._remove_host_log_filter()
+        self._deactivate_hook_mode()
         self._patch_active = False
         self._album_patch_ok = False
         self._pending.clear()
@@ -2223,6 +2363,7 @@ class MusicTagGuard(_PluginBase):
             "matched": "匹配（闸门已启用）" if patch_active else "匹配（闸门未启用）",
             "mismatch": "不匹配（闸门未启用）",
             "error": "校验异常（闸门未启用）",
+            "hook": "钩子模式（已启用）" if patch_active else "钩子模式（未启用）",
             "unknown": "未知",
         }.get(fingerprint_state, fingerprint_state)
 

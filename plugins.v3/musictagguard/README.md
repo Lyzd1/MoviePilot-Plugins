@@ -40,6 +40,27 @@ AI 超时/异常/校验不通过一律放行原始 local_tags；`dry_run` 默认
 
 ---
 
+## 钩子模式（v0.8.0 起自动启用）
+
+宿主提供链式事件 `ChainEventType.MusicIdentityResolve`（源码分支
+`feature/music-identity-b`）时，插件**自动改用钩子模式**：
+
+- 启动时只注册 `on_music_identity_resolve` 处理器，**不再安装** 3 个 monkeypatch，
+  **不再校验** `source.sha256` 源码指纹——宿主升级不会让插件失效。
+- 宿主在「无手选/下载身份、即将走本地标签直通」前按文件广播事件；插件先做与补丁
+  模式完全一致的目录级闸门判定：
+  - 闸门通过（或 dry_run）→ 不参与，宿主照常使用 `local_tags`；
+  - 闸门拦截 → 走 AI，每个目录只调用一次 LLM（沿用 `_ai_cache`）。
+- 插件**只回写 `release_group_id`（B 模式）**，不回 mediainfo、不回 `release_id`；
+  宿主拿到 ID 后调用原生 `recognize_music_album_directory` 做逐曲对位，失败时静默
+  回落原有流程。
+- 未命中、ID 非法或任何异常 → 不改事件任何字段，只记判定记录/日志，不影响整理。
+
+宿主没有该事件时，插件行为与 v0.7.x 完全一致：指纹匹配后安装 3 个补丁 + 指纹校验。
+可以用详情页「源码指纹」一栏确认当前模式（显示「钩子模式（已启用）」即钩子模式）。
+
+---
+
 ## 配置项
 
 | 配置 | 默认值 | 说明 |

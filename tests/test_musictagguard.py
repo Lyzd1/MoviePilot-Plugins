@@ -105,7 +105,10 @@ class FingerprintTest(unittest.TestCase):
         expected = fingerprint_mod.load_expected(PLUGIN_DIR / "source.sha256")
         self.assertEqual(set(expected), set(fingerprint_mod.FINGERPRINT_NAMES))
         for value in expected.values():
-            self.assertRegex(value, r"^[0-9a-f]{64}$")
+            # 允许字符串或（跨宿主小版本的）字符串数组
+            values = value if isinstance(value, list) else [value]
+            for item in values:
+                self.assertRegex(item, r"^[0-9a-f]{64}$")
 
 
 class HostFileLogPatchTest(unittest.TestCase):
@@ -1314,6 +1317,263 @@ class EnrichFailureTest(unittest.TestCase):
         info = SimpleNamespace(cover_url=None, year=None, path="/m/01.flac")
         result = enricher.enrich(gate, Path("/nonexistent/dir"), meta, info)
         self.assertIsNone(result)
+
+
+# --------------------------------------------------------------------------- #
+# 钩子模式（MusicIdentityResolve，B 模式）
+# --------------------------------------------------------------------------- #
+PLUGIN_PARENT = str(PLUGIN_DIR.parent)
+if PLUGIN_PARENT not in sys.path:
+    sys.path.insert(0, PLUGIN_PARENT)
+
+VALID_RGID = "8f3a2b1c-4d5e-6f70-8a9b-0c1d2e3f4a5b"
+
+
+def _install_host_stubs():
+    """注入最小宿主模块桩，供离线导入插件主模块（不联网、不起 MP）。
+
+    其它测试文件可能已提前 setdefault 了部分 ``app.*`` 桩，这里按缺失补齐，
+    不覆盖已有模块，避免测试顺序影响。
+    """
+    import logging as _logging
+    import types
+
+    def ensure(name):
+        module = sys.modules.get(name)
+        if module is None:
+            module = types.ModuleType(name)
+            sys.modules[name] = module
+        if not hasattr(module, "__path__"):
+            module.__path__ = []
+        return module
+
+    for package in ("app", "app.sdk", "app.schemas", "app.chain",
+                    "app.chain.transfer"):
+        ensure(package)
+
+    sdk_logging = ensure("app.sdk.logging")
+    if not hasattr(sdk_logging, "logger"):
+        sdk_logging.logger = _logging.getLogger("musictagguard.test")
+
+    sdk_plugin = ensure("app.sdk.plugin")
+    if not hasattr(sdk_plugin, "_PluginBase"):
+        class _StubPluginBase:
+            def __init__(self):
+                pass
+
+            def get_data(self, key, default=None):
+                return None
+
+            def save_data(self, key, value):
+                return None
+
+            def post_message(self, **kwargs):
+                return None
+
+        sdk_plugin._PluginBase = _StubPluginBase
+
+    schemas_types = ensure("app.schemas.types")
+    if not hasattr(schemas_types, "ChainEventType"):
+        class ChainEventType:
+            MusicIdentityResolve = "music.identity.resolve"
+
+        schemas_types.ChainEventType = ChainEventType
+    if not hasattr(schemas_types, "NotificationType"):
+        class NotificationType:
+            Plugin = "Plugin"
+
+        schemas_types.NotificationType = NotificationType
+
+    sdk_events = ensure("app.sdk.events")
+    if not hasattr(sdk_events, "eventmanager"):
+        class Event:
+            def __init__(self, event_type=None, event_data=None):
+                self.event_type = event_type
+                self.event_data = event_data or {}
+
+        class _StubEventManager:
+            def __init__(self):
+                self.registered = []
+
+            def register(self, etype):
+                def decorator(func):
+                    self.registered.append((etype, func))
+                    return func
+
+                return decorator
+
+            def remove_event_listener(self, etype, func):
+                self.registered = [
+                    item for item in self.registered if item[1] != func
+                ]
+
+        sdk_events.Event = Event
+        sdk_events.eventmanager = _StubEventManager()
+
+    music = ensure("app.chain.transfer.music")
+    if not hasattr(music, "_musictagguard_active"):
+        music._musictagguard_active = None
+
+
+def load_plugin_module():
+    """导入 musictagguard 包（仅第一次真正执行，之后复用缓存）。"""
+    _install_host_stubs()
+    import musictagguard  # noqa: E402
+
+    return musictagguard
+
+
+class HookModeHandlerTest(unittest.TestCase):
+    """on_music_identity_resolve：只回 ID、失败不改事件。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.plugin = load_plugin_module()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.directory = Path(self.tmp.name)
+        self.file = self.directory / "01.flac"
+        self.file.write_bytes(b"fake")
+        self.guard = self.plugin.MusicTagGuard()
+        self.guard._enabled = True
+        self.guard._dry_run = False
+        self.guard._judge_cached = mock.Mock(return_value=SimpleNamespace(passed=False))
+        self.guard._run_ai_landing = mock.Mock()
+        self.guard._record = mock.Mock()
+        self.guard._log_dir_once = mock.Mock()
+        self.data = SimpleNamespace(
+            directory=str(self.directory),
+            path=str(self.file),
+            release_group_id=None,
+            release_id=None,
+            source="未知插件",
+        )
+        self.event = SimpleNamespace(event_data=self.data)
+
+    @staticmethod
+    def landing(updates=None, confidence=0.9, applied=True):
+        updates = updates if updates is not None else {
+            "musicbrainz_release_group_id": VALID_RGID,
+            "media_id": VALID_RGID,
+        }
+        return SimpleNamespace(applied=applied, updates=updates, confidence=confidence)
+
+    def test_disabled_returns_without_side_effects(self):
+        self.guard._enabled = False
+        self.guard.on_music_identity_resolve(self.event)
+        self.assertIsNone(self.data.release_group_id)
+        self.guard._judge_cached.assert_not_called()
+        self.guard._run_ai_landing.assert_not_called()
+
+    def test_missing_directory_returns(self):
+        self.data.directory = None
+        self.guard.on_music_identity_resolve(self.event)
+        self.guard._judge_cached.assert_not_called()
+        self.guard._run_ai_landing.assert_not_called()
+
+    def test_missing_event_data_returns(self):
+        self.guard.on_music_identity_resolve(SimpleNamespace(event_data=None))
+        self.guard._judge_cached.assert_not_called()
+
+    def test_gate_pass_skips_ai(self):
+        self.guard._judge_cached.return_value = SimpleNamespace(passed=True)
+        self.guard.on_music_identity_resolve(self.event)
+        self.guard._run_ai_landing.assert_not_called()
+        self.assertIsNone(self.data.release_group_id)
+
+    def test_ai_disabled_skips_ai_stage(self):
+        self.guard._ai_enabled = False
+        self.guard.on_music_identity_resolve(self.event)
+        self.guard._run_ai_landing.assert_not_called()
+        self.assertIsNone(self.data.release_group_id)
+        self.assertEqual(self.guard._record.call_args.args[1], "钩子未命中")
+
+    def test_valid_rgid_is_written(self):
+        self.guard._run_ai_landing.return_value = (self.landing(), "")
+        self.guard.on_music_identity_resolve(self.event)
+        self.assertEqual(self.data.release_group_id, VALID_RGID)
+        self.assertEqual(self.data.source, "musictagguard")
+        self.assertIsNone(self.data.release_id)
+        self.guard._record.assert_called_once()
+        self.assertEqual(self.guard._record.call_args.args[1], "钩子身份")
+
+    def test_invalid_rgid_is_not_written(self):
+        self.guard._run_ai_landing.return_value = (
+            self.landing({"media_id": "not-a-uuid"}), ""
+        )
+        self.guard.on_music_identity_resolve(self.event)
+        self.assertIsNone(self.data.release_group_id)
+        self.assertEqual(self.data.source, "未知插件")
+        self.assertEqual(self.guard._record.call_args.args[1], "钩子未命中")
+
+    def test_missing_landing_is_not_written(self):
+        self.guard._run_ai_landing.return_value = (None, "AI 超时，已放行")
+        self.guard.on_music_identity_resolve(self.event)
+        self.assertIsNone(self.data.release_group_id)
+        self.assertEqual(self.guard._record.call_args.args[1], "钩子未命中")
+
+    def test_ai_exception_is_swallowed(self):
+        self.guard._run_ai_landing.side_effect = RuntimeError("boom")
+        self.guard.on_music_identity_resolve(self.event)  # 不应抛出
+        self.assertIsNone(self.data.release_group_id)
+        self.guard._record.assert_not_called()
+
+    def test_ai_decision_cached_per_directory(self):
+        """同一目录多文件触发时只调用一次 AI（复用 _ai_cache）。"""
+        guard = self.plugin.MusicTagGuard()
+        pending = {
+            "gate": SimpleNamespace(),
+            "directory": self.directory,
+            "file_path": str(self.file),
+        }
+        stage = SimpleNamespace(ok=False, decision=None, reason="无候选", eliminated=[])
+        guard._directory_facts = mock.Mock(return_value={})
+        guard._collect_candidates = mock.Mock(return_value=([], None))
+        with mock.patch.object(
+            self.plugin.ai_stage, "decide_ai", return_value=stage
+        ) as decide:
+            self.assertEqual(guard._run_ai_landing(pending, None, None), (None, "无候选"))
+            self.assertEqual(guard._run_ai_landing(pending, None, None), (None, "无候选"))
+        decide.assert_called_once()
+
+
+class HookModeInstallTest(unittest.TestCase):
+    """HOOK_MODE 决定 init_plugin 注册钩子还是安装补丁。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.plugin = load_plugin_module()
+
+    def make_guard(self):
+        guard = self.plugin.MusicTagGuard()
+        guard._install_patch = mock.Mock(return_value=True)
+        guard._install_host_log_filter = mock.Mock()
+        guard._start_watchdog = mock.Mock()
+        return guard
+
+    def test_hook_mode_registers_handler_and_skips_patch(self):
+        guard = self.make_guard()
+        register = mock.Mock(return_value=lambda func: func)
+        eventmanager = mock.Mock()
+        eventmanager.register = register
+        with mock.patch.object(self.plugin, "HOOK_MODE", True), \
+                mock.patch.object(self.plugin, "_MUSIC_IDENTITY_EVENT", "hook-event"), \
+                mock.patch.object(self.plugin, "eventmanager", eventmanager):
+            guard.init_plugin({"enabled": True})
+        guard._install_patch.assert_not_called()
+        register.assert_called_once_with("hook-event")
+        self.assertTrue(guard._hook_mode)
+        self.assertTrue(guard._patch_active)
+
+    def test_no_hook_mode_still_installs_patch(self):
+        guard = self.make_guard()
+        with mock.patch.object(self.plugin, "HOOK_MODE", False):
+            guard.init_plugin({"enabled": True})
+        guard._install_patch.assert_called_once_with()
+        self.assertFalse(guard._hook_mode)
+        self.assertTrue(guard._patch_active)
 
 
 if __name__ == "__main__":
