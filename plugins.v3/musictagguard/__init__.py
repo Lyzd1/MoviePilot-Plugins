@@ -151,7 +151,7 @@ class MusicTagGuard(_PluginBase):
         "只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.8.0"
+    plugin_version = "0.8.1"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -354,9 +354,20 @@ class MusicTagGuard(_PluginBase):
             if not directory.is_dir():
                 return
 
-            # 与 _patched_local 完全一致的目录级判定；放行时不参与，交宿主 local_tags。
+            # 与 _patched_local 一致：dry-run 只判定不改变行为。
             gate = self._judge_cached(directory)
-            if decision_for_gate(gate, self._dry_run) == "pass":
+            if self._dry_run:
+                self._log_dir_once(
+                    directory,
+                    "hook_dry",
+                    "【音乐整理优化】钩子 dry-run：仅判定，不提供身份",
+                )
+                return
+            # 标签合规且未开「在线优先」→ 交宿主 local_tags，不提供身份。
+            if gate.passed and not self._prefer_online:
+                return
+            # 「在线优先」下单曲目录默认豁免，避免单曲被在线改名。
+            if self._prefer_online and self._single_track_exempt and gate.track_count <= 1:
                 return
             if not self._ai_enabled:
                 self._record(directory, "钩子未命中", "AI 未启用")
