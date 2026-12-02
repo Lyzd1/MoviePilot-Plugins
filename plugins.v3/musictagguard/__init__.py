@@ -106,7 +106,7 @@ class MusicTagGuard(_PluginBase):
         "只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.5.4"
+    plugin_version = "0.5.5"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -1354,8 +1354,9 @@ class MusicTagGuard(_PluginBase):
 
         # 宿主带回的候选通常只有名称与分数，校验前必须补齐曲目数/总时长，
         # 否则 validate_candidate 会因「候选缺少曲目数/总时长」整批淘汰。
+        # 这里不限制数量：正确候选的标题可能是另一种语言，按相似度截断会漏掉它。
         prefilled = 0
-        for item in list(candidates)[:5]:
+        for item in list(candidates):
             if item.track_count is not None and item.duration is not None:
                 continue
             detail = self._fetch_album(item.rgid)
@@ -1507,19 +1508,28 @@ class MusicTagGuard(_PluginBase):
         return candidates
 
     def _mb_ws_json(self, path: str) -> Any:
-        """MusicBrainz WS GET（主站失败自动回退 beta）。"""
-        for root in _MB_WS_ROOTS:
-            url = f"{root}{path}"
-            try:
-                request = urllib.request.Request(
-                    url, headers={"User-Agent": _MB_USER_AGENT}
-                )
-                with urllib.request.urlopen(request, timeout=12) as response:
-                    payload = json.loads(response.read().decode("utf-8"))
-                if payload:
-                    return payload
-            except Exception:
-                continue
+        """MusicBrainz WS GET（主站失败/繁忙时自动回退 beta，并做一次重试）。
+
+        注意 MB 的限流/繁忙常以 HTTP 200 + ``{"error": "...busy..."}`` 表达，
+        不能只看 HTTP 状态；这里显式识别 error 体并换源重试。
+        """
+        for attempt in range(2):
+            for root in _MB_WS_ROOTS:
+                url = f"{root}{path}"
+                try:
+                    request = urllib.request.Request(
+                        url, headers={"User-Agent": _MB_USER_AGENT}
+                    )
+                    with urllib.request.urlopen(request, timeout=12) as response:
+                        payload = json.loads(response.read().decode("utf-8"))
+                    if isinstance(payload, dict) and payload.get("error"):
+                        time.sleep(1.0)
+                        continue
+                    if payload:
+                        return payload
+                except Exception:
+                    continue
+            time.sleep(1.0)
         return None
 
     def _fetch_album_ws(self, rgid: str) -> Optional[ai_stage.AlbumDetail]:
