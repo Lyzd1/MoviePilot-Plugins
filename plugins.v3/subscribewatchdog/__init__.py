@@ -55,11 +55,12 @@ class SubscribeWatchdog(_PluginBase):
     plugin_name = "订阅待确认助手"
     plugin_desc = (
         "音乐专辑订阅新增后延迟检查：若该订阅没有下载记录，会重新拉取本轮资源，"
-        "筛出「待确认」候选并交给 AI 判断是否为目标专辑，结果记录到面板并通知。"
-        "第一版只判定不下载，不动订阅与媒体文件。"
+        "筛出「待确认」候选并按规则粗筛，再交给 AI 判断是否为目标专辑。"
+        "自动下载开关关闭时只发通知；开启后按订阅专辑身份自动提交下载，"
+        "让整理仍走身份命中而不是纯标签流程。"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.1.1"
+    plugin_version = "0.2.0"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "subscribewatchdog_"
@@ -76,6 +77,7 @@ class SubscribeWatchdog(_PluginBase):
         self._max_candidates = 12
         self._min_confidence = 0.75
         self._notify = True
+        self._auto_download = False
         self._only_album = True
 
         self._lock = threading.RLock()
@@ -95,6 +97,7 @@ class SubscribeWatchdog(_PluginBase):
         self._max_candidates = self._as_int(config.get("max_candidates"), 12, 1, 50)
         self._min_confidence = self._as_float(config.get("min_confidence"), 0.75, 0.0, 1.0)
         self._notify = self._as_bool(config.get("notify"), True)
+        self._auto_download = self._as_bool(config.get("auto_download"), False)
         self._only_album = self._as_bool(config.get("only_album"), True)
 
         self._records = self._load_records()
@@ -240,6 +243,16 @@ class SubscribeWatchdog(_PluginBase):
             record["ai"] = verdict
             hits = [item for item in verdict if item.get("is_target") and float(item.get("confidence") or 0) >= self._min_confidence]
             record["status"] = f"AI 判定命中 {len(hits)} 条" if hits else "AI 判定无命中"
+
+            if hits:
+                record["best"] = self._describe_best(filtered, hits)
+            if hits and self._auto_download:
+                ok, message, detail = self._submit_download(subscribe, target, filtered, hits)
+                record["download"] = {"ok": ok, "message": message, "detail": detail}
+                record["status"] = f"{record['status']}；{message}"
+            elif hits:
+                record["download"] = {"ok": False, "message": "自动下载未开启，仅通知", "detail": None}
+
             self._save_record(record)
             self._notify_summary(record, target, hits)
         except Exception as error:  # noqa: BLE001
@@ -348,6 +361,105 @@ class SubscribeWatchdog(_PluginBase):
                 scored.append((score, ctx))
         scored.sort(key=lambda item: item[0], reverse=True)
         return [ctx for _, ctx in scored[: self._max_candidates]]
+
+    # ------------------------------------------------------------------ #
+    # 自动下载
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _rank_candidate(ctx: Any) -> Tuple[int, int, int]:
+        torrent = getattr(ctx, "torrent_info", None)
+        meta = getattr(ctx, "meta_info", None)
+        try:
+            quality = int(getattr(meta, "audio_quality_score", 0) or 0)
+        except (TypeError, ValueError):
+            quality = 0
+        try:
+            seeders = int(getattr(torrent, "seeders", 0) or 0)
+        except (TypeError, ValueError):
+            seeders = 0
+        try:
+            size = int(getattr(torrent, "size", 0) or 0)
+        except (TypeError, ValueError):
+            size = 0
+        return quality, seeders, size
+
+    def _pick_best(self, candidates: List[Any], hits: List[Dict[str, Any]]) -> Optional[Any]:
+        best: Optional[Any] = None
+        best_rank: Optional[Tuple[int, int, int]] = None
+        for item in hits:
+            raw_index = item.get("index")
+            if raw_index is None:
+                continue
+            try:
+                index = int(raw_index) - 1
+            except (TypeError, ValueError):
+                continue
+            if index < 0 or index >= len(candidates):
+                continue
+            ctx = candidates[index]
+            torrent = getattr(ctx, "torrent_info", None)
+            if torrent is None or not _text(getattr(torrent, "enclosure", "")):
+                continue
+            rank = self._rank_candidate(ctx)
+            if best is None or rank > (best_rank or (0, 0, 0)):
+                best, best_rank = ctx, rank
+        return best
+
+    def _describe_best(self, candidates: List[Any], hits: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        ctx = self._pick_best(candidates, hits)
+        if ctx is None:
+            return None
+        meta = getattr(ctx, "meta_info", None)
+        torrent = getattr(ctx, "torrent_info", None)
+        return {
+            "site": self._site(ctx),
+            "title": self._title(ctx),
+            "quality": getattr(meta, "audio_quality_score", None),
+            "seeders": getattr(torrent, "seeders", None),
+        }
+
+    def _submit_download(
+        self,
+        subscribe: Any,
+        target: Any,
+        candidates: List[Any],
+        hits: List[Dict[str, Any]],
+    ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        """按订阅目标身份提交下载；失败只记录不抛出。"""
+        import copy
+
+        ctx = self._pick_best(candidates, hits)
+        if ctx is None:
+            return False, "命中候选缺少下载链接，未提交", None
+        detail = self._describe_best(candidates, hits)
+        try:
+            submit_ctx = copy.copy(ctx)
+            # 关键：下载历史写的是 media_info 的身份，必须是订阅目标（MB 专辑）
+            submit_ctx.media_info = target
+            try:
+                from app.application.subscription.priority import annotate_subscription_download  # type: ignore
+
+                annotate_subscription_download(subscribe, submit_ctx)
+            except Exception as error:  # noqa: BLE001
+                logger.warning(f"【订阅待确认助手】标注订阅下载失败（继续提交）：{error}")
+
+            from app.chain.download import DownloadChain  # type: ignore
+
+            result = DownloadChain().batch_download(
+                contexts=[submit_ctx],
+                username=getattr(subscribe, "username", None),
+                save_path=getattr(subscribe, "save_path", None),
+                downloader=getattr(subscribe, "downloader", None),
+                source="Subscribe",
+                custom_words=getattr(subscribe, "custom_words", None),
+            )
+            downloads = result[0] if isinstance(result, tuple) else result
+            if downloads:
+                return True, f"已提交下载：{self._title(ctx)[:40]}", detail
+            return False, "下载未受理（可能已存在或未通过过滤）", detail
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"【订阅待确认助手】提交下载失败：{error}")
+            return False, f"提交下载失败：{type(error).__name__}", detail
 
     def _ask_ai(self, target: Any, candidates: List[Any]) -> Optional[List[Dict[str, Any]]]:
         prompt = self._build_prompt(target, candidates)
@@ -500,7 +612,20 @@ class SubscribeWatchdog(_PluginBase):
                     lines.append(
                         f"❌ {item.get('site')} · {str(item.get('title'))[:50]} — {item.get('reason')}"
                     )
-            lines.append("（观察版：只判定，不自动下载）")
+            download = record.get("download") or {}
+            best = record.get("best") or {}
+            if hits:
+                if best:
+                    lines.append(
+                        f"选用：{best.get('site')} · {str(best.get('title'))[:50]}"
+                        f"（音质分 {best.get('quality')}，做种 {best.get('seeders')}）"
+                    )
+                if download.get("ok"):
+                    lines.append("⬇ 已自动提交下载（带订阅专辑身份）")
+                elif self._auto_download:
+                    lines.append(f"⚠ 未提交：{download.get('message')}")
+                else:
+                    lines.append("（自动下载开关关闭：仅通知，未下载）")
             self.post_message(
                 mtype=NotificationType.Plugin,
                 title="【订阅待确认助手】复核结果",
@@ -600,6 +725,7 @@ class SubscribeWatchdog(_PluginBase):
                 }],
             }]},
             switch("enabled", "启用插件", "关闭后不监听订阅新增事件"),
+            switch("auto_download", "自动下载命中资源", "关闭时只发通知；开启后按订阅专辑身份自动提交下载"),
             switch("only_album", "只处理专辑订阅", "关闭后单曲/录音订阅也会检查"),
             switch("ai_enabled", "启用 AI 判定", "关闭后只记录候选，不调用模型"),
             switch("notify", "发送结果通知", "每次复核发一条汇总，仅在有候选时"),
@@ -610,6 +736,7 @@ class SubscribeWatchdog(_PluginBase):
         ]
         default = {
             "enabled": False,
+            "auto_download": False,
             "only_album": True,
             "ai_enabled": True,
             "notify": True,
