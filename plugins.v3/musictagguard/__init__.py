@@ -79,7 +79,7 @@ _GATE_CACHE_LIMIT = 256
 #: 检索类日志/展示使用的主站与 beta 回退地址。
 _MB_WS_ROOT = "https://musicbrainz.org/ws/2"
 _MB_WS_ROOTS = ("https://musicbrainz.org/ws/2", "https://beta.musicbrainz.org/ws/2")
-_MB_USER_AGENT = "MusicTagGuard/0.9.0 ( https://github.com/Lyzd1/MoviePilot-Plugins )"
+_MB_USER_AGENT = "MusicTagGuard/0.9.1 ( https://github.com/Lyzd1/MoviePilot-Plugins )"
 #: MusicBrainz WS 限流：约 1 req/s。所有 WS 请求共用这个节拍，避免 busy。
 _MB_MIN_INTERVAL = 1.05
 _MB_RATE_LOCK = threading.Lock()
@@ -147,7 +147,7 @@ class MusicTagGuard(_PluginBase):
         "只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.0"
+    plugin_version = "0.9.1"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
