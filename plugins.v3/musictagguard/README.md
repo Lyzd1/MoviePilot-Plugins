@@ -170,8 +170,8 @@ AI 超时/异常/校验不通过一律放行原始 local_tags；`dry_run` 默认
      - 最高分与第二名差 ≥ 0.15 且 `accepts()`（默认分数 ≥ 0.55、曲目匹配 ≥ 0.7）→ 直接采纳；
      - 多个候选分数接近（差 < 0.1）→ 复用现有 AI 阶段裁决，**只选候选、不编造数据**，
        最低置信度 `enrich_ai_min_confidence`（默认 0.5）；
-   - 仍缺封面 → 依次 HEAD `coverartarchive.org/release-group/<rgid>/front-500`、
-     `/release/<release_id>/front-500`，**200 才写入**。
+   - 仍缺封面 → 直接取 `coverartarchive.org/release-group/<rgid>/front-500`，
+     无 rgid 时取 `/release/<release_id>/front-500`，**不做 HEAD 预检**，写入首个非空 URL。
 2. **豆瓣音乐兜底**：MB 无可用结果 / CAA 无封面 / 仍缺年份时，
    `MediaChain().search_music("<album> <artist>", media_source=DoubanMusic)`，
    专辑名归一化后完全相等或互相包含、且曲目数一致（若豆瓣提供）→ 取 `cover_url` / `year`。
@@ -186,7 +186,8 @@ AI 超时/异常/校验不通过一律放行原始 local_tags；`dry_run` 默认
 不阻塞整理；同一目录只查一次（失败也缓存空结果）；MB WS 请求遵守 1 req/s。
 
 **封面落地**：插件只写 `cover_url`，不下载图片；由宿主 `music_poster` / `with_cover`
-负责下载与嵌入。`dry_run` 下只记录、不写入内存。
+负责下载与嵌入，`/front-500` 404 时由宿主回退 `/front` 并走宿主代理。
+`dry_run` 下只记录、不写入内存。
 
 ---
 
@@ -263,18 +264,18 @@ MP 升级后如出现「MP 源码已变化，闸门未启用」：
 【音乐整理优化】闸门已启用 (源码指纹匹配)
 ```
 
-目录判定不通过：
+目录判定不通过（逐条判定/候选/淘汰明细均在 DEBUG）：
 
 ```
-【音乐整理优化】目录判定：/music/xxx → 不通过：缺少封面（…）；逐曲元数据缺失：…
-【音乐整理优化】AI 候选 3 个：8f0c…, d82f…
-【音乐整理优化】候选淘汰：d82f…（Radio）：曲目数差 5 > 1
+【音乐整理优化】AI 候选 3 个
+【音乐整理优化】目录结论：/music/xxx → AI 修正（C，置信度 0.88，目标 d82ffce0）
 ```
 
 AI 修正成功：
 
 ```
-【音乐整理优化】AI 已修正（C，置信度 0.88）：/music/xxx → d82ffce0-5c54-478e-879f-21bc8fc40b8f
+【音乐整理优化】AI 筛选：选中 d82ffce0（C，置信度 0.88）
+【音乐整理优化】目录结论：/music/xxx → AI 修正（C，置信度 0.88，目标 d82ffce0）
 ```
 
 AI 失败放行：

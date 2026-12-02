@@ -445,7 +445,6 @@ class Enricher:
         *,
         fetch_json: Optional[Callable[[str], Any]] = None,
         fetch_album_detail: Optional[Callable[[str], Any]] = None,
-        head_ok: Optional[Callable[[str], bool]] = None,
         search_music: Optional[Callable[[str], Sequence[Any]]] = None,
         ask_llm: Optional[Callable[[str, float], str]] = None,
         aliases: Optional[Callable[[str], Sequence[str]]] = None,
@@ -458,7 +457,6 @@ class Enricher:
     ) -> None:
         self.fetch_json = fetch_json
         self.fetch_album_detail = fetch_album_detail
-        self.head_ok = head_ok
         self.search_music = search_music
         self.ask_llm = ask_llm
         self.aliases = aliases
@@ -790,14 +788,14 @@ class Enricher:
             return None
 
     def _pick_cover(self, urls: Sequence[str]) -> Optional[str]:
-        if self.head_ok is None:
-            return None
+        """直接取第一个非空 URL，不做任何网络探测。
+
+        宿主对 ``/front-500`` 自带 ``/front`` 404 回退与代理，下载失败也只影响
+        封面本身；插件先写 ``cover_url``，是否可下载交给宿主判断。
+        """
         for url in urls or []:
-            try:
-                if self.head_ok(url):
-                    return url
-            except Exception:
-                continue
+            if url:
+                return str(url)
         return None
 
     def _artist_for(self, gate: Any) -> Optional[str]:

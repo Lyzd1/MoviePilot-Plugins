@@ -33,6 +33,7 @@ import functools
 import sys
 import inspect
 import json
+import logging
 import os
 import queue
 import re
@@ -81,6 +82,29 @@ _MB_WS_ROOT = "https://musicbrainz.org/ws/2"
 _MB_WS_ROOTS = ("https://musicbrainz.org/ws/2", "https://beta.musicbrainz.org/ws/2")
 _MB_USER_AGENT = "MusicTagGuard/0.3.0 ( https://github.com/Lyzd1/MoviePilot-Plugins )"
 
+#: 宿主逐首打的「使用完整音频标签整理」日志前缀（app/chain/transfer/music.py）。
+_HOST_MUSIC_TAG_LOG_MARKER = "使用完整音频标签整理"
+
+
+class _HostMusicLogFilter(logging.Filter):
+    """把宿主逐首的「使用完整音频标签整理」日志降为 DEBUG。
+
+    只按文案匹配，不改动其它音乐日志；等级的可见性仍由宿主控制台过滤器
+    （按当前生效等级判断 ``record.levelno``）决定，因此全局 INFO 下不再显示。
+    """
+
+    __musictagguard_host_log__ = True
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+        except Exception:
+            return True
+        if _HOST_MUSIC_TAG_LOG_MARKER in message:
+            record.levelno = logging.DEBUG
+            record.levelname = "DEBUG"
+        return True
+
 
 def _mb_artist_ids(credits: Any) -> List[str]:
     """从 MusicBrainz artist-credit 提取 artist id 列表（去重保序）。"""
@@ -106,7 +130,7 @@ class MusicTagGuard(_PluginBase):
         "只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.6.3"
+    plugin_version = "0.7.0"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -149,8 +173,8 @@ class MusicTagGuard(_PluginBase):
         self._ai_cache: Dict[str, ai_stage.AIStageResult] = {}
         self._enrich_cache: Dict[str, Optional[enrich_stage.EnrichResult]] = {}
         self._pending = PendingStore(ttl=_PENDING_TTL, limit=_PENDING_LIMIT)
-        self._warned: set = set()
         self._logged: set = set()
+        self._host_log_filter_loggers: List[logging.Logger] = []
 
     # ------------------------------------------------------------------ #
     # 生命周期 / 配置
@@ -196,8 +220,8 @@ class MusicTagGuard(_PluginBase):
         self._enrich_cache.clear()
         self._artist_name_cache.clear()
         self._pending.clear()
-        self._warned.clear()
         self._logged.clear()
+        self._remove_host_log_filter()
         self._patch_active = False
         self._album_patch_ok = False
         self._entry_dirs: set = set()
@@ -223,14 +247,17 @@ class MusicTagGuard(_PluginBase):
                 _music_module._musictagguard_active = self
                 self._patch_active = True
                 logger.info("【音乐整理优化】闸门已启用 (源码指纹匹配)")
+                self._install_host_log_filter()
                 self._start_watchdog()
             else:
                 if _ACTIVE is self:
                     _ACTIVE = None
+                self._remove_host_log_filter()
                 logger.warning("【音乐整理优化】源码指纹不匹配，闸门未启用")
         except Exception as error:  # 任何失败都不得影响 MP 启动
             if _ACTIVE is self:
                 _ACTIVE = None
+            self._remove_host_log_filter()
             self._patch_active = False
             self._fingerprint_state = "error"
             self._fingerprint_detail = f"{error.__class__.__name__}: {error}"
@@ -254,9 +281,57 @@ class MusicTagGuard(_PluginBase):
             self._watchdog_stop.set()
         if _ACTIVE is self:
             _ACTIVE = None
+        self._remove_host_log_filter()
         self._patch_active = False
         self._album_patch_ok = False
         self._pending.clear()
+
+    def _host_log_filter_targets(self) -> List[str]:
+        """返回宿主音乐日志可能落到的控制台 logger 名。
+
+        宿主日志 facade 按调用栈路由：宿主代码被插件补丁包住时，日志会进入
+        插件自己的 ``plugins/<id>`` logger；否则进入主日志 ``moviepilot``。
+        两种都装，避免路由细节变化导致漏掉。
+        """
+        names = ["moviepilot"]
+        module = str(getattr(type(self), "__module__", "") or "")
+        parts = module.split(".")
+        if len(parts) >= 3 and parts[0] == "app" and parts[1] == "plugins":
+            names.append(f"plugins/{parts[2]}")
+        else:
+            names.append(f"plugins/{Path(__file__).resolve().parent.name}")
+        return names
+
+    def _install_host_log_filter(self) -> None:
+        """在宿主该 logger 上安装降级过滤器；失败只记 warning。"""
+        try:
+            loggers = [logging.getLogger(name) for name in self._host_log_filter_targets()]
+            for target in loggers:
+                # 插件重载后旧模块的 filter 可能还挂着，先按标记清掉。
+                for existing in list(target.filters):
+                    if getattr(existing, "__musictagguard_host_log__", False):
+                        target.removeFilter(existing)
+                target.addFilter(_HostMusicLogFilter())
+            self._host_log_filter_loggers = loggers
+        except Exception as error:
+            self._host_log_filter_loggers = []
+            logger.warning(
+                f"【音乐整理优化】安装宿主日志过滤器失败，保持原样"
+                f"（{error.__class__.__name__}）：{error}"
+            )
+
+    def _remove_host_log_filter(self) -> None:
+        """移除本插件安装的日志过滤器（幂等）。"""
+        targets = list(getattr(self, "_host_log_filter_loggers", []) or [])
+        for name in self._host_log_filter_targets():
+            candidate = logging.getLogger(name)
+            if candidate not in targets:
+                targets.append(candidate)
+        for target in targets:
+            for existing in list(target.filters):
+                if getattr(existing, "__musictagguard_host_log__", False):
+                    target.removeFilter(existing)
+        self._host_log_filter_loggers = []
 
     def _start_watchdog(self) -> None:
         """定期检查补丁是否仍挂在宿主模块上，丢失则自动重装。"""
@@ -293,7 +368,8 @@ class MusicTagGuard(_PluginBase):
                         if self._install_patch():
                             music_module._musictagguard_active = self
                             self._record(Path("/"), "补丁恢复", "监测到宿主模块重置，已自动重装")
-                            logger.info("【音乐整理优化】补丁已自动恢复")
+                            self._install_host_log_filter()
+                            logger.debug("【音乐整理优化】补丁已自动恢复")
                 except Exception as error:
                     logger.debug(f"【音乐整理优化】看门狗检查失败：{error}")
 
@@ -371,6 +447,7 @@ class MusicTagGuard(_PluginBase):
                     cleaned_album_artist or "-",
                     ", ".join(cleaned_artists) or "-",
                 ),
+                level="debug",
             )
         except Exception as error:
             logger.debug(f"【音乐整理优化】艺人归一失败，保留原查询：{error}")
@@ -532,7 +609,7 @@ class MusicTagGuard(_PluginBase):
             globals_dict["_finalize_music_group_context"] = finalize_wrapper
             patched_globals += 1
         if patched_globals:
-            logger.info(f"【音乐整理优化】已同步补丁到 {patched_globals} 个旧模块命名空间")
+            logger.debug(f"【音乐整理优化】已同步补丁到 {patched_globals} 个旧模块命名空间")
         return True
 
     def _notify_fingerprint_mismatch(
@@ -567,7 +644,7 @@ class MusicTagGuard(_PluginBase):
             _dir = str(Path(str(_fp or getattr(_fi, "path", ""))).parent)
             if _dir not in self._entry_dirs and len(self._entry_dirs) < 500:
                 self._entry_dirs.add(_dir)
-                logger.info(
+                logger.debug(
                     "【音乐整理优化】目录入口：%s（首个文件 %s，media_id=%s，status=%s）",
                     _dir,
                     Path(str(_fp or getattr(_fi, "path", ""))).name,
@@ -606,6 +683,7 @@ class MusicTagGuard(_PluginBase):
                         "放行(单曲)",
                         "在线优先：单曲目录保留本地标签整理",
                     )
+                    self._conclude_dir(online_directory, "单曲目录，保留本地标签")
                     return local_ctx
                 if self._dry_run:
                     self._record(
@@ -613,6 +691,7 @@ class MusicTagGuard(_PluginBase):
                         "在线优先(dry-run)",
                         "将跳过 local_tags，交宿主在线识别（仅记录）",
                     )
+                    self._conclude_dir(online_directory, "在线优先(dry-run)，仅记录")
                     return local_ctx
                 self._record(
                     online_directory,
@@ -638,8 +717,10 @@ class MusicTagGuard(_PluginBase):
                 detail = gate.summary()
                 if gate.passed:
                     self._record(directory, "放行", detail)
+                    self._conclude_dir(directory, "回落标签（闸门通过）")
                 else:
                     self._record(directory, "拦截", "dry-run，仅记录：" + detail)
+                    self._conclude_dir(directory, "回落标签（dry-run，仅记录拦截）")
                 return local_ctx
 
             self._record(directory, "拦截", gate.summary())
@@ -717,6 +798,28 @@ class MusicTagGuard(_PluginBase):
                 return True
         return str(getattr(obj, "media_source", "") or "").casefold() == "musicbrainz"
 
+    @staticmethod
+    def _identity_code(meta: Any, info: Any) -> str:
+        """取用于日志展示的 MB 身份短码（取不到时返回 ``-``）。"""
+        for obj in (meta, info):
+            for name in (
+                "musicbrainz_release_group_id",
+                "media_id",
+                "musicbrainz_release_id",
+            ):
+                value = getattr(obj, name, None)
+                if value:
+                    return str(value)[:8]
+        return "-"
+
+    def _conclude_dir(self, directory: Path | str, conclusion: str) -> None:
+        """每个目录只打一条 INFO 结论，概括本次整理最终走了哪条路。"""
+        self._log_dir_once(
+            directory,
+            "conclusion",
+            f"【音乐整理优化】目录结论：{directory} → {conclusion}",
+        )
+
     def _remember_pending(
         self,
         file_item: Any,
@@ -782,6 +885,10 @@ class MusicTagGuard(_PluginBase):
                     "等待重试",
                     f"宿主识别返回 {recognition.get('status')}，交由 MP 自动重试",
                 )
+                self._conclude_dir(
+                    pending["directory"],
+                    f"宿主识别返回 {recognition.get('status')}，等待自动重试",
+                )
                 return result
             # 元数据补全：即使原生识别已拿到 MB 身份，也先补 CAA 封面/年份/碟号，
             # 因此必须放在下面 _has_mb_identity 提前返回之前。
@@ -811,15 +918,21 @@ class MusicTagGuard(_PluginBase):
                         f"（{error.__class__.__name__}）：{error}"
                     )
             if self._has_mb_identity(meta) or self._has_mb_identity(info):
-                # 逐首调用，按目录只记一次即可（INFO 里带上即可，避免刷屏）
+                # 逐首调用；明细降为 DEBUG，INFO 只留每目录一条结论。
                 self._log_dir_once(
                     pending["directory"],
                     "online_ok",
                     f"【音乐整理优化】在线识别已获得身份，保留：{pending['directory']}",
+                    level="debug",
+                )
+                self._conclude_dir(
+                    pending["directory"],
+                    f"命中 MB（{self._identity_code(meta, info)}）",
                 )
                 return result
             if not self._ai_enabled:
                 self._record(pending["directory"], "AI失败", "AI 未启用，已放行")
+                self._conclude_dir(pending["directory"], "AI 未启用，回落标签")
                 return pending["local_ctx"]
 
             landing, failure = self._run_ai_landing(
@@ -828,8 +941,13 @@ class MusicTagGuard(_PluginBase):
             if landing is None or not landing.applied:
                 reason = failure or "AI 未产生可用身份"
                 self._record(pending["directory"], "AI失败", reason + "，已放行")
-                # 同一目录只打一条：整理是逐文件调用的，逐首刷屏没有信息量。
-                self._warn_dir_once(pending["directory"], f"【音乐整理优化】{reason}，已放行")
+                # 同一目录只打一条 INFO：这是正常放行结果，不是警告。
+                self._log_dir_once(
+                    pending["directory"],
+                    "ai_fail",
+                    f"【音乐整理优化】AI 筛选失败：{reason}，已放行",
+                )
+                self._conclude_dir(pending["directory"], f"AI 失败已放行（{reason}）")
                 return pending["local_ctx"]
 
             # 单曲（discard_shared_identity=False）时宿主 _recognize_music_batch_file
@@ -866,14 +984,20 @@ class MusicTagGuard(_PluginBase):
             self._log_dir_once(
                 pending["directory"],
                 "ai_ok",
-                f"【音乐整理优化】AI 已修正（{landing.path}，置信度 "
-                f"{landing.confidence:.2f}）：{pending['directory']} → {target}",
+                f"【音乐整理优化】AI 筛选：选中 {target}（{landing.path}，"
+                f"置信度 {landing.confidence:.2f}）",
+            )
+            self._conclude_dir(
+                pending["directory"],
+                f"AI 修正（{landing.path}，置信度 {landing.confidence:.2f}，"
+                f"目标 {target}）",
             )
             if landing.evidence:
                 self._log_dir_once(
                     pending["directory"],
                     "ai_evidence",
                     f"【音乐整理优化】AI 别名证据：{landing.evidence}",
+                    level="debug",
                 )
             return meta, info
         except Exception as error:
@@ -966,7 +1090,7 @@ class MusicTagGuard(_PluginBase):
             if len(self._gate_cache) >= _GATE_CACHE_LIMIT:
                 self._gate_cache.clear()
             self._gate_cache[key] = result
-        logger.info(f"【音乐整理优化】目录判定：{directory} → {result.summary()}")
+        logger.debug(f"【音乐整理优化】目录判定：{directory} → {result.summary()}")
         return result
 
     @staticmethod
@@ -986,7 +1110,6 @@ class MusicTagGuard(_PluginBase):
         return Enricher(
             fetch_json=self._http_json,
             fetch_album_detail=self._fetch_album,
-            head_ok=self._http_head_ok,
             search_music=self._search_douban_music,
             ask_llm=self._ask_llm,
             aliases=self._alias_names_for,
@@ -1031,35 +1154,6 @@ class MusicTagGuard(_PluginBase):
                 return json.loads(response.read().decode("utf-8"))
         except Exception:
             return None
-
-    def _http_head_ok(self, url: str) -> bool:
-        """HEAD 检查封面 URL 是否可用（直连优先，失败再走代理，跟随重定向）。"""
-        headers = {"User-Agent": _MB_USER_AGENT}
-        proxies = self._proxy_config()
-        attempts: List[Any] = [None]
-        if proxies:
-            attempts.append(proxies)
-        for proxy in attempts:
-            try:
-                import requests  # type: ignore
-
-                response = requests.head(
-                    url,
-                    headers=headers,
-                    timeout=8,
-                    allow_redirects=True,
-                    proxies=proxy,
-                )
-                if 200 <= int(response.status_code) < 300:
-                    return True
-            except Exception:
-                pass
-        try:
-            request = urllib.request.Request(url, method="HEAD", headers=headers)
-            with urllib.request.urlopen(request, timeout=8) as response:
-                return 200 <= int(getattr(response, "status", 0)) < 300
-        except Exception:
-            return False
 
     @staticmethod
     def _search_douban_music(query: str) -> List[Any]:
@@ -1128,7 +1222,7 @@ class MusicTagGuard(_PluginBase):
             detail = f"{fields} 来自 {result.source}"
             if result.evidence:
                 detail += f"（{result.evidence}）"
-            logger.info(f"【音乐整理优化】元数据补全：{detail}；目录 {path}")
+            logger.debug(f"【音乐整理优化】元数据补全：{detail}；目录 {path}")
             if self._dry_run:
                 self._record(path, "补全", "dry-run，仅记录：" + detail)
                 return {}
@@ -1176,7 +1270,7 @@ class MusicTagGuard(_PluginBase):
                 track_match=self._track_match_mode(),
             )
             for item in stage.eliminated:
-                logger.info(f"【音乐整理优化】候选淘汰：{item}")
+                logger.debug(f"【音乐整理优化】候选淘汰：{item}")
             with self._lock:
                 if len(self._ai_cache) >= _GATE_CACHE_LIMIT:
                     self._ai_cache.clear()
@@ -1419,9 +1513,11 @@ class MusicTagGuard(_PluginBase):
             # MB 约 1 req/s：连续补详情会被 busy 拒绝，留出间隔
             time.sleep(0.2)
 
-        logger.info(
-            f"【音乐整理优化】AI 候选 {len(candidates)} 个："
-            f"{', '.join(item.rgid for item in candidates[:8])}"
+        # 只保留数量：逐条 rgid 对日常排障没有增量信息，降为 DEBUG。
+        logger.info(f"【音乐整理优化】AI 候选 {len(candidates)} 个")
+        logger.debug(
+            "【音乐整理优化】AI 候选明细：%s",
+            ", ".join(item.rgid for item in candidates[:8]),
         )
         return candidates[:8]
 
@@ -1656,7 +1752,7 @@ class MusicTagGuard(_PluginBase):
 
             album = MediaChain().get_music_album(MediaSource.MusicBrainz, rgid)
         except Exception as error:
-            logger.info(
+            logger.debug(
                 f"【音乐整理优化】宿主专辑详情不可用，尝试 WS 回退"
                 f"（{error.__class__.__name__}）：{rgid}"
             )
@@ -1832,8 +1928,14 @@ class MusicTagGuard(_PluginBase):
             self._state["fingerprint_state"] = self._fingerprint_state
             self._persist_state()
 
-    def _log_dir_once(self, directory: Path | str, kind: str, message: str) -> None:
-        """同一目录同一类 INFO 只打一条（整理逐文件调用，逐首刷屏无信息量）。"""
+    def _log_dir_once(
+        self,
+        directory: Path | str,
+        kind: str,
+        message: str,
+        level: str = "info",
+    ) -> None:
+        """同一目录同一类日志只打一条（整理逐文件调用，逐首刷屏无信息量）。"""
         key = (str(directory), kind)
         with self._lock:
             if key in self._logged:
@@ -1841,18 +1943,8 @@ class MusicTagGuard(_PluginBase):
             if len(self._logged) >= 1000:
                 self._logged.clear()
             self._logged.add(key)
-        logger.info(message)
-
-    def _warn_dir_once(self, directory: Path | str, message: str) -> None:
-        """同一目录同一条消息只打一条 WARNING（整理是逐文件调用的）。"""
-        key = (str(directory), message[:40])
-        with self._lock:
-            if key in self._warned:
-                return
-            if len(self._warned) >= 1000:
-                self._warned.clear()
-            self._warned.add(key)
-        logger.warning(f"{message}：{directory}")
+        log_method = getattr(logger, level, logger.info)
+        log_method(message)
 
     def _notify(self, title: str, text: str) -> bool:
         """经插件基类发 MP 原生通知；失败只记日志并返回 False。"""
@@ -2164,7 +2256,32 @@ class MusicTagGuard(_PluginBase):
                 "text": "尚无记录：启用并发生音乐整理后会显示在这里。",
             })
 
+        clear_row = {
+            "component": "VRow",
+            "content": [{
+                "component": "VCol",
+                "props": {"cols": 12, "class": "d-flex justify-end"},
+                "content": [{
+                    "component": "VBtn",
+                    "props": {
+                        "size": "small",
+                        "variant": "outlined",
+                        "color": "error",
+                        "prepend-icon": "mdi-delete-sweep",
+                    },
+                    "text": "清除记录",
+                    "events": {
+                        "click": {
+                            "api": f"plugin/{self.__class__.__name__}/clear_records",
+                            "method": "post",
+                        }
+                    },
+                }],
+            }],
+        }
+
         return [
+            clear_row,
             status_card,
             stat_row,
             {
@@ -2174,9 +2291,33 @@ class MusicTagGuard(_PluginBase):
             },
         ]
 
+    def clear_records(self) -> Any:
+        """清空最近记录与计数统计；保留指纹通知去重等必要状态（幂等）。"""
+        with self._lock:
+            state = self._empty_state()
+            state["fingerprint_notified"] = self._state.get("fingerprint_notified", "")
+            state["fingerprint_state"] = self._state.get(
+                "fingerprint_state", self._fingerprint_state
+            )
+            self._state = state
+            self._persist_state()
+        try:
+            from app import schemas  # type: ignore
+
+            return schemas.Response(success=True, message="已清除判定记录与统计")
+        except Exception:
+            return {"success": True, "message": "已清除判定记录与统计"}
+
     def get_api(self) -> List[Dict[str, Any]]:
-        """无外部 API。"""
-        return []
+        """注册详情页「清除记录」按钮使用的插件 API。"""
+        return [{
+            "path": "/clear_records",
+            "endpoint": self.clear_records,
+            "methods": ["POST"],
+            "auth": "bear",
+            "summary": "清除 MusicTagGuard 判定记录与统计",
+            "description": "清空最近记录与计数，保留源码指纹状态",
+        }]
 
     @staticmethod
     def get_command() -> Optional[List[Dict[str, Any]]]:

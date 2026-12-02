@@ -922,6 +922,41 @@ class EnrichTriggerTest(unittest.TestCase):
         factory.assert_not_called()
 
 
+class EnrichCoverTest(unittest.TestCase):
+    def test_pick_cover_returns_first_non_empty_without_probe(self):
+        enricher = enrich_mod.Enricher(cache={})
+        self.assertEqual(
+            enricher._pick_cover(["", "https://cover/a.jpg", "https://cover/b.jpg"]),
+            "https://cover/a.jpg",
+        )
+        self.assertIsNone(enricher._pick_cover([]))
+        self.assertIsNone(enricher._pick_cover(["", None]))
+
+    def test_identity_cover_written_without_network(self):
+        fetch = mock.Mock(side_effect=AssertionError("不应发起网络请求"))
+        enricher = enrich_mod.Enricher(
+            fetch_json=fetch,
+            fetch_album_detail=lambda rgid: None,
+            cache={},
+            timeout=1.0,
+            mb_interval=0.0,
+        )
+        gate = enrich_gate(missing=["cover"], cover_ok=False)
+        meta = SimpleNamespace(cover_url=None, year=None)
+        info = SimpleNamespace(
+            musicbrainz_release_group_id="rg-1",
+            media_source="musicbrainz",
+            cover_url=None,
+            year=None,
+        )
+        result = enricher.enrich(gate, Path("/nonexistent/dir"), meta, info)
+        self.assertIsNotNone(result)
+        self.assertTrue(
+            result.updates["cover_url"].endswith("/release-group/rg-1/front-500")
+        )
+        fetch.assert_not_called()
+
+
 class EnrichFailureTest(unittest.TestCase):
     def test_all_fetchers_raise_returns_none(self):
         def boom(*args, **kwargs):
@@ -930,7 +965,6 @@ class EnrichFailureTest(unittest.TestCase):
         enricher = enrich_mod.Enricher(
             fetch_json=boom,
             fetch_album_detail=boom,
-            head_ok=boom,
             search_music=boom,
             ask_llm=boom,
             cache={},
