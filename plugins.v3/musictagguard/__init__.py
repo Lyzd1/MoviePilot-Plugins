@@ -106,7 +106,7 @@ class MusicTagGuard(_PluginBase):
         "只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.5.3"
+    plugin_version = "0.5.4"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -1369,8 +1369,9 @@ class MusicTagGuard(_PluginBase):
             for item in self._search_music_candidates(query):
                 add(item)
         if album:
-            for item in self._mb_ws_releasegroup_candidates(album):
-                add(item)
+            for query in queries[:2]:
+                for item in self._mb_ws_releasegroup_candidates(query):
+                    add(item)
 
         # WS 搜索结果常缺曲目数/总时长，预校验会因此淘汰正确候选；
         # 对前几个候选补一次专辑详情（宿主失败时走 WS 回退）。

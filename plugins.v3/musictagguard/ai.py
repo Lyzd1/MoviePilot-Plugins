@@ -18,14 +18,46 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 MEDIA_SOURCE_MUSICBRAINZ = "musicbrainz"
 
 
+def _convert_script(text: str, target: str) -> str:
+    """字形转换：优先宿主 ``app.foundation.text.convert``（容器自带），再退 zhconv。"""
+    try:
+        from app.foundation.text import convert  # type: ignore
+
+        return str(convert(text, target))
+    except Exception:
+        pass
+    try:
+        from zhconv import convert  # type: ignore
+
+        return str(convert(text, target))
+    except Exception:
+        return text
+
+
+def _to_simplified(text: str) -> str:
+    """繁→简（转换能力不可用时原样返回）；用于跨字形比较，不改显示值。"""
+    return _convert_script(text, "zh-hans")
+
+
+def _to_traditional(text: str) -> str:
+    """简→繁，仅用于生成检索变体。"""
+    return _convert_script(text, "zh-hant")
+
+
 def _text_key(value: Any) -> str:
-    """优先使用宿主 ``music_text_key`` 归一，不可用时回退本地等价实现。"""
+    """整名比较键：先繁→简，再用宿主 ``music_text_key`` 归一。
+
+    MusicBrainz 的规范名常是繁体（如 ``林俊傑``/``偉大的渺小``），而文件标签
+    常是简体；只做去标点/大小写会让两者永不相交，导致正确的候选被判
+    「艺人归属不匹配」。
+    """
+    raw = _to_simplified(str(value or ""))
     try:
         from app.domain.music import music_text_key  # type: ignore
 
-        return str(music_text_key(value) or "")
+        return str(music_text_key(raw) or "")
     except Exception:
-        text = unicodedata.normalize("NFKD", str(value or "")).casefold()
+        text = unicodedata.normalize("NFKD", raw).casefold()
         return "".join(
             char for char in text if char.isalnum() and not unicodedata.combining(char)
         )
@@ -249,18 +281,39 @@ def search_queries(
     is_single: bool = False,
 ) -> List[str]:
     """
-    候选检索查询词：只用专辑名；单曲目录再用曲名补一次。
+    候选检索查询词：专辑名为主，并补充括号内外名称与繁简变体。
 
     绝不拼接艺人名（可疑韩文/假名艺人会把搜索带到无关专辑）。
+
+    典型资源名形如 ``Message in a Bottle (伟大的渺小)``，而 MusicBrainz 上的
+    正式标题可能是 ``偉大的渺小``；只搜原文会命中一堆同名影视原声。
     """
     queries: List[str] = []
+
+    def add(value: Optional[str]) -> None:
+        text = str(value or "").strip()
+        if not text:
+            return
+        if text not in queries:
+            queries.append(text)
+
     album_text = str(album or "").strip()
     if album_text:
-        queries.append(album_text)
+        add(album_text)
+        match = re.match(r"^(.*?)\s*[（(]([^()（）]+)[)）]\s*$", album_text)
+        if match:
+            add(match.group(1))
+            add(match.group(2))
+        # 繁简变体：MB 中文标题常为繁体，标签常为简体（或相反）
+        for value in list(queries):
+            add(_to_simplified(value))
+            add(_to_traditional(value))
     title_text = str(title or "").strip()
     if is_single and title_text and title_text.casefold() != album_text.casefold():
-        queries.append(title_text)
-    return queries
+        add(title_text)
+        add(_to_simplified(title_text))
+        add(_to_traditional(title_text))
+    return queries[:5]
 
 
 def _directory_artist_keys(directory_facts: Dict[str, Any]) -> Set[str]:
