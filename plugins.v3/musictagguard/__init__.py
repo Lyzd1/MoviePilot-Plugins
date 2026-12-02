@@ -106,7 +106,7 @@ class MusicTagGuard(_PluginBase):
         "只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.5.5"
+    plugin_version = "0.5.6"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -149,6 +149,8 @@ class MusicTagGuard(_PluginBase):
         self._enrich_cache: Dict[str, Optional[enrich_stage.EnrichResult]] = {}
         self._pending = PendingStore(ttl=_PENDING_TTL, limit=_PENDING_LIMIT)
         self._notified: set = set()
+        self._warned: set = set()
+        self._logged: set = set()
 
     # ------------------------------------------------------------------ #
     # 生命周期 / 配置
@@ -195,6 +197,8 @@ class MusicTagGuard(_PluginBase):
         self._artist_name_cache.clear()
         self._pending.clear()
         self._notified.clear()
+        self._warned.clear()
+        self._logged.clear()
         self._patch_active = False
         self._album_patch_ok = False
         self._entry_dirs: set = set()
@@ -823,9 +827,11 @@ class MusicTagGuard(_PluginBase):
                         f"（{error.__class__.__name__}）：{error}"
                     )
             if self._has_mb_identity(meta) or self._has_mb_identity(info):
-                logger.info(
-                    f"【音乐整理优化】原生识别已获得身份，保留："
-                    f"{Path(str(pending['file_path'])).name}"
+                # 逐首调用，按目录只记一次即可（INFO 里带上即可，避免刷屏）
+                self._log_dir_once(
+                    pending["directory"],
+                    "online_ok",
+                    f"【音乐整理优化】在线识别已获得身份，保留：{pending['directory']}",
                 )
                 return result
             if not self._ai_enabled:
@@ -844,7 +850,8 @@ class MusicTagGuard(_PluginBase):
             if landing is None or not landing.applied:
                 reason = failure or "AI 未产生可用身份"
                 self._record(pending["directory"], "AI失败", reason + "，已放行")
-                logger.warning(f"【音乐整理优化】{reason}，已放行：{pending['directory']}")
+                # 同一目录只打一条：整理是逐文件调用的，逐首刷屏没有信息量。
+                self._warn_dir_once(pending["directory"], f"【音乐整理优化】{reason}，已放行")
                 self._notify_dir_once(
                     pending["directory"],
                     "ai_failed",
@@ -1352,20 +1359,6 @@ class MusicTagGuard(_PluginBase):
         for item in seed or []:
             add(item)
 
-        # 宿主带回的候选通常只有名称与分数，校验前必须补齐曲目数/总时长，
-        # 否则 validate_candidate 会因「候选缺少曲目数/总时长」整批淘汰。
-        # 这里不限制数量：正确候选的标题可能是另一种语言，按相似度截断会漏掉它。
-        prefilled = 0
-        for item in list(candidates):
-            if item.track_count is not None and item.duration is not None:
-                continue
-            detail = self._fetch_album(item.rgid)
-            if detail is None:
-                continue
-            item.track_count = detail.track_count or item.track_count
-            item.duration = detail.duration or item.duration
-            prefilled += 1
-
         for query in queries:
             for item in self._search_music_candidates(query):
                 add(item)
@@ -1374,29 +1367,35 @@ class MusicTagGuard(_PluginBase):
                 for item in self._mb_ws_releasegroup_candidates(query):
                     add(item)
 
-        # WS 搜索结果常缺曲目数/总时长，预校验会因此淘汰正确候选；
-        # 对前几个候选补一次专辑详情（宿主失败时走 WS 回退）。
-        # 按与目录标题的相似度优先补详情，避免正确候选排在搜索列表后面被漏掉。
+        # WS 搜索结果常缺曲目数/总时长，预校验会因此淘汰正确候选。
+        # 按「标题相关度」补详情：繁简归一后互为子串的优先，其次按相似度；
+        # 正确候选的标题可能是另一种语言，按原始相似度排序会被截断漏掉。
         if gate.track_count == 1 and gate.files:
             target_title = gate.files[0].title or gate.album
         else:
             target_title = gate.album
-        ordered = sorted(
-            candidates,
-            key=lambda item: -ai_stage._title_similar(item.title, target_title),
-        )
-        filled = prefilled
-        for item in ordered:
-            if filled >= 5:
-                break
+
+        def _related_rank(item: "ai_stage.Candidate") -> float:
+            left = ai_stage._to_simplified(item.title or "")
+            right = ai_stage._to_simplified(target_title or "")
+            if left and right and (left in right or right in left):
+                return 0.0
+            return 1.0 - ai_stage._title_similar(left, right)
+
+        filled = 0
+        for item in sorted(candidates, key=_related_rank):
             if item.track_count is not None and item.duration is not None:
                 continue
+            if filled >= 8:
+                break
             detail = self._fetch_album(item.rgid)
             if detail is None:
                 continue
             item.track_count = detail.track_count or item.track_count
             item.duration = detail.duration or item.duration
             filled += 1
+            # MB 约 1 req/s：连续补详情会被 busy 拒绝，留出间隔
+            time.sleep(0.2)
 
         logger.info(
             f"【音乐整理优化】AI 候选 {len(candidates)} 个："
@@ -1789,6 +1788,28 @@ class MusicTagGuard(_PluginBase):
             self._state["checked_at"] = now_text()
             self._state["fingerprint_state"] = self._fingerprint_state
             self._persist_state()
+
+    def _log_dir_once(self, directory: Path | str, kind: str, message: str) -> None:
+        """同一目录同一类 INFO 只打一条（整理逐文件调用，逐首刷屏无信息量）。"""
+        key = (str(directory), kind)
+        with self._lock:
+            if key in self._logged:
+                return
+            if len(self._logged) >= 1000:
+                self._logged.clear()
+            self._logged.add(key)
+        logger.info(message)
+
+    def _warn_dir_once(self, directory: Path | str, message: str) -> None:
+        """同一目录同一条消息只打一条 WARNING（整理是逐文件调用的）。"""
+        key = (str(directory), message[:40])
+        with self._lock:
+            if key in self._warned:
+                return
+            if len(self._warned) >= 1000:
+                self._warned.clear()
+            self._warned.add(key)
+        logger.warning(f"{message}：{directory}")
 
     def _notify_dir_once(self, directory: Path, kind: str, title: str, text: str) -> None:
         """同一目录同一事件只通知一次。"""
