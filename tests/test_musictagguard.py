@@ -504,6 +504,66 @@ class AITest(unittest.TestCase):
         self.assertTrue(result.ok, result.reason)
         self.assertEqual(ai_stage.adopt_kind(result.reason), ("直采", "候选直采"))
 
+    def test_unique_candidate_reports_candidate_stats_but_stays_direct_pick(self):
+        # 模拟 IU《LILAC》：6 个候选里预校验淘汰 5 个，只剩唯一候选直采
+        bad = [
+            ai_stage.Candidate(
+                rgid=f"bad-{index}", title="Other", artist="Nobody", year=1999,
+                track_count=9, duration=1234.0, source="test",
+            )
+            for index in range(5)
+        ]
+        result = ai_stage.decide_ai(
+            directory="/x",
+            directory_facts=self.facts(),
+            candidates=bad + self.candidates()[:1],
+            ask_llm=lambda prompt, timeout: "{}",
+            fetch_album=lambda rgid: self.album(),
+        )
+        self.assertTrue(result.ok, result.reason)
+        self.assertEqual(result.candidate_total, 6)
+        self.assertEqual(result.candidate_valid, 1)
+        self.assertEqual(ai_stage.adopt_kind(result.reason), ("直采", "候选直采"))
+
+    def test_detail_shows_ai_cleanup_and_candidate_count(self):
+        landing = ai_stage.Landing(
+            path="C",
+            applied=True,
+            reason="写入 MusicBrainz 身份并对齐曲目",
+            confidence=1.0,
+            adopt_reason="唯一候选，直接采用",
+            candidate_total=6,
+            candidate_valid=1,
+            hint_album="LILAC",
+            hint_artist="IU",
+        )
+        detail = ai_stage.format_landing_detail(landing, "rg-1")
+        self.assertIn("唯一候选，直接采用", detail)
+        self.assertIn("AI 清洗「LILAC / IU」后检索 6 个，校验后剩 1 个", detail)
+        self.assertNotIn("\n", detail)
+
+    def test_detail_without_cleanup_has_no_ai_cleanup_wording(self):
+        landing = ai_stage.Landing(
+            path="C",
+            applied=True,
+            reason="写入 MusicBrainz 身份并对齐曲目",
+            confidence=1.0,
+            adopt_reason="唯一候选，直接采用",
+            candidate_total=3,
+            candidate_valid=1,
+        )
+        detail = ai_stage.format_landing_detail(landing, "rg-1")
+        self.assertNotIn("AI 清洗", detail)
+        self.assertIn("检索 3 个，校验后剩 1 个", detail)
+
+    def test_detail_with_empty_stats_adds_nothing(self):
+        landing = ai_stage.Landing(path="C", applied=True, reason="落地", confidence=1.0)
+        detail = ai_stage.format_landing_detail(landing, "rg-1")
+        self.assertNotIn("AI 清洗", detail)
+        self.assertNotIn("检索", detail)
+        self.assertNotIn("校验后剩", detail)
+        self.assertEqual(ai_stage.format_candidate_trace(candidate_total=0), "")
+
     def test_leading_candidate_reason_maps_to_direct_pick(self):
         strong = ai_stage.Candidate(
             rgid="rg-1", title="Album", artist="Adele", year=2023,
@@ -526,7 +586,7 @@ class AITest(unittest.TestCase):
     def test_llm_reason_maps_to_ai_pick(self):
         result = self.decide(lambda prompt, timeout: self.reply("apply", rgid="rg-1"))
         self.assertTrue(result.ok, result.reason)
-        self.assertEqual(ai_stage.adopt_kind(result.reason), ("AI成功", "AI 选中"))
+        self.assertEqual(ai_stage.adopt_kind(result.reason), ("AI采集", "AI 采集"))
 
     def test_no_detail_keeps_album_fields_for_landing(self):
         result = ai_stage.decide_ai(
@@ -756,12 +816,47 @@ class AdoptKindTest(unittest.TestCase):
 
     def test_llm_reason_is_ai_pick(self):
         self.assertEqual(
-            ai_stage.adopt_kind("AI 采纳 b3b8..."), ("AI成功", "AI 选中")
+            ai_stage.adopt_kind("AI 采纳 b3b8..."), ("AI采集", "AI 采集")
         )
 
     def test_empty_reason_falls_back_to_ai_pick(self):
-        self.assertEqual(ai_stage.adopt_kind(""), ("AI成功", "AI 选中"))
-        self.assertEqual(ai_stage.adopt_kind("   "), ("AI成功", "AI 选中"))
+        self.assertEqual(ai_stage.adopt_kind(""), ("AI采集", "AI 采集"))
+        self.assertEqual(ai_stage.adopt_kind("   "), ("AI采集", "AI 采集"))
+
+    def test_hinted_path_is_ai_pick(self):
+        # AI 清洗查询词后再检索并采用：即使最终只有唯一候选，也归为 AI采集
+        self.assertEqual(
+            ai_stage.adopt_kind("唯一候选，直接采用", hinted=True),
+            ("AI采集", "AI 采集"),
+        )
+        self.assertEqual(
+            ai_stage.adopt_kind("分数领先直接采用（100 vs 70）", hinted=True),
+            ("AI采集", "AI 采集"),
+        )
+
+    def test_empty_state_has_ai_pick_count(self):
+        # 主模块依赖宿主，离线用 AST 校验 _empty_state 的字典键，防止重启/清除后归零
+        import ast
+
+        source = (PLUGIN_DIR / "__init__.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        func = next(
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == "_empty_state"
+        )
+        returns = [node for node in ast.walk(func) if isinstance(node, ast.Return)]
+        self.assertTrue(returns, "_empty_state 应有 return")
+        dict_node = returns[0].value
+        self.assertIsInstance(dict_node, ast.Dict)
+        keys = {
+            item.value
+            for item in dict_node.keys
+            if isinstance(item, ast.Constant) and isinstance(item.value, str)
+        }
+        self.assertIn("ai_pick_count", keys)
+        self.assertIn("auto_pick_count", keys)
+        self.assertIn("ai_failed", keys)
 
     def test_landing_adopt_reason_defaults_empty(self):
         landing = ai_stage.Landing()

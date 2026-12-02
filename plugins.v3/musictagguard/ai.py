@@ -154,6 +154,15 @@ class AIStageResult:
     candidate: Optional[Candidate] = None
     #: 预校验阶段被淘汰的候选及原因（供日志）
     eliminated: List[str] = field(default_factory=list)
+    #: 预校验前的候选总数（用于判定记录展示淘汰过程）
+    candidate_total: int = 0
+    #: 预校验后剩余候选数
+    candidate_valid: int = 0
+    #: 首轮 0 候选时 AI 清洗出的专辑名/艺人名；未清洗时为空
+    hint_album: str = ""
+    hint_artist: str = ""
+    #: 本次判定是否调用过 AI 清洗查询词（只要清洗过，最终采用一律记为「AI采集」）
+    hinted: bool = False
 
 
 @dataclass
@@ -169,8 +178,15 @@ class Landing:
     target: Dict[str, Any] = field(default_factory=dict)
     #: AI 给出的判定依据（应说明命中的别名证据）
     evidence: str = ""
-    #: 采用来源（唯一候选直采 / 分数领先直采 / LLM 选中），仅用于展示区分
+    #: 采用来源（唯一候选直采 / 分数领先直采 / AI 挑选），仅用于展示区分
     adopt_reason: str = ""
+    #: 候选统计与 AI 清洗信息，仅用于判定记录展示
+    candidate_total: int = 0
+    candidate_valid: int = 0
+    hint_album: str = ""
+    hint_artist: str = ""
+    #: 是否调用过 AI 清洗查询词（用于区分「直采」与「AI采集」）
+    hinted: bool = False
 
 
 # --------------------------------------------------------------------------- #
@@ -558,16 +574,28 @@ def decide_ai(
     min_confidence: float = 0.75,
     alias_provider: Optional[Callable[[str], Sequence[str]]] = None,
     track_match: str = "strict",
+    hint_album: str = "",
+    hint_artist: str = "",
+    hinted: bool = False,
 ) -> AIStageResult:
     """
     执行 AI 决策与校验。
 
     ``ask_llm(prompt, timeout)`` 负责真正调用 MP 的 LLM；超时需抛 TimeoutError。
     ``alias_provider(artist)`` 可选，用于补充候选艺人的 MusicBrainz 别名。
+    ``hint_album`` / ``hint_artist`` 是首轮 0 候选时 AI 清洗出的查询词，
+    ``hinted`` 表示本次是否调用过 AI 清洗；三者只带入结果供判定记录展示，
+    不参与判定。
     """
     candidates = list(candidates or [])
     if not candidates:
-        return AIStageResult(False, "没有可用的 MusicBrainz 候选")
+        return AIStageResult(
+            False,
+            "没有可用的 MusicBrainz 候选",
+            hint_album=hint_album,
+            hint_artist=hint_artist,
+            hinted=hinted,
+        )
 
     # 先用候选自带的曲目数/时长/艺人做预校验，淘汰明显不符的候选并记录原因
     valid: List[Candidate] = []
@@ -584,12 +612,25 @@ def decide_ai(
             valid.append(item)
         else:
             eliminated.append(f"{item.rgid}（{item.title or '-'}）：{'；'.join(reasons)}")
-    if not valid:
+    total = len(candidates)
+    valid_count = len(valid)
+
+    def _result(ok: bool, reason: str, **kwargs: Any) -> AIStageResult:
+        """统一补上候选统计与清洗信息，避免每个返回点重复传参。"""
+        kwargs.setdefault("eliminated", eliminated)
         return AIStageResult(
-            False,
-            "没有通过预校验的 MusicBrainz 候选",
-            eliminated=eliminated,
+            ok,
+            reason,
+            candidate_total=total,
+            candidate_valid=valid_count,
+            hint_album=hint_album,
+            hint_artist=hint_artist,
+            hinted=hinted,
+            **kwargs,
         )
+
+    if not valid:
+        return _result(False, "没有通过预校验的 MusicBrainz 候选")
 
     def _accept(item: Candidate, reason: str) -> AIStageResult:
         """直接采用某候选（仍用专辑详情复核一次，失败则放弃）。"""
@@ -607,12 +648,11 @@ def decide_ai(
             decision.artist = item.artist or ""
             decision.album_artist = item.artist or ""
             decision.year = item.year
-            return AIStageResult(
+            return _result(
                 True,
                 f"{reason}（无专辑详情，走 A 落地）",
                 decision=decision,
                 candidate=item,
-                eliminated=eliminated,
             )
         ok, reasons = validate_candidate(
             candidate=item,
@@ -622,21 +662,19 @@ def decide_ai(
             track_match=track_match,
         )
         if not ok:
-            return AIStageResult(
+            return _result(
                 False,
                 f"{reason}，但详情复核不通过：" + "；".join(reasons),
                 decision=decision,
                 album=detail,
                 candidate=item,
-                eliminated=eliminated,
             )
-        return AIStageResult(
+        return _result(
             True,
             reason,
             decision=decision,
             album=detail,
             candidate=item,
-            eliminated=eliminated,
         )
 
     # 唯一候选且校验通过：直接采用，不再调用 LLM（省 token，也不会被超时拖死）
@@ -670,35 +708,32 @@ def decide_ai(
     try:
         reply = ask_llm(prompt, timeout)
     except TimeoutError:
-        return AIStageResult(False, f"AI 超时（>{timeout:g}s）", eliminated=eliminated)
+        return _result(False, f"AI 超时（>{timeout:g}s）")
     except Exception as error:
-        return AIStageResult(
+        return _result(
             False,
             f"AI 异常：{error.__class__.__name__}: {error}",
-            eliminated=eliminated,
         )
 
     decision = parse_llm_decision(reply)
     if decision is None:
-        return AIStageResult(False, "AI 返回不可解析（非 JSON）", eliminated=eliminated)
+        return _result(False, "AI 返回不可解析（非 JSON）")
     if decision.decision != "apply":
-        return AIStageResult(
+        return _result(
             False,
             f"AI 无法确定：{decision.reason or 'decision=none'}",
             decision=decision,
-            eliminated=eliminated,
         )
     if decision.confidence < min_confidence:
-        return AIStageResult(
+        return _result(
             False,
             f"AI 置信度不足（{decision.confidence:.2f} < {min_confidence:.2f}）",
             decision=decision,
-            eliminated=eliminated,
         )
 
     rgid = decision.release_group_id.strip()
     if not rgid:
-        return AIStageResult(False, "AI 未给出 release_group_id", decision=decision, eliminated=eliminated)
+        return _result(False, "AI 未给出 release_group_id", decision=decision)
     candidate = next((item for item in valid if item.rgid == rgid), None)
     album = _safe_fetch(fetch_album, rgid)
     verified = album is not None
@@ -708,11 +743,10 @@ def decide_ai(
         except Exception:
             verified = False
     if candidate is None and not verified:
-        return AIStageResult(
+        return _result(
             False,
             f"release_group_id 不在候选内或未通过预校验且 MusicBrainz 查不到：{rgid}",
             decision=decision,
-            eliminated=eliminated,
         )
 
     if candidate is None:
@@ -736,21 +770,19 @@ def decide_ai(
             track_match=track_match,
         )
         if not ok:
-            return AIStageResult(
+            return _result(
                 False,
                 "校验不通过：" + "；".join(reasons),
                 decision=decision,
                 album=album,
                 candidate=candidate,
-                eliminated=eliminated,
             )
-    return AIStageResult(
+    return _result(
         True,
         "AI 校验通过" if album is not None else "AI 校验通过（无专辑详情，走 A 落地）",
         decision=decision,
         album=album,
         candidate=candidate,
-        eliminated=eliminated,
     )
 
 
@@ -803,14 +835,65 @@ def match_album_track(album: AlbumDetail, file_facts: Dict[str, Any]) -> Optiona
     return best
 
 
-def adopt_kind(adopt_reason: str) -> tuple:
-    """按采用来源区分展示：唯一候选 / 分数领先 = 直采，其余 = AI 选中。
+def format_candidate_trace(
+    *,
+    hint_album: str = "",
+    hint_artist: str = "",
+    candidate_total: int = 0,
+    candidate_valid: int = 0,
+) -> str:
+    """判定记录用的候选过程文案（含前导「；」，无需展示时返回空串）。
 
-    :return: (记录动作, 展示用词)，如 ("直采", "候选直采")
+    - 有 AI 清洗：写明清洗后的查询词与检索/校验结果；
+    - 无清洗但有淘汰：只写检索数与校验后剩余数；
+    - 无候选或未发生淘汰：不追加任何文案。
     """
+    total = max(int(candidate_total or 0), 0)
+    valid = max(int(candidate_valid or 0), 0)
+    album = (hint_album or "").strip()
+    artist = (hint_artist or "").strip()
+    if total <= 0:
+        return ""
+    if album:
+        return (
+            f"；AI 清洗「{album} / {artist or '-'}」后检索 {total} 个，"
+            f"校验后剩 {valid} 个"
+        )
+    if total > valid:
+        return f"；检索 {total} 个，校验后剩 {valid} 个"
+    return ""
+
+
+def format_landing_detail(landing: "Landing", target: str) -> str:
+    """拼装判定记录的详情行（候选过程只在有信息时追加，保持单行）。"""
+    adopt = (landing.adopt_reason or "").strip()
+    source = f"；{adopt}" if adopt else ""
+    trace = format_candidate_trace(
+        hint_album=landing.hint_album,
+        hint_artist=landing.hint_artist,
+        candidate_total=landing.candidate_total,
+        candidate_valid=landing.candidate_valid,
+    )
+    return (
+        f"{landing.path} 路径；置信度 {landing.confidence:.2f}；目标 {target}"
+        f"{source}；{landing.reason}{trace}"
+    )
+
+
+def adopt_kind(adopt_reason: str, hinted: bool = False) -> tuple:
+    """按「是否调用过 LLM」把采用结果归为两类：直采 / AI采集。
+
+    - ``hinted=True``：AI 清洗过查询词后检索并采用 → AI采集；
+    - 唯一候选 / 分数领先直采（未调用 LLM）→ 直采；
+    - 其余（多候选交给 LLM 挑选）→ AI采集。
+
+    :return: (记录动作, 展示用词)，如 ("直采", "候选直采") / ("AI采集", "AI 采集")
+    """
+    if hinted:
+        return ("AI采集", "AI 采集")
     text = (adopt_reason or "").strip()
     auto = text.startswith("唯一候选") or text.startswith("分数领先")
-    return ("直采", "候选直采") if auto else ("AI成功", "AI 选中")
+    return ("直采", "候选直采") if auto else ("AI采集", "AI 采集")
 
 
 def build_landing(

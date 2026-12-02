@@ -131,7 +131,7 @@ class MusicTagGuard(_PluginBase):
         "只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.7.4"
+    plugin_version = "0.7.5"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -989,14 +989,10 @@ class MusicTagGuard(_PluginBase):
                     pass
             target = landing.updates.get("media_id") or landing.updates.get("album") or ""
             adopt = (getattr(landing, "adopt_reason", "") or "").strip()
-            action, how = self._adopt_kind(adopt)
+            action, how = self._adopt_kind(adopt, bool(getattr(landing, "hinted", False)))
             # 落地文案（如「写入 MusicBrainz 身份并对齐曲目」）恒非空，
-            # 采用来源（唯一候选/分数领先/LLM）必须单独拼接，不能靠 or 兜底。
-            source = f"；{adopt}" if adopt else ""
-            detail = (
-                f"{landing.path} 路径；置信度 {landing.confidence:.2f}；目标 {target}"
-                f"{source}；{landing.reason}"
-            )
+            # 采用来源（唯一候选/分数领先/LLM）与候选过程都在 format_landing_detail 内拼接。
+            detail = ai_stage.format_landing_detail(landing, target)
             self._record(pending["directory"], action, detail)
             self._log_dir_once(
                 pending["directory"],
@@ -1027,9 +1023,9 @@ class MusicTagGuard(_PluginBase):
             return result
 
     @staticmethod
-    def _adopt_kind(adopt_reason: str) -> tuple:
-        """按采用来源区分展示：唯一候选/分数领先=直采，其余=AI 选中。"""
-        return ai_stage.adopt_kind(adopt_reason)
+    def _adopt_kind(adopt_reason: str, hinted: bool = False) -> tuple:
+        """按是否调用过 LLM 归类：唯一候选/分数领先=直采，其余=AI采集。"""
+        return ai_stage.adopt_kind(adopt_reason, hinted)
 
     @staticmethod
     def _music_info_from_meta(owner: Any, meta: Any) -> Any:
@@ -1295,7 +1291,7 @@ class MusicTagGuard(_PluginBase):
         stage = self._ai_cache.get(key)
         if stage is None:
             directory_facts = self._directory_facts(gate)
-            candidates = self._collect_candidates(gate, seed=seed_candidates)
+            candidates, hint = self._collect_candidates(gate, seed=seed_candidates)
             stage = ai_stage.decide_ai(
                 directory=str(directory),
                 directory_facts=directory_facts,
@@ -1307,6 +1303,9 @@ class MusicTagGuard(_PluginBase):
                 min_confidence=self._min_confidence,
                 alias_provider=self._alias_names_for,
                 track_match=self._track_match_mode(),
+                hint_album=hint[0] if hint else "",
+                hint_artist=hint[1] if hint else "",
+                hinted=bool(hint),
             )
             for item in stage.eliminated:
                 logger.debug(f"【音乐整理优化】候选淘汰：{item}")
@@ -1324,8 +1323,14 @@ class MusicTagGuard(_PluginBase):
         )
         if not landing.applied:
             return None, landing.reason
-        # 记录采用来源（唯一候选直采 / 分数领先直采 / LLM 选中），供展示区分，不参与落地
+        # 记录采用来源（唯一候选直采 / 分数领先直采 / AI 挑选），供展示区分，不参与落地
         landing.adopt_reason = stage.reason or ""
+        # 候选统计与 AI 清洗信息只随 landing 带到判定记录，不参与落地
+        landing.candidate_total = stage.candidate_total
+        landing.candidate_valid = stage.candidate_valid
+        landing.hint_album = stage.hint_album
+        landing.hint_artist = stage.hint_artist
+        landing.hinted = stage.hinted
         return landing, ""
 
     @staticmethod
@@ -1452,9 +1457,12 @@ class MusicTagGuard(_PluginBase):
 
     def _collect_candidates(
         self, gate: GateResult, seed: Optional[List["ai_stage.Candidate"]] = None
-    ) -> List[ai_stage.Candidate]:
+    ) -> Tuple[List[ai_stage.Candidate], Optional[tuple]]:
         """
-        收集候选（合并去重，最多 8 个）：
+        收集候选（合并去重，最多 8 个），并返回首轮 0 候选时的 AI 清洗结果。
+
+        :return: ``(candidates, hint)``；hint 为 ``(清洗专辑名, 清洗艺人名)``，
+                 未触发清洗时为 None（仅供判定记录展示，不参与判定）。
 
         1. 宿主打分过但未采用的候选（seed）排最前，避免重复搜索；
         2. 只用专辑名调 MediaChain().search_music；
@@ -1473,6 +1481,7 @@ class MusicTagGuard(_PluginBase):
         )
 
         candidates: List[ai_stage.Candidate] = []
+        hint: Optional[tuple] = None
         seen: set = set()
 
         def add(item: ai_stage.Candidate) -> None:
@@ -1560,7 +1569,7 @@ class MusicTagGuard(_PluginBase):
             "【音乐整理优化】AI 候选明细：%s",
             ", ".join(item.rgid for item in candidates[:8]),
         )
-        return candidates[:8]
+        return candidates[:8], hint
 
     @staticmethod
     def _search_music_candidates(query: str) -> List[ai_stage.Candidate]:
@@ -1924,8 +1933,8 @@ class MusicTagGuard(_PluginBase):
                 self._state["block_count"] = int(self._state.get("block_count", 0)) + 1
             elif action == "直采":
                 self._state["auto_pick_count"] = int(self._state.get("auto_pick_count", 0)) + 1
-            elif action == "AI成功":
-                self._state["ai_success"] = int(self._state.get("ai_success", 0)) + 1
+            elif action == "AI采集":
+                self._state["ai_pick_count"] = int(self._state.get("ai_pick_count", 0)) + 1
             elif action == "AI失败":
                 self._state["ai_failed"] = int(self._state.get("ai_failed", 0)) + 1
             elif action == "在线优先":
@@ -2011,6 +2020,8 @@ class MusicTagGuard(_PluginBase):
             "online_first_count": 0,
             "online_first_dry_count": 0,
             "auto_pick_count": 0,
+            "ai_pick_count": 0,
+            # 0.7.4 及以前的 LLM 选中计数，保留仅用于升级迁移，不再展示
             "ai_success": 0,
             "ai_failed": 0,
             "fingerprint_state": "unknown",
@@ -2029,6 +2040,12 @@ class MusicTagGuard(_PluginBase):
             for key in state:
                 if key in saved:
                     state[key] = saved[key]
+            # 0.7.5 起「AI 选中」改称「AI采集」：旧计数迁移一次，避免升级后归零
+            if "ai_pick_count" not in saved and "ai_success" in saved:
+                try:
+                    state["ai_pick_count"] = int(saved.get("ai_success") or 0)
+                except (TypeError, ValueError):
+                    state["ai_pick_count"] = 0
         if not isinstance(state.get("recent"), list):
             state["recent"] = []
         return state
@@ -2213,8 +2230,8 @@ class MusicTagGuard(_PluginBase):
             ("放行", state.get("pass_count", 0)),
             ("拦截", state.get("block_count", 0)),
             ("直采", state.get("auto_pick_count", 0)),
-            ("AI 选中", state.get("ai_success", 0)),
-            ("AI 失败", state.get("ai_failed", 0)),
+            ("AI采集", state.get("ai_pick_count", 0)),
+            ("AI失败", state.get("ai_failed", 0)),
         ]
         stat_row = {
             "component": "VRow",
