@@ -1245,7 +1245,9 @@ class HookModeHandlerTest(unittest.TestCase):
         self.guard = self.plugin.MusicTagGuard()
         self.guard._enabled = True
         self.guard._dry_run = False
-        self.guard._judge_cached = mock.Mock(return_value=SimpleNamespace(passed=False))
+        self.guard._judge_cached = mock.Mock(
+            return_value=SimpleNamespace(passed=False, track_count=5)
+        )
         self.guard._run_ai_landing = mock.Mock()
         self.guard._record = mock.Mock()
         self.guard._log_dir_once = mock.Mock()
@@ -1289,12 +1291,20 @@ class HookModeHandlerTest(unittest.TestCase):
         self.guard.on_music_identity_resolve(SimpleNamespace(event_data=None))
         self.guard._judge_cached.assert_not_called()
 
-    def test_gate_pass_skips_ai(self):
-        self.guard._judge_cached.return_value = SimpleNamespace(passed=True)
+    def test_gate_pass_still_requests_identity(self):
+        # 标签完整也一律在线识别：闸门通过不再短路
+        self.guard._judge_cached.return_value = SimpleNamespace(passed=True, track_count=5)
+        self.guard._run_ai_landing.return_value = (self.landing(), "")
+        self.guard.on_music_identity_resolve(self.event)
+        self.guard._run_ai_landing.assert_called_once()
+        self.assertEqual(self.data.release_group_id, VALID_RGID)
+
+    def test_single_track_is_exempt(self):
+        self.guard._single_track_exempt = True
+        self.guard._judge_cached.return_value = SimpleNamespace(passed=True, track_count=1)
         self.guard.on_music_identity_resolve(self.event)
         self.guard._run_ai_landing.assert_not_called()
         self.assertIsNone(self.data.release_group_id)
-        self.assertEqual(self.guard._record.call_args.args[1], "放行")
 
     def test_ai_disabled_skips_ai_stage(self):
         self.guard._ai_enabled = False
@@ -1508,7 +1518,6 @@ class CollectCandidatesCleanupTest(unittest.TestCase):
     def test_cleanup_triggers_once_and_retries_with_cleaned_query(self):
         guard = self.plugin.MusicTagGuard()
         guard._ai_enabled = True
-        guard._prefer_online = False
         calls = []
 
         def search(query):
@@ -1530,10 +1539,9 @@ class CollectCandidatesCleanupTest(unittest.TestCase):
         self.assertIn("LILAC IU", calls)
         self.assertIn("good-rgid", [item.rgid for item in candidates])
 
-    def test_prefer_online_uses_canonical_artist_in_first_query(self):
+    def test_canonical_artist_is_used_in_first_query(self):
         guard = self.plugin.MusicTagGuard()
         guard._ai_enabled = False
-        guard._prefer_online = True
         guard._single_track_exempt = True
         gate = self.make_gate()
         calls = []
@@ -1564,7 +1572,6 @@ class CollectCandidatesCleanupTest(unittest.TestCase):
     def test_no_plain_album_fallback_when_artist_known(self):
         guard = self.plugin.MusicTagGuard()
         guard._ai_enabled = True
-        guard._prefer_online = True
         gate = self.make_gate()
         calls = []
         mb_calls = []
@@ -1602,7 +1609,6 @@ class CollectCandidatesCleanupTest(unittest.TestCase):
     def test_no_cleanup_when_mb_unavailable(self):
         guard = self.plugin.MusicTagGuard()
         guard._ai_enabled = True
-        guard._prefer_online = False
         guard._search_music_candidates = lambda query: self.junk_candidates()
         guard._mb_ws_releasegroup_candidates = mock.Mock(return_value=[])
         guard._fetch_album = mock.Mock(return_value=None)

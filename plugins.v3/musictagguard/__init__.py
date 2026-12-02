@@ -7,9 +7,7 @@ MusicTagGuard —— MoviePilot 音乐整理「无 MusicBrainz 身份」准入�
 宿主提供链式事件 ``ChainEventType.MusicIdentityResolve`` 时，插件在宿主进入
 本地标签直通前接管判定：
 
-1. 目录级闸门（封面 / 元数据 / 多碟碟号）通过且未开「在线优先」→ 不参与，
-   宿主照常使用 local_tags；
-2. 「在线优先」下无身份时不区分标签是否完整，先做艺人名规范名解析，再以
+1. 非单曲目录（不区分标签是否完整）一律参与：先做艺人名规范名解析，再以
    「专辑 + 规范艺人」联合检索 MusicBrainz；分数达标直接采用，仅低分/未命中/
    歧义才调用 LLM 在真实候选中判断；
 3. 插件只回写 ``release_group_id``（以及专辑级 mediainfo 兜底），不写源文件；
@@ -81,7 +79,7 @@ _AI_FAIL_CACHE_TTL = 300
 #: 检索类日志/展示使用的主站与 beta 回退地址。
 _MB_WS_ROOT = "https://musicbrainz.org/ws/2"
 _MB_WS_ROOTS = ("https://musicbrainz.org/ws/2", "https://beta.musicbrainz.org/ws/2")
-_MB_USER_AGENT = "MusicTagGuard/0.9.3 ( https://github.com/Lyzd1/MoviePilot-Plugins )"
+_MB_USER_AGENT = "MusicTagGuard/0.10.0 ( https://github.com/Lyzd1/MoviePilot-Plugins )"
 #: MusicBrainz WS 限流：约 1 req/s。所有 WS 请求共用这个节拍，避免 busy。
 _MB_MIN_INTERVAL = 1.05
 _MB_RATE_LOCK = threading.Lock()
@@ -143,13 +141,13 @@ class MusicTagGuard(_PluginBase):
 
     plugin_name = "音乐整理优化"
     plugin_desc = (
-        "音乐整理的无身份决策插件（钩子模式）：目录标签不通过或开启在线优先时，"
+        "音乐整理的无身份决策插件（钩子模式）：非单曲目录一律在线识别，"
         "先解析专辑艺术家规范名，用「专辑 + 艺人」联合检索 MusicBrainz；"
         "分数达标直接采用，仅低分/未命中/歧义才调用 LLM 在真实候选中判断；"
         "只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.9.3"
+    plugin_version = "0.10.0"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -167,8 +165,7 @@ class MusicTagGuard(_PluginBase):
         self._ai_timeout = 60.0
         self._min_confidence = 0.75
         self._notify_enabled = True
-        # 在线优先：无身份时先不接本地标签，交宿主在线识别；失败再 AI，最后才回落标签。
-        self._prefer_online = False
+        # 单曲目录默认豁免，避免单曲被在线改名。
         self._single_track_exempt = True
 
         self._hook_mode = False
@@ -197,7 +194,6 @@ class MusicTagGuard(_PluginBase):
         self._notify_enabled = self._parse_bool(config.get("notify"), True)
         self._ai_timeout = self._parse_float(config.get("ai_timeout_seconds"), 60.0, 3.0, 300.0)
         self._min_confidence = self._parse_float(config.get("min_confidence"), 0.75, 0.0, 1.0)
-        self._prefer_online = self._parse_bool(config.get("prefer_online"), False)
         self._single_track_exempt = self._parse_bool(
             config.get("single_track_exempt"), True
         )
@@ -295,16 +291,8 @@ class MusicTagGuard(_PluginBase):
                     "【音乐整理优化】钩子 dry-run：仅判定，不提供身份",
                 )
                 return
-            # 标签合规且未开「在线优先」→ 交宿主 local_tags，不提供身份。
-            if gate.passed and not self._prefer_online:
-                self._record(
-                    directory,
-                    "放行",
-                    "钩子模式：标签闸门通过，交宿主本地标签",
-                )
-                return
-            # 「在线优先」下单曲目录默认豁免，避免单曲被在线改名。
-            if self._prefer_online and self._single_track_exempt and gate.track_count <= 1:
+            # 单曲目录默认豁免，避免单曲被在线改名；其余目录一律在线识别。
+            if self._single_track_exempt and gate.track_count <= 1:
                 return
             if not self._ai_enabled:
                 reason = "AI 未启用"
@@ -508,9 +496,7 @@ class MusicTagGuard(_PluginBase):
         return values
 
     def _needs_canonical_artist(self, gate: GateResult) -> bool:
-        """只有「在线优先」且不是单曲豁免目录才解析规范名。"""
-        if not self._prefer_online:
-            return False
+        """单曲豁免目录不解析规范名，其余目录一律解析。"""
         if self._single_track_exempt and gate.track_count <= 1:
             return False
         return True
@@ -1556,9 +1542,8 @@ class MusicTagGuard(_PluginBase):
                         "text": (
                             "音乐整理「无 MusicBrainz 身份」决策插件（钩子模式）。\n"
                             "• 宿主提供 MusicIdentityResolve 事件时自动启用；缺少该事件时插件不生效。\n"
-                            "• 默认行为：先校验封面/元数据，不通过才交 AI 在 MusicBrainz 候选中判断。\n"
-                            "• 开启「在线优先」后：无身份时不再区分标签是否完整，先解析专辑艺术家"
-                            "规范名，用「专辑 + 艺人」联合检索；未命中/歧义再交 AI，仍失败才回落标签。"
+                            "• 非单曲目录一律在线识别：先解析专辑艺术家规范名，"
+                            "用「专辑 + 艺人」联合检索；未命中/歧义再交 AI，仍失败才回落标签。"
                             "单曲目录默认豁免。\n"
                             "• 只写入内存 meta/info 与身份 ID，不修改、不移动、不删除任何音频文件。\n"
                             "• AI 超时/异常/校验不通过一律不提供身份，交宿主原生流程。\n"
@@ -1570,14 +1555,8 @@ class MusicTagGuard(_PluginBase):
         }]
         rows.append(switch("enabled", "启用插件", "总开关；需宿主提供 MusicIdentityResolve 事件"))
         rows.append(switch(
-            "prefer_online",
-            "在线优先（无身份时先在线识别）",
-            "默认关闭。开启后：无身份的音乐不再直接使用完整标签，先解析规范艺人再在线识别；"
-            "未命中再交 AI，仍失败才回落本地标签。单曲默认豁免",
-        ))
-        rows.append(switch(
             "single_track_exempt",
-            "单曲目录不参与在线优先",
+            "单曲目录不参与在线识别",
             "默认开启。单音轨目录仍按本地标签整理，避免单曲被在线改名",
         ))
         rows.append(switch("dry_run", "dry-run（只记录）", "默认开启；只判定与记录，不改变整理行为"))
@@ -1587,7 +1566,6 @@ class MusicTagGuard(_PluginBase):
         rows.append(switch("notify", "发送通知", "按目录聚合，每类事件最多一条"))
         defaults = {
             "enabled": False,
-            "prefer_online": False,
             "single_track_exempt": True,
             "dry_run": True,
             "ai_enabled": True,
