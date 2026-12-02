@@ -54,6 +54,7 @@ except Exception:  # pragma: no cover - 依赖宿主版本
 
 from . import ai as ai_stage
 from . import enrich as enrich_stage
+from . import hostlog as host_log_patch
 from . import normalize as normalize_stage
 from .enrich import Enricher, select_updates
 from .gate import (
@@ -130,7 +131,7 @@ class MusicTagGuard(_PluginBase):
         "只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.7.1"
+    plugin_version = "0.7.2"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -303,7 +304,7 @@ class MusicTagGuard(_PluginBase):
         return names
 
     def _install_host_log_filter(self) -> None:
-        """在宿主该 logger 上安装降级过滤器；失败只记 warning。"""
+        """安装控制台过滤器 + 文件日志包装；失败只记 warning。"""
         try:
             loggers = [logging.getLogger(name) for name in self._host_log_filter_targets()]
             for target in loggers:
@@ -319,6 +320,14 @@ class MusicTagGuard(_PluginBase):
                 f"【音乐整理优化】安装宿主日志过滤器失败，保持原样"
                 f"（{error.__class__.__name__}）：{error}"
             )
+        # 宿主文件日志绕过 logging handler，单独包装 _write_file_log（幂等）。
+        try:
+            host_log_patch.install_file_log_filter()
+        except Exception as error:
+            logger.warning(
+                f"【音乐整理优化】安装文件日志包装失败，保持原样"
+                f"（{error.__class__.__name__}）：{error}"
+            )
 
     def _remove_host_log_filter(self) -> None:
         """移除本插件安装的日志过滤器（幂等）。"""
@@ -332,6 +341,14 @@ class MusicTagGuard(_PluginBase):
                 if getattr(existing, "__musictagguard_host_log__", False):
                     target.removeFilter(existing)
         self._host_log_filter_loggers = []
+        # 还原被包装的宿主 _write_file_log（未安装时为空操作）。
+        try:
+            host_log_patch.restore_file_log_filter()
+        except Exception as error:
+            logger.warning(
+                f"【音乐整理优化】还原文件日志包装失败"
+                f"（{error.__class__.__name__}）：{error}"
+            )
 
     def _start_watchdog(self) -> None:
         """定期检查补丁是否仍挂在宿主模块上，丢失则自动重装。"""

@@ -18,6 +18,7 @@ import ai as ai_stage  # noqa: E402
 import enrich as enrich_mod  # noqa: E402
 import fingerprint as fingerprint_mod  # noqa: E402
 import gate as gate_mod  # noqa: E402
+import hostlog as hostlog_mod  # noqa: E402
 import pending as pending_mod  # noqa: E402
 from gate import AudioFacts  # noqa: E402
 
@@ -105,6 +106,78 @@ class FingerprintTest(unittest.TestCase):
         self.assertEqual(set(expected), set(fingerprint_mod.FINGERPRINT_NAMES))
         for value in expected.values():
             self.assertRegex(value, r"^[0-9a-f]{64}$")
+
+
+class HostFileLogPatchTest(unittest.TestCase):
+    """宿主文件日志包装：只丢匹配文案的 INFO，其余透传且可还原。"""
+
+    def setUp(self):
+        self.calls = []
+        calls = self.calls
+
+        class FakeLoggerManager:
+            @classmethod
+            def _write_file_log(cls, level, message, logfile, exc_info=None):
+                calls.append((level, message, logfile, exc_info))
+
+        self.manager = FakeLoggerManager
+        hostlog_mod.restore_file_log_filter(self.manager)
+
+    def tearDown(self):
+        hostlog_mod.restore_file_log_filter(self.manager)
+
+    def install(self):
+        self.assertTrue(hostlog_mod.install_file_log_filter(self.manager))
+
+    def test_info_marker_is_dropped(self):
+        self.install()
+        self.manager._write_file_log(
+            "INFO", f"{hostlog_mod.HOST_MUSIC_TAG_LOG_MARKER}：01.flac", "/tmp/a.log"
+        )
+        self.assertEqual(self.calls, [])
+
+    def test_info_other_message_passes_through(self):
+        self.install()
+        self.manager._write_file_log("INFO", "其它音乐日志", "/tmp/a.log", exc_info=None)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0][:3], ("INFO", "其它音乐日志", "/tmp/a.log"))
+
+    def test_debug_marker_passes_through(self):
+        self.install()
+        marker = hostlog_mod.HOST_MUSIC_TAG_LOG_MARKER
+        self.manager._write_file_log("DEBUG", f"{marker}：01.flac", "/tmp/a.log")
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0][0], "DEBUG")
+
+    def test_install_is_idempotent(self):
+        self.install()
+        wrapped = self.manager.__dict__["_write_file_log"].__func__
+        self.install()
+        self.assertIs(self.manager.__dict__["_write_file_log"].__func__, wrapped)
+        marker = hostlog_mod.HOST_MUSIC_TAG_LOG_MARKER
+        self.manager._write_file_log("DEBUG", f"{marker}：01.flac", "/tmp/a.log")
+        # 只调用一次原始函数，证明没有叠加包装。
+        self.assertEqual(len(self.calls), 1)
+
+    def test_restore_returns_original(self):
+        self.install()
+        self.assertTrue(hostlog_mod.restore_file_log_filter(self.manager))
+        self.assertFalse(hostlog_mod.restore_file_log_filter(self.manager))
+        marker = hostlog_mod.HOST_MUSIC_TAG_LOG_MARKER
+        self.manager._write_file_log("INFO", f"{marker}：01.flac", "/tmp/a.log")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_signature_mismatch_is_skipped(self):
+        class BadLoggerManager:
+            @classmethod
+            def _write_file_log(cls, level, msg, path):
+                raise AssertionError("不应被包装")
+
+        self.assertFalse(hostlog_mod.install_file_log_filter(BadLoggerManager))
+        self.assertNotIn(
+            "__musictagguard_file_log__",
+            vars(BadLoggerManager.__dict__["_write_file_log"].__func__),
+        )
 
 
 class GateFixture(unittest.TestCase):
