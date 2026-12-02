@@ -60,7 +60,7 @@ class SubscribeWatchdog(_PluginBase):
         "让整理仍走身份命中而不是纯标签流程。"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.2.0"
+    plugin_version = "0.2.1"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "subscribewatchdog_"
@@ -436,6 +436,11 @@ class SubscribeWatchdog(_PluginBase):
             submit_ctx = copy.copy(ctx)
             # 关键：下载历史写的是 media_info 的身份，必须是订阅目标（MB 专辑）
             submit_ctx.media_info = target
+            # 本插件已完成 AI 确认，宿主只放行 match_status 为 exact/None 的候选
+            submit_ctx.match_status = "exact"
+            submit_ctx.match_reason = "watchdog_ai_confirmed"
+            submit_ctx.media_info_is_target = True
+            submit_ctx.candidate_recognized = False
             try:
                 from app.application.subscription.priority import annotate_subscription_download  # type: ignore
 
