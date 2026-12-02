@@ -59,7 +59,7 @@ class SubscribeWatchdog(_PluginBase):
         "第一版只判定不下载，不动订阅与媒体文件。"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.1.0"
+    plugin_version = "0.1.1"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "subscribewatchdog_"
@@ -423,20 +423,15 @@ class SubscribeWatchdog(_PluginBase):
         except Exception as error:  # noqa: BLE001
             logger.warning(f"【订阅待确认助手】导入 LLMHelper 失败：{error}")
             return None
-        try:
-            llm = LLMHelper.get_llm()
-        except Exception as error:  # noqa: BLE001
-            logger.warning(f"【订阅待确认助手】获取 LLM 失败：{error}")
-            return None
-        if llm is None:
-            logger.warning("【订阅待确认助手】未配置可用的 LLM")
-            return None
 
         box: Dict[str, Any] = {}
 
         def runner() -> None:
             try:
                 async def inner() -> str:
+                    llm = await LLMHelper.get_llm()
+                    if llm is None:
+                        raise RuntimeError("未配置可用的 LLM")
                     response = await llm.ainvoke(prompt)
                     content = getattr(response, "content", None)
                     return content if isinstance(content, str) else str(response)
