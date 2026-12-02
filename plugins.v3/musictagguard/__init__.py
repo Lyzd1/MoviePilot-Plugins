@@ -106,7 +106,7 @@ class MusicTagGuard(_PluginBase):
         "只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.5.6"
+    plugin_version = "0.5.7"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -362,12 +362,16 @@ class MusicTagGuard(_PluginBase):
                 return
             album_meta.artists = cleaned_artists
             album_meta.album_artist = cleaned_album_artist
-            logger.info(
-                "【音乐整理优化】在线识别前艺人归一：%s / %s → %s / %s",
-                album_artist or "-",
-                ", ".join(artists) or "-",
-                cleaned_album_artist or "-",
-                ", ".join(cleaned_artists) or "-",
+            self._log_dir_once(
+                getattr(album_meta, "album", None) or "-",
+                "artist_normalize",
+                "【音乐整理优化】在线识别前艺人归一：%s / %s → %s / %s"
+                % (
+                    album_artist or "-",
+                    ", ".join(artists) or "-",
+                    cleaned_album_artist or "-",
+                    ", ".join(cleaned_artists) or "-",
+                ),
             )
         except Exception as error:
             logger.debug(f"【音乐整理优化】艺人归一失败，保留原查询：{error}")
@@ -891,12 +895,18 @@ class MusicTagGuard(_PluginBase):
                 "AI成功",
                 f"{landing.path} 路径；置信度 {landing.confidence:.2f}；目标 {target}",
             )
-            logger.info(
+            self._log_dir_once(
+                pending["directory"],
+                "ai_ok",
                 f"【音乐整理优化】AI 已修正（{landing.path}，置信度 "
-                f"{landing.confidence:.2f}）：{pending['directory']} → {target}"
+                f"{landing.confidence:.2f}）：{pending['directory']} → {target}",
             )
             if landing.evidence:
-                logger.info(f"【音乐整理优化】AI 别名证据：{landing.evidence}")
+                self._log_dir_once(
+                    pending["directory"],
+                    "ai_evidence",
+                    f"【音乐整理优化】AI 别名证据：{landing.evidence}",
+                )
             self._notify_dir_once(
                 pending["directory"],
                 "ai_success",
