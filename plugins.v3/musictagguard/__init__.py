@@ -80,6 +80,19 @@ _GATE_CACHE_LIMIT = 256
 _MB_WS_ROOT = "https://musicbrainz.org/ws/2"
 _MB_WS_ROOTS = ("https://musicbrainz.org/ws/2", "https://beta.musicbrainz.org/ws/2")
 _MB_USER_AGENT = "MusicTagGuard/0.9.0 ( https://github.com/Lyzd1/MoviePilot-Plugins )"
+#: MusicBrainz WS 限流：约 1 req/s。所有 WS 请求共用这个节拍，避免 busy。
+_MB_MIN_INTERVAL = 1.05
+_MB_RATE_LOCK = threading.Lock()
+_MB_LAST_CALL = [0.0]
+
+
+def _mb_throttle() -> None:
+    """按全局节拍串行化 WS 请求（同一进程内跨线程共享）。"""
+    with _MB_RATE_LOCK:
+        wait = _MB_MIN_INTERVAL - (time.time() - _MB_LAST_CALL[0])
+        if wait > 0:
+            time.sleep(wait)
+        _MB_LAST_CALL[0] = time.time()
 
 #: 宿主逐首打的「使用完整音频标签整理」日志前缀（app/chain/transfer/music.py）。
 _HOST_MUSIC_TAG_LOG_MARKER = "使用完整音频标签整理"
@@ -164,6 +177,7 @@ class MusicTagGuard(_PluginBase):
 
         self._gate_cache: Dict[str, GateResult] = {}
         self._ai_cache: Dict[str, ai_stage.AIStageResult] = {}
+        self._alias_cache: Dict[str, List[str]] = {}
         self._logged: set = set()
         self._host_log_filter_loggers: List[logging.Logger] = []
 
@@ -473,13 +487,23 @@ class MusicTagGuard(_PluginBase):
     # ------------------------------------------------------------------ #
     # 艺人名解析
     # ------------------------------------------------------------------ #
-    @staticmethod
-    def _alias_names_for(artist: str) -> List[str]:
-        """供 AI 候选校验补充别名集合（仅宿主 MusicBrainz 返回，异常按空）。"""
-        try:
-            return artist_aliases_via_mb(artist)
-        except Exception:
+    def _alias_names_for(self, artist: str) -> List[str]:
+        """供 AI 候选校验补充别名集合（宿主 MusicBrainz，按名字进程内缓存）。"""
+        key = str(artist or "").strip().casefold()
+        if not key:
             return []
+        cached = self._alias_cache.get(key)
+        if cached is not None:
+            return cached
+        try:
+            values = list(artist_aliases_via_mb(artist) or [])
+        except Exception:
+            values = []
+        with self._lock:
+            if len(self._alias_cache) >= 2000:
+                self._alias_cache.clear()
+            self._alias_cache[key] = values
+        return values
 
     def _needs_canonical_artist(self, gate: GateResult) -> bool:
         """只有「在线优先」且不是单曲豁免目录才解析规范名。"""
@@ -500,6 +524,12 @@ class MusicTagGuard(_PluginBase):
         if canonical is None:
             # 规范名解析失败：不阻塞整理，退回纯专辑名搜索。
             return None, []
+        logger.info(
+            "【音乐整理优化】专辑艺人：%s → %s（来源 %s）",
+            raw_artist,
+            canonical.canonical,
+            canonical.source,
+        )
         return canonical.canonical, self._artist_alias_pool(canonical)
 
     def _artist_alias_pool(self, canonical: artist_name_stage.CanonicalName) -> List[str]:
@@ -1003,6 +1033,7 @@ class MusicTagGuard(_PluginBase):
                 request = urllib.request.Request(
                     candidate_url, headers={"User-Agent": _MB_USER_AGENT}
                 )
+                _mb_throttle()
                 with urllib.request.urlopen(request, timeout=10) as response:
                     payload = json.loads(response.read().decode("utf-8"))
                 if isinstance(payload, dict) and payload.get("error"):
@@ -1069,6 +1100,7 @@ class MusicTagGuard(_PluginBase):
                     request = urllib.request.Request(
                         url, headers={"User-Agent": _MB_USER_AGENT}
                     )
+                    _mb_throttle()
                     with urllib.request.urlopen(request, timeout=12) as response:
                         payload = json.loads(response.read().decode("utf-8"))
                     if isinstance(payload, dict) and payload.get("error"):
