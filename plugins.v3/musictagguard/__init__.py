@@ -106,7 +106,7 @@ class MusicTagGuard(_PluginBase):
         "只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.6.1"
+    plugin_version = "0.6.2"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -120,7 +120,7 @@ class MusicTagGuard(_PluginBase):
         self._enabled = False
         self._dry_run = True
         self._ai_enabled = True
-        self._mb_unavailable = False
+        self._mb_state = threading.local()
         self._ai_timeout = 60.0
         self._min_confidence = 0.75
         self._notify_enabled = True
@@ -1359,6 +1359,13 @@ class MusicTagGuard(_PluginBase):
             )
         return candidates
 
+    def _mb_is_unavailable(self) -> bool:
+        """当前线程内 MusicBrainz 是否已判定不可用（503/繁忙/超时）。"""
+        return bool(getattr(self._mb_state, "unavailable", False))
+
+    def _mb_mark_unavailable(self) -> None:
+        self._mb_state.unavailable = True
+
     def _ai_query_hint(self, gate: GateResult) -> Optional[tuple[str, str]]:
         """首轮检索 0 候选时，让 AI 清洗专辑名/艺人名，供第二轮检索。"""
         if not self._ai_enabled:
@@ -1391,7 +1398,7 @@ class MusicTagGuard(_PluginBase):
         """
         album = (gate.album or "").strip()
         title = ""
-        self._mb_unavailable = False
+        self._mb_state.unavailable = False
         if gate.track_count == 1 and gate.files:
             title = (gate.files[0].title or "").strip()
 
@@ -1422,17 +1429,28 @@ class MusicTagGuard(_PluginBase):
 
         # 首轮 0 候选：可能是标签带了版本前缀/格式说明。让 AI 只做命名清洗，
         # 再用清洗后的专辑名检索一次；MB 本身不可用（503/繁忙）时不做这一步。
-        if not candidates and not self._mb_unavailable:
+        if not candidates and not self._mb_is_unavailable():
             hint = self._ai_query_hint(gate)
             if hint:
-                cleaned_album, _cleaned_artist = hint
-                for query in ai_stage.search_queries(
+                cleaned_album, cleaned_artist = hint
+                # 与首轮查询词去重，避免清洗结果与原名相同时又打一遍同样的请求
+                existing = {ai_stage._text_key(q) for q in queries}
+                retry_queries = ai_stage.search_queries(
                     cleaned_album, title, is_single=gate.track_count == 1
-                ):
+                )
+                if cleaned_artist:
+                    retry_queries.append(f"{cleaned_album} {cleaned_artist}")
+                for query in retry_queries:
+                    if ai_stage._text_key(query) in existing:
+                        continue
+                    existing.add(ai_stage._text_key(query))
                     for item in self._search_music_candidates(query):
                         add(item)
-                for item in self._mb_ws_releasegroup_candidates(cleaned_album):
-                    add(item)
+                if cleaned_album and ai_stage._text_key(cleaned_album) not in {
+                    ai_stage._text_key(album)
+                }:
+                    for item in self._mb_ws_releasegroup_candidates(cleaned_album):
+                        add(item)
 
         # WS 搜索结果常缺曲目数/总时长，预校验会因此淘汰正确候选。
         # 按「标题相关度」补详情：繁简归一后互为子串的优先，其次按相似度；
@@ -1523,6 +1541,7 @@ class MusicTagGuard(_PluginBase):
         })
         candidates: List[ai_stage.Candidate] = []
         payload = None
+        failed_all = True
         for root in _MB_WS_ROOTS:
             try:
                 candidate_url = url.replace(_MB_WS_ROOT, root, 1)
@@ -1531,10 +1550,19 @@ class MusicTagGuard(_PluginBase):
                 )
                 with urllib.request.urlopen(request, timeout=10) as response:
                     payload = json.loads(response.read().decode("utf-8"))
+                if isinstance(payload, dict) and payload.get("error"):
+                    payload = None
+                    continue
+                failed_all = False
                 if payload:
                     break
             except Exception:
                 payload = None
+        if failed_all:
+            # 主站与 beta 全部请求失败（503/超时）：标记 MB 不可用，
+            # 后续不再做「AI 清洗名字二次检索」，直接按标签放行。
+            self._mb_mark_unavailable()
+            return []
         if not payload:
             return []
         try:
@@ -1596,7 +1624,7 @@ class MusicTagGuard(_PluginBase):
                 except Exception:
                     continue
             time.sleep(1.0)
-        self._mb_unavailable = True
+        self._mb_mark_unavailable()
         return None
 
     def _fetch_album_ws(self, rgid: str) -> Optional[ai_stage.AlbumDetail]:

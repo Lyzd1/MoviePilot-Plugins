@@ -599,6 +599,12 @@ def decide_ai(
             reason=reason,
         )
         if detail is None:
+            # 没有详情时也必须把候选自身的专辑/艺人字段带进 decision，
+            # 否则 build_landing 的 A 分支拿不到可落地字段（applied=False）。
+            decision.album = item.title or ""
+            decision.artist = item.artist or ""
+            decision.album_artist = item.artist or ""
+            decision.year = item.year
             return AIStageResult(
                 True,
                 f"{reason}（无专辑详情，走 A 落地）",
@@ -635,10 +641,11 @@ def decide_ai(
     if len(valid) == 1:
         return _accept(valid[0], "唯一候选，直接采用")
 
-    # 多候选：按分数排序，最高分明显领先时直接采用，只在分数接近（真歧义）时交 AI
+    # 多候选：按分数排序，最高分明显领先时直接采用，只在分数接近（真歧义）时交 AI。
+    # 统一用本地同口径打分，避免宿主 score 与本地公式两套尺度混比。
     ranked: List[tuple[float, Candidate]] = []
     for item in valid:
-        score = item.score if item.score is not None else score_candidate(
+        score = score_candidate(
             candidate=item,
             directory_facts=directory_facts,
             alias_provider=alias_provider,

@@ -176,10 +176,38 @@ class GateTest(GateFixture):
         self.assertFalse(result.metadata_ok)
         self.assertIn("track_metadata", result.missing)
 
-    def test_fail_when_album_artist_missing(self):
+    def test_album_artist_falls_back_to_single_track_artist(self):
+        # 宿主 _album_artist() 行为：整目录只有一个曲目艺人时用它充当专辑署名
         result = self.judge({
             "01.flac": complete_facts(track=1, album_artist=None),
             "02.flac": complete_facts(track=2, album_artist=None),
+        })
+        self.assertTrue(result.passed, result.summary())
+        self.assertEqual(result.album_artist, "Adele")
+
+    def test_album_artist_falls_back_to_common_credit(self):
+        # 多艺人专辑：每首都由同一位艺人参与时，用这位共同艺人
+        result = self.judge({
+            "01.flac": complete_facts(track=1, album_artist=None, artists=["Adele"]),
+            "02.flac": complete_facts(track=2, album_artist=None, artists=["Adele & Someone"]),
+        })
+        self.assertTrue(result.passed, result.summary())
+        self.assertEqual(result.album_artist, "Adele")
+
+    def test_fail_when_no_common_album_artist(self):
+        # 每首艺人完全不同、没有共同艺人 → 仍然判缺失
+        result = self.judge({
+            "01.flac": complete_facts(track=1, album_artist=None, artists=["Alice"]),
+            "02.flac": complete_facts(track=2, album_artist=None, artists=["Bob"]),
+        })
+        self.assertFalse(result.passed)
+        self.assertIn("album_artist", result.missing)
+
+    def test_album_artist_collective_not_used(self):
+        # 群星不能被当成专辑艺术家
+        result = self.judge({
+            "01.flac": complete_facts(track=1, album_artist=None, artists=["群星"]),
+            "02.flac": complete_facts(track=2, album_artist=None, artists=["群星"]),
         })
         self.assertFalse(result.passed)
         self.assertIn("album_artist", result.missing)
@@ -266,10 +294,18 @@ class GateCacheTest(GateFixture):
 
 class AITest(unittest.TestCase):
     def candidates(self):
-        return [ai_stage.Candidate(
-            rgid="rg-1", title="Album", artist="Adele", year=2023,
-            track_count=2, duration=400.0, source="test",
-        )]
+        # 两个同分候选：预校验都通过、分差为 0，确保走 LLM 裁决路径
+        # （单候选会被「唯一候选直接采用」短路，不再调用 AI）。
+        return [
+            ai_stage.Candidate(
+                rgid="rg-1", title="Album", artist="Adele", year=2023,
+                track_count=2, duration=400.0, source="test",
+            ),
+            ai_stage.Candidate(
+                rgid="rg-2", title="Album", artist="Adele", year=2023,
+                track_count=2, duration=400.0, source="test",
+            ),
+        ]
 
     def facts(self, track=1, title="Song"):
         return {
@@ -327,14 +363,75 @@ class AITest(unittest.TestCase):
         })
 
     def test_search_queries_only_album_and_title(self):
-        self.assertEqual(ai_stage.search_queries("Radio (Dum-Dum)", "Radio", False), ["Radio (Dum-Dum)"])
+        self.assertEqual(ai_stage.search_queries("Radio (Dum-Dum)", "Radio", False), ["Radio (Dum-Dum)", "Radio", "Dum-Dum"])
         self.assertEqual(
             ai_stage.search_queries("Radio (Dum-Dum)", "Radio", True),
-            ["Radio (Dum-Dum)", "Radio"],
+            ["Radio (Dum-Dum)", "Radio", "Dum-Dum"],
         )
         # 绝不拼接可疑艺人
         for query in ai_stage.search_queries("Radio (Dum-Dum)", "Radio", True):
             self.assertNotIn("우기", query)
+
+    def test_single_candidate_skips_llm(self):
+        calls = []
+        result = ai_stage.decide_ai(
+            directory="/x",
+            directory_facts=self.facts(),
+            candidates=self.candidates()[:1],
+            ask_llm=lambda prompt, timeout: calls.append(prompt) or "{}",
+            fetch_album=lambda rgid: self.album(),
+        )
+        self.assertTrue(result.ok, result.reason)
+        self.assertEqual(calls, [])
+        self.assertEqual(result.decision.release_group_id, "rg-1")
+
+    def test_leading_candidate_skips_llm(self):
+        strong = ai_stage.Candidate(
+            rgid="rg-1", title="Album", artist="Adele", year=2023,
+            track_count=2, duration=400.0,
+        )
+        weak = ai_stage.Candidate(
+            rgid="rg-2", title="Unrelated", artist="Adele", year=2010,
+            track_count=2, duration=400.0,
+        )
+        calls = []
+        result = ai_stage.decide_ai(
+            directory="/x",
+            directory_facts=self.facts(),
+            candidates=[weak, strong],
+            ask_llm=lambda prompt, timeout: calls.append(prompt) or "{}",
+            fetch_album=lambda rgid: self.album(),
+        )
+        self.assertTrue(result.ok, result.reason)
+        self.assertEqual(calls, [])
+        self.assertEqual(result.decision.release_group_id, "rg-1")
+
+    def test_ambiguous_candidates_ask_llm(self):
+        calls = []
+        result = ai_stage.decide_ai(
+            directory="/x",
+            directory_facts=self.facts(),
+            candidates=self.candidates(),
+            ask_llm=lambda prompt, timeout: calls.append(prompt) or (
+                '{"decision": "apply", "release_group_id": "rg-1", "confidence": 0.9, "reason": "x"}'
+            ),
+            fetch_album=lambda rgid: self.album(),
+        )
+        self.assertTrue(result.ok, result.reason)
+        self.assertEqual(len(calls), 1)
+
+    def test_no_detail_keeps_album_fields_for_landing(self):
+        result = ai_stage.decide_ai(
+            directory="/x",
+            directory_facts=self.facts(),
+            candidates=self.candidates()[:1],
+            ask_llm=lambda prompt, timeout: "{}",
+            fetch_album=lambda rgid: None,
+        )
+        self.assertTrue(result.ok, result.reason)
+        self.assertEqual(result.decision.album, "Album")
+        self.assertEqual(result.decision.artist, "Adele")
+
 
     def test_prompt_includes_aliases_evidence(self):
         candidates = [ai_stage.Candidate(

@@ -35,7 +35,7 @@ COVER_STEMS = {"cover", "folder", "front"}
 COVER_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 
 #: 判定规则版本。规则变化时递增，使旧的目录判定缓存立即失效。
-RULES_VERSION = "0.6.1"
+RULES_VERSION = "0.6.2"
 
 
 def _local_text_key(value: Any) -> str:
@@ -354,7 +354,16 @@ def _common_credit(facts_list: List[AudioFacts]) -> Optional[str]:
     for facts in facts_list:
         names: set = set()
         for raw in list(facts.artists or []):
-            for part in _credit_parts(raw):
+            text = (raw or "").strip()
+            if not text:
+                continue
+            # 整名先入集合：避免把 AC/DC、Tyler, The Creator 这类自带分隔符的
+            # 单一艺名拆成碎片后与其它曲目错配。
+            whole_key = _local_text_key(text)
+            if whole_key and whole_key not in _COLLECTIVE_KEY_SET:
+                names.add(whole_key)
+                display.setdefault(whole_key, text)
+            for part in _credit_parts(text):
                 key = _local_text_key(part)
                 if not key or key in _COLLECTIVE_KEY_SET:
                     continue
@@ -440,7 +449,9 @@ def judge_directory(
                 if text and text not in unique_artists:
                     unique_artists.append(text)
         if len(unique_artists) == 1:
-            result.album_artist = unique_artists[0]
+            only = unique_artists[0]
+            if _local_text_key(only) not in _COLLECTIVE_KEY_SET:
+                result.album_artist = only
     if not result.album_artist:
         # 回落 2：多艺人专辑里，若每一首曲目都有同一位艺人参与（如每首都是
         # 「薛之谦 & 某某」），以该共同艺人作为专辑艺术家，避免合作曲把署名拼散。
