@@ -218,20 +218,6 @@
       "v1.0.0": "首个版本：网易云 / QQ 音乐 / 酷狗三源歌词候选；严格匹配；双语按时间戳对齐；限速与缓存。"
     }
   },
-  "MusicOrganizeOptimizer": {
-    "name": "音乐整理优化",
-    "description": "整理完成时修正音乐标签：补齐 Emby 可识别的 DATE（消除「年份未知」），并在本地元数据路线下把繁体标签转简体",
-    "labels": "音乐",
-    "version": "1.0.2",
-    "author": "Lyzd1",
-    "level": 1,
-    "release": true,
-    "history": {
-      "v1.0.0": "首个版本：监听音频整理完成事件，在云盘上传前把「有 YEAR 无 DATE」的标签改写为 DATE 并删除 YEAR；本地元数据路线（无 MusicBrainz 身份）下把 title/album/albumartist/artist 的繁体转简体；只改标签不改文件名，保存走临时副本 + os.replace",
-      "v1.0.1": "修正事件订阅：音乐音轨在宿主里属于「主要媒体文件」，实际触发的是 TransferComplete 而不是 AudioTransferComplete，改为两个事件都订阅（共用同一处理入口）",
-      "v1.0.2": "事件入口增加 INFO 级诊断日志（收到事件 / 无可处理路径 / 非本地存储），便于确认宿主事件是否到达插件"
-    }
-  },
   "MusicTagGuard": {
     "name": "音乐整理优化",
     "description": "音乐整理优化（纯钩子模式）：宿主提供 MusicIdentityResolve 事件时，在进入本地标签直通前解析专辑艺术家规范名，用「专辑 + 规范艺人」联合检索 MusicBrainz；分数达标直接采用，仅低分/未命中/歧义才交给 AI 在真实候选里判断，仍不行则回落完整标签。标签闸门（封面/元数据/多碟）保留。只改内存，不写源文件",
