@@ -6,8 +6,28 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
+
+_BRACKET_RE = re.compile(r"[\(（\[【]([^\)）\]】]*)[\)）\]】]")
+_INNER_BRACKET_RE = re.compile(r"[\(（]([^\)）]+)[\)）]")
+
+
+def _title_forms(value: object) -> list[str]:
+    """把单个名称展开为检索变体：原串、括号内写法、去掉括号的主体。"""
+    text = str(value or "").strip()
+    if not text:
+        return []
+    forms: list[str] = [text]
+    for inner in _INNER_BRACKET_RE.findall(text):
+        inner = inner.strip()
+        if inner and len(inner) > 1:
+            forms.append(inner)
+    outer = re.sub(r"\s+", " ", _INNER_BRACKET_RE.sub(" ", text)).strip()
+    if outer and outer != text:
+        forms.append(outer)
+    return forms
 
 
 @dataclass(frozen=True)
@@ -22,6 +42,11 @@ class LyricsQuery:
     :param duration: 时长（整数秒），未知时为 None
     :param artist_aliases: 艺人的其它合法写法（来自别名库与宿主 enrich），未知时为空
     :param artist_ids: 艺人外部 id（MusicBrainz artist id），未知时为空
+    :param title_aliases: 同一曲目的其它标题写法（MusicBrainz 录音别名等）
+    :param album_aliases: 专辑的其它标题写法（发行组别名等）
+    :param disc_number: 曲目所属碟号，未知时为 None
+    :param track_number: 曲目在所属碟中的序号，未知时为 None
+    :param total_tracks: 所属发行版本的曲目总数，未知时为 None
     """
 
     title: str
@@ -31,29 +56,31 @@ class LyricsQuery:
     duration: Optional[int] = None
     artist_aliases: tuple[str, ...] = ()
     artist_ids: tuple[str, ...] = ()
+    title_aliases: tuple[str, ...] = ()
+    album_aliases: tuple[str, ...] = ()
+    disc_number: Optional[int] = None
+    track_number: Optional[int] = None
+    total_tracks: Optional[int] = None
 
     @property
     def title_variants(self) -> tuple[str, ...]:
         """返回检索用的歌名变体。
 
         MusicBrainz 会把曲名规范成「中文（English）」这类双语形式，而歌词站点通常只
-        登记其中一种写法。这里同时给出原串、括号内别名与去掉括号的主体名，
-        由各源逐个尝试，避免整首因名称写法不一致而查不到。
+        登记其中一种写法。这里同时给出原串、括号内别名、去掉括号的主体名与宿主
+        提供的标题别名（录音别名），由各源逐个尝试，避免整首因名称写法不一致而查不到。
         """
-        import re
+        variants: list[str] = []
+        for raw in (self.title, *self.title_aliases):
+            variants.extend(_title_forms(raw))
+        return tuple(dict.fromkeys(variants))
 
-        title = str(self.title or "").strip()
-        if not title:
-            return ()
-        variants: list[str] = [title]
-        for inner in re.findall(r"[\(（]([^\)）]+)[\)）]", title):
-            inner = inner.strip()
-            if inner and len(inner) > 1:
-                variants.append(inner)
-        outer = re.sub(r"[\(（][^\)）]*[\)）]", " ", title).strip()
-        outer = re.sub(r"\s+", " ", outer)
-        if outer and outer != title:
-            variants.append(outer)
+    @property
+    def album_variants(self) -> tuple[str, ...]:
+        """返回专辑级检索使用的名称变体（本体 + 专辑别名 + 括号拆分）。"""
+        variants: list[str] = []
+        for raw in (self.album, *self.album_aliases):
+            variants.extend(_title_forms(raw))
         return tuple(dict.fromkeys(variants))
 
     @property
@@ -62,6 +89,16 @@ class LyricsQuery:
         if self.artists:
             return self.artists[0]
         return self.album_artist
+
+    @property
+    def album_artists(self) -> tuple[str, ...]:
+        """返回专辑级检索使用的艺人候选：专辑艺人优先，其次曲目艺人。"""
+        names: list[str] = []
+        for raw in (self.album_artist, *self.artists):
+            text = str(raw or "").strip()
+            if text and text not in names:
+                names.append(text)
+        return tuple(names)
 
     @property
     def all_artist_names(self) -> tuple[str, ...]:
@@ -137,7 +174,7 @@ class ProviderLyrics:
     :param payload: 歌词内容
     :param match_score: 0-100 的整数匹配分
     :param provider_priority: 源优先级，数值越大越优先（宿主取最大值）
-    :param match_reason: 命中依据（如「时长兜底」），正常标题命中时为空
+    :param match_reason: 命中依据（如「时长兜底」「专辑对齐」），正常标题命中时为空
     """
 
     payload: LyricPayload

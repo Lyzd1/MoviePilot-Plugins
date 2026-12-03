@@ -13,13 +13,17 @@ import html
 import json
 from typing import Any, Optional
 
+from ..album import AlbumRef, AlbumTrack, album_candidate_score, album_search_terms
 from ..httpclient import DeadlineExceeded, ProviderError
 from ..log import logger
-from ..match import rank_candidates, split_artists
+from ..match import rank_candidates, split_artists, to_optional_int
 from ..models import Candidate, LyricsQuery, ProviderLyrics
 from .base import BaseProvider
 
 _SMARTBOX_URL = "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg"
+_ALBUM_SEARCH_URL = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp"
+_ALBUM_DETAIL_URL = "https://c.y.qq.com/v8/fcg-bin/fcg_v8_album_info_cp.fcg"
+_ALBUM_SEARCH_LIMIT = 5
 _LYRIC_URL = "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg"
 _HEADERS = {"Referer": "https://y.qq.com/"}
 _SEARCH_HEADERS = {**_HEADERS, "Accept": "application/json, text/plain, */*"}
@@ -177,6 +181,133 @@ class QQMusicProvider(BaseProvider):
             logger.debug(f"【多源歌词】qqmusic 无歌词 mid={songmid}")
             return None
         return lyric, (trans if trans.strip() else None)
+
+    # ------------------------------------------------------------------ #
+    # 专辑兜底
+    # ------------------------------------------------------------------ #
+    def resolve_album(self, query: LyricsQuery, deadline: float) -> Optional[AlbumRef]:
+        """按专辑名 + 艺人搜索 QQ 音乐专辑，并拉取曲目表。"""
+        if not query.album:
+            return None
+        best: Optional[AlbumRef] = None
+        best_score = 0
+        try:
+            for term in self._album_terms(query):
+                payload = self.http.get_json(
+                    _ALBUM_SEARCH_URL,
+                    params={
+                        "format": "json",
+                        "t": 8,
+                        "w": term,
+                        "p": 1,
+                        "n": _ALBUM_SEARCH_LIMIT,
+                    },
+                    headers=_SEARCH_HEADERS,
+                    deadline=deadline,
+                )
+                albums = (((payload or {}).get("data") or {}).get("album") or {}).get("list") or []
+                for item in albums:
+                    ref = self._album_from_search(item)
+                    if ref is None:
+                        continue
+                    score = album_candidate_score(query, ref)
+                    if score <= best_score:
+                        continue
+                    best, best_score = ref, score
+                if best is not None:
+                    break
+        except DeadlineExceeded:
+            raise
+        except ProviderError as error:
+            logger.debug(f"【多源歌词】qqmusic 专辑搜索失败：{error}")
+            return None
+        if best is None:
+            logger.debug(f"【多源歌词】qqmusic 无可用专辑：{query.album}")
+            return None
+        tracks = self._album_tracks(best.album_id, deadline)
+        if not tracks:
+            return None
+        return AlbumRef(
+            provider=self.name,
+            album_id=best.album_id,
+            title=best.title,
+            artists=best.artists,
+            tracks=tuple(tracks),
+        )
+
+    def fetch_album_track(self, track: AlbumTrack, deadline: float) -> Optional[ProviderLyrics]:
+        """按专辑曲目的 songmid 直接取词。"""
+        payload = self._fetch_lyric(track.provider_id, deadline)
+        if not payload:
+            return None
+        original, translation = payload
+        return self._album_finish(track, original, translation)
+
+    @staticmethod
+    def _album_terms(query: LyricsQuery) -> list[str]:
+        """专辑检索词：专辑名变体 + 主名/别名艺人（含退化到只搜专辑名）。"""
+        return album_search_terms(query)
+
+    @staticmethod
+    def _album_from_search(item: Any) -> Optional[AlbumRef]:
+        """把 QQ 专辑搜索结果投影为待补曲目表的 AlbumRef。"""
+        if not isinstance(item, dict):
+            return None
+        album_mid = str(item.get("albumMID") or "").strip()
+        name = str(item.get("albumName") or "").strip()
+        if not album_mid or not name:
+            return None
+        return AlbumRef(
+            provider="qqmusic",
+            album_id=album_mid,
+            title=name,
+            artists=split_artists(item.get("singerName")),
+            declared_count=to_optional_int(item.get("song_count")),
+        )
+
+    def _album_tracks(self, album_mid: str, deadline: float) -> list[AlbumTrack]:
+        """拉取 QQ 专辑曲目表（曲名/曲序/时长/songmid）。"""
+        try:
+            payload = self.http.get_json(
+                _ALBUM_DETAIL_URL,
+                params={
+                    "albummid": album_mid,
+                    "format": "json",
+                    "platform": "yqq.json",
+                },
+                headers=_SEARCH_HEADERS,
+                deadline=deadline,
+            )
+        except DeadlineExceeded:
+            raise
+        except ProviderError as error:
+            logger.debug(f"【多源歌词】qqmusic 专辑详情失败 mid={album_mid}：{error}")
+            return []
+        data = (payload or {}).get("data") or {}
+        songs = data.get("list") or []
+        tracks: list[AlbumTrack] = []
+        for index, song in enumerate(songs, start=1):
+            if not isinstance(song, dict):
+                continue
+            mid = str(song.get("songmid") or "").strip()
+            title = str(song.get("songname") or "").strip()
+            if not mid or not title:
+                continue
+            tracks.append(
+                AlbumTrack(
+                    title=title,
+                    artists=split_artists(song.get("singer")),
+                    disc=None,
+                    index=to_optional_int(song.get("belongCD")) or index,
+                    duration=to_optional_int(song.get("interval")),
+                    provider_id=mid,
+                    extra={"songmid": mid},
+                )
+            )
+        logger.debug(
+            f"【多源歌词】qqmusic 专辑 {album_mid} 曲目 {len(tracks)} 首"
+        )
+        return tracks
 
 
 def _parse_jsonp(text: str) -> Any:

@@ -48,6 +48,10 @@ _DURATION_FALLBACK_DIFF = 2
 _DURATION_FALLBACK_NO_ALBUM_DIFF = 1
 # 接受原因：插件层据此在日志里单独标记
 DURATION_FALLBACK_REASON = "时长兜底"
+# 专辑级兜底：按站点曲目表对齐后直接取词，分数必须低于单曲/别名命中，
+# 保证不会压过真实标题命中的结果。
+ALBUM_ALIGN_SCORE = 80
+ALBUM_ALIGN_REASON = "专辑对齐"
 _ARTIST_HIT = 30
 _ARTIST_ALL_BONUS = 5
 _ALBUM_HIT = 10
@@ -292,6 +296,18 @@ def split_artists(value: object) -> tuple[str, ...]:
     return tuple(artists)
 
 
+_CJK_OR_WORD_RE = re.compile(r"[^0-9a-z\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+")
+
+
+def album_key(value: object) -> str:
+    """把专辑名归一为可比较的键：保留括号内容，只去标点与空白。
+
+    ``normalize_text`` 会丢掉括号里的写法（「二十七 (27)」→「二十七」），
+    专辑名跨语言时（27 ↔ 二十七 (27)）就会误判，因此专辑比较单独用这套键。
+    """
+    return _CJK_OR_WORD_RE.sub("", str(value or "").strip().casefold())
+
+
 def _compatible_text(expected: str, candidate: str) -> bool:
     """判断两个归一化文本是否可视为同一艺人/专辑（相等或互相包含）。"""
     if not expected or not candidate:
@@ -370,8 +386,6 @@ def score_candidate(query: LyricsQuery, candidate: Candidate) -> ScoredCandidate
     cand_artist_sets = [
         keys for keys in (normalize_artist(name) for name in candidate.artists) if keys
     ]
-    # 跨语言标题别名逻辑仍使用去括号的扁平名称，保持原有语义不变
-    cand_artists = tuple(a for a in (normalize_text(a) for a in candidate.artists) if a)
     artist_score = 0
     if expected_artist_sets:
         hit_any = any(
@@ -394,7 +408,11 @@ def score_candidate(query: LyricsQuery, candidate: Candidate) -> ScoredCandidate
 
     album_score = 0
     expected_album = normalize_text(query.album)
+    expected_album_key = album_key(query.album)
+    candidate_album_key = album_key(candidate.album)
     if expected_album and _compatible_text(expected_album, normalize_text(candidate.album)):
+        album_score = _ALBUM_HIT
+    elif expected_album_key and _compatible_text(expected_album_key, candidate_album_key):
         album_score = _ALBUM_HIT
 
     duration_score = 0
@@ -418,9 +436,13 @@ def score_candidate(query: LyricsQuery, candidate: Candidate) -> ScoredCandidate
     # 只要有主艺人对上即可：曲目常带 feat. 嘉宾，站点侧嘉宾名可能是译名/汉字写法，
     # 要求“艺人全中”会让这类曲目永远进不来。
     primary_artist = normalize_text(query.primary_artist)
-    primary_matched = bool(primary_artist) and any(
-        _compatible_text(primary_artist, cand) for cand in cand_artists
-    )
+    # 主艺人是否命中：必须接受别名（YUQI ↔ 宋雨琦），否则「英文曲名 / 中文原名」
+    # 这类跨语言场景即使时长与专辑完全一致，时长兜底也永远进不来。
+    primary_matched = any(
+        _name_hits(name, cand_artist_sets)
+        for name in (query.primary_artist, *query.artist_aliases)
+        if str(name or "").strip()
+    ) and bool(expected_artist_sets)
 
     # 标题未命中时打印完整证据，便于确认宿主的 duration 是否真的传到了插件。
     if title_score == 0:

@@ -13,8 +13,8 @@ from ..cache import TTLCache
 from ..httpclient import HttpClient
 from ..lrc import is_instrumental, parse_lrc
 from ..log import logger
-from ..match import ScoredCandidate
-from ..models import LyricsQuery, LyricPayload, ProviderLyrics
+from ..match import ALBUM_ALIGN_REASON, ALBUM_ALIGN_SCORE, ScoredCandidate
+from ..models import Candidate, LyricsQuery, LyricPayload, ProviderLyrics
 
 
 class BaseProvider:
@@ -43,6 +43,22 @@ class BaseProvider:
         :param deadline: ``time.monotonic()`` 表示的单歌总预算截止点
         :return: 命中的歌词；无结果时返回 None
         :raises ProviderError: 网络或响应结构异常，由插件层隔离
+        """
+        raise NotImplementedError
+
+    def resolve_album(self, query: LyricsQuery, deadline: float):
+        """
+        按专辑名/艺人搜索本站专辑并返回其曲目表。
+
+        :return: ``album.AlbumRef``；未找到可信专辑时返回 None
+        """
+        raise NotImplementedError
+
+    def fetch_album_track(self, track, deadline: float) -> Optional[ProviderLyrics]:
+        """
+        按专辑曲目表中的一个条目直接取词，跳过标题匹配。
+
+        :param track: ``album.AlbumTrack``
         """
         raise NotImplementedError
 
@@ -105,3 +121,30 @@ class BaseProvider:
         return ProviderLyrics(payload=payload, match_score=scored.score,
                               provider_priority=self.priority,
                               match_reason=scored.reason)
+
+    def _album_finish(
+        self,
+        track,
+        original_lrc: str,
+        translation_lrc: Optional[str] = None,
+    ) -> Optional[ProviderLyrics]:
+        """把专辑对齐后的取词结果包装为固定 80 分的候选。"""
+        candidate = Candidate(
+            title=track.title,
+            artists=tuple(track.artists or ()),
+            album="",
+            duration=track.duration,
+            provider_id=track.provider_id,
+            extra=dict(track.extra or {}),
+        )
+        scored = ScoredCandidate(
+            candidate=candidate,
+            score=ALBUM_ALIGN_SCORE,
+            title_score=ALBUM_ALIGN_SCORE,
+            artist_score=0,
+            album_score=0,
+            duration_score=0,
+            eligible=True,
+            reason=ALBUM_ALIGN_REASON,
+        )
+        return self._finish(scored, original_lrc, translation_lrc)

@@ -18,6 +18,7 @@ import secrets
 import string
 from typing import Any, Optional
 
+from ..album import AlbumRef, AlbumTrack, album_candidate_score, album_search_terms
 from ..httpclient import DeadlineExceeded, ProviderError
 from ..log import logger
 from ..match import (
@@ -49,6 +50,9 @@ _ALNUM = string.ascii_letters + string.digits
 
 _BASE_URL = "https://music.163.com"
 _SEARCH_URL = f"{_BASE_URL}/weapi/search/get"
+_ALBUM_SEARCH_URL = f"{_BASE_URL}/api/search/get/web"
+_ALBUM_DETAIL_URL = f"{_BASE_URL}/api/v1/album/"
+_ALBUM_SEARCH_LIMIT = 5
 _LYRIC_URL = f"{_BASE_URL}/weapi/song/lyric?csrf_token="
 _ARTIST_SONGS_URL = f"{_BASE_URL}/weapi/v1/artist/songs"
 _HEADERS = {
@@ -342,3 +346,132 @@ class NetEaseProvider(BaseProvider):
             logger.debug(f"【多源歌词】netease 无歌词 id={song_id}")
             return None
         return str(lrc), (str(tlyric) if str(tlyric).strip() else None)
+
+    # ------------------------------------------------------------------ #
+    # 专辑兜底
+    # ------------------------------------------------------------------ #
+    def resolve_album(self, query: LyricsQuery, deadline: float) -> Optional[AlbumRef]:
+        """按专辑名 + 艺人搜索网易云专辑，并拉取曲目表。"""
+        if not query.album:
+            return None
+        best: Optional[AlbumRef] = None
+        best_score = 0
+        try:
+            for term in self._album_terms(query):
+                payload = self.http.get_json(
+                    _ALBUM_SEARCH_URL,
+                    params={
+                        "s": term,
+                        "type": 10,
+                        "limit": _ALBUM_SEARCH_LIMIT,
+                        "offset": 0,
+                    },
+                    headers=_HEADERS,
+                    deadline=deadline,
+                )
+                albums = ((payload or {}).get("result") or {}).get("albums") or []
+                for item in albums:
+                    ref = self._album_from_search(item)
+                    if ref is None:
+                        continue
+                    score = album_candidate_score(query, ref)
+                    if score <= best_score:
+                        continue
+                    best, best_score = ref, score
+                if best is not None:
+                    break
+        except DeadlineExceeded:
+            raise
+        except ProviderError as error:
+            logger.debug(f"【多源歌词】netease 专辑搜索失败：{error}")
+            return None
+        if best is None:
+            logger.debug(f"【多源歌词】netease 无可用专辑：{query.album}")
+            return None
+        tracks = self._album_tracks(best.album_id, deadline)
+        if not tracks:
+            return None
+        return AlbumRef(
+            provider=self.name,
+            album_id=best.album_id,
+            title=best.title,
+            artists=best.artists,
+            tracks=tuple(tracks),
+        )
+
+    def fetch_album_track(self, track: AlbumTrack, deadline: float) -> Optional[ProviderLyrics]:
+        """按专辑曲目 id 直接取词。"""
+        payload = self._fetch_lyric(track.provider_id, deadline)
+        if not payload:
+            return None
+        original, translation = payload
+        return self._album_finish(track, original, translation)
+
+    @staticmethod
+    def _album_terms(query: LyricsQuery) -> list[str]:
+        """专辑检索词：专辑名变体 + 主名/别名艺人（含退化到只搜专辑名）。"""
+        return album_search_terms(query)
+
+    @staticmethod
+    def _album_from_search(item: Any) -> Optional[AlbumRef]:
+        """把网易专辑搜索结果投影为待补曲目表的 AlbumRef。"""
+        if not isinstance(item, dict) or not item.get("id"):
+            return None
+        name = str(item.get("name") or "").strip()
+        if not name:
+            return None
+        artist = item.get("artist") or {}
+        artists = (
+            (str(artist.get("name") or "").strip(),)
+            if isinstance(artist, dict) and str(artist.get("name") or "").strip()
+            else ()
+        )
+        return AlbumRef(
+            provider="netease",
+            album_id=str(item.get("id")),
+            title=name,
+            artists=artists,
+            declared_count=to_optional_int(item.get("size")),
+        )
+
+    def _album_tracks(self, album_id: str, deadline: float) -> list[AlbumTrack]:
+        """拉取专辑曲目表（曲名/碟号/曲序/时长/歌曲 id）。"""
+        try:
+            payload = self.http.get_json(
+                f"{_ALBUM_DETAIL_URL}{album_id}",
+                headers=_HEADERS,
+                deadline=deadline,
+            )
+        except DeadlineExceeded:
+            raise
+        except ProviderError as error:
+            logger.debug(f"【多源歌词】netease 专辑详情失败 id={album_id}：{error}")
+            return []
+        songs = (payload or {}).get("songs") or []
+        tracks: list[AlbumTrack] = []
+        for song in songs:
+            if not isinstance(song, dict) or not song.get("id"):
+                continue
+            title = str(song.get("name") or "").strip()
+            if not title:
+                continue
+            disc_raw = str(song.get("cd") or "").strip()
+            tracks.append(
+                AlbumTrack(
+                    title=title,
+                    artists=tuple(
+                        str(artist.get("name") or "").strip()
+                        for artist in (song.get("ar") or [])
+                        if isinstance(artist, dict) and str(artist.get("name") or "").strip()
+                    ),
+                    disc=to_optional_int(disc_raw),
+                    index=to_optional_int(song.get("no")),
+                    duration=_duration_seconds(song.get("dt") or song.get("duration")),
+                    provider_id=str(song.get("id")),
+                    extra={"song_id": song.get("id")},
+                )
+            )
+        logger.debug(
+            f"【多源歌词】netease 专辑 {album_id} 曲目 {len(tracks)} 首"
+        )
+        return tracks

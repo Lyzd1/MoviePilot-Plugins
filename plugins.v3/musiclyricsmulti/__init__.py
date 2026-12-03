@@ -23,6 +23,7 @@ from app.domain.context import MusicLyrics  # type: ignore
 from app.sdk.logging import logger  # type: ignore
 from app.sdk.plugin import _PluginBase  # type: ignore
 
+from .album import AlbumRef, align_album_track
 from .mp_aliases import MpAliasStore
 from .fingerprint import load_expected, verify_fingerprints
 from .cache import TTLCache
@@ -49,6 +50,11 @@ _LYRIC_CACHE_TTL = 60 * 60
 # 用短 TTL 缓存避免同一首歌重复请求三源。
 _QUERY_CACHE_SIZE = 64
 _QUERY_CACHE_TTL = 60
+# 专辑级兜底：曲目表缓存 1 小时；单曲专辑兜底预算独立于 25 秒单曲预算，
+# 避免专辑搜索把整批刮削拖住。
+_ALBUM_CACHE_SIZE = 64
+_ALBUM_CACHE_TTL = 60 * 60
+_ALBUM_BUDGET_SECONDS = 20.0
 
 _VALID_SOURCES = tuple(DEFAULT_SOURCES)
 _SOURCE_LABELS = {
@@ -98,7 +104,7 @@ class MusicLyricsMulti(_PluginBase):
         "别名库数据来自 MP 原生 musicartistalias 表，插件只读匹配、仅页面手工写入"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.4.9"
+    plugin_version = "1.5.0"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musiclyricsmulti_"
@@ -124,6 +130,7 @@ class MusicLyricsMulti(_PluginBase):
         self._warned_missing_duration = False
         self._lyric_cache = TTLCache(_LYRIC_CACHE_SIZE, _LYRIC_CACHE_TTL)
         self._query_cache = TTLCache(_QUERY_CACHE_SIZE, _QUERY_CACHE_TTL)
+        self._album_cache = TTLCache(_ALBUM_CACHE_SIZE, _ALBUM_CACHE_TTL)
         self._fingerprint_ok = False
         self._fingerprint_detail = "尚未校验"
 
@@ -153,6 +160,7 @@ class MusicLyricsMulti(_PluginBase):
             self._http = HttpClient(timeout=self._timeout, interval=self._request_interval)
             self._lyric_cache = TTLCache(_LYRIC_CACHE_SIZE, _LYRIC_CACHE_TTL)
             self._query_cache = TTLCache(_QUERY_CACHE_SIZE, _QUERY_CACHE_TTL)
+            self._album_cache = TTLCache(_ALBUM_CACHE_SIZE, _ALBUM_CACHE_TTL)
             self._providers = [
                 PROVIDER_CLASSES[name](self._http, self._lyric_cache)
                 for name in DEFAULT_SOURCES
@@ -242,6 +250,7 @@ class MusicLyricsMulti(_PluginBase):
         if http is not None:
             http.close()
         self._query_cache.clear()
+        self._album_cache.clear()
 
     @staticmethod
     def _normalize_sources(value: Any) -> List[str]:
@@ -354,8 +363,15 @@ class MusicLyricsMulti(_PluginBase):
                     f"【多源歌词】别名采集失败（{error.__class__.__name__}）：{error}"
                 )
 
+        # L3：单曲与别名层都没命中时，按站点专辑曲目表对齐补这一首。
+        album_result: Optional[MusicLyrics] = None
+        if not results:
+            album_result = self._album_fallback(query)
+
         results.sort(key=music_lyrics_rank_key, reverse=True)
         results = results[: self._max_candidates]
+        if album_result is not None and not results:
+            results = [album_result]
         # 重试后 query 可能新增别名，按最终 query 记录缓存
         self._query_cache.set(self._query_cache_key(query), (results, reasons))
         self._update_artist_stats(query, results, artist_miss)
@@ -366,10 +382,12 @@ class MusicLyricsMulti(_PluginBase):
                 best.synced_lyrics
             )
             fallback = reasons.get(best_key, "") == DURATION_FALLBACK_REASON
+            album_aligned = album_result is not None and best is album_result
             logger.info(
                 f"【多源歌词】{query.title} → {best.provider} "
                 f"{int(best.match_score)} 分"
                 + (" · 时长兜底" if fallback else "")
+                + (" · 专辑对齐" if album_aligned else "")
                 + (" · 双语" if bilingual else "")
             )
         else:
@@ -444,7 +462,30 @@ class MusicLyricsMulti(_PluginBase):
             duration=duration,
             artist_aliases=aliases,
             artist_ids=iter_artist_ids(getattr(music, "artist_ids", None)),
+            title_aliases=self._text_names(getattr(music, "title_aliases", None)),
+            album_aliases=self._text_names(getattr(music, "album_aliases", None)),
+            disc_number=to_optional_int(getattr(music, "disc_number", None)),
+            track_number=to_optional_int(getattr(music, "track_number", None)),
+            total_tracks=to_optional_int(getattr(music, "total_tracks", None)),
         )
+
+    @staticmethod
+    def _text_names(value: Any) -> Tuple[str, ...]:
+        """把宿主的字符串/列表别名统一成去空元组。"""
+        if value is None:
+            return ()
+        if isinstance(value, str):
+            raw_items: List[Any] = [value]
+        elif isinstance(value, (list, tuple, set, frozenset)):
+            raw_items = list(value)
+        else:
+            return ()
+        names: List[str] = []
+        for item in raw_items:
+            text = str(item or "").strip()
+            if text and text not in names:
+                names.append(text)
+        return tuple(names)
 
     def _resolve_duration(self, music: Any) -> Optional[int]:
         """解析歌曲时长（整数秒）；宿主未提供时只记录一次 WARNING。
@@ -589,6 +630,73 @@ class MusicLyricsMulti(_PluginBase):
             )
             parts.append(f"{name}={detail or '均被淘汰'}")
         return "；".join(parts) or "无诊断数据"
+
+    # ------------------------------------------------------------------ #
+    # 专辑级兜底
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _album_cache_key(query: LyricsQuery) -> Tuple[Any, ...]:
+        """专辑缓存键：专辑名 + 艺人 + 曲目总数（同一专辑的所有曲目一致）。"""
+        return (
+            query.album,
+            tuple(query.album_artists),
+            query.total_tracks,
+            tuple(query.album_aliases),
+        )
+
+    def _album_fallback(self, query: LyricsQuery) -> Optional[MusicLyrics]:
+        """
+        专辑兜底：站点专辑曲目表按「碟号+曲序 → 时长」对齐后直接取词。
+
+        只在单曲/别名两层都未命中时调用；整张曲目表按专辑缓存 1 小时，
+        同专辑后续曲目不再重复搜索。任何异常都只记日志，不阻断刮削。
+        """
+        if not query.album:
+            return None
+        deadline = time.monotonic() + _ALBUM_BUDGET_SECONDS
+        cache_key = self._album_cache_key(query)
+        for provider in self._providers:
+            try:
+                ref = self._album_cache.get((provider.name, cache_key))
+                if ref is None:
+                    ref = provider.resolve_album(query, deadline)
+                    self._album_cache.set((provider.name, cache_key), ref or False)
+                    if ref is not None:
+                        logger.info(
+                            f"【多源歌词】专辑解析：{query.album} → {provider.name}"
+                            f"《{ref.title}》（{ref.track_count} 首）"
+                        )
+                if not ref:
+                    continue
+                aligned = align_album_track(query, ref.tracks)
+                if aligned is None:
+                    logger.debug(
+                        f"【多源歌词】{provider.name} 专辑 {ref.title} 无法对齐："
+                        f"曲序={query.track_number} 时长={query.duration} 曲目={ref.track_count}"
+                    )
+                    continue
+                track, evidence = aligned
+                result = provider.fetch_album_track(track, deadline)
+                if not result:
+                    continue
+                lyrics = self._to_music_lyrics(result)
+                if lyrics is None:
+                    continue
+                logger.info(
+                    f"【多源歌词】专辑补齐：{query.title} → {provider.name}"
+                    f"《{ref.title}》{track.title}｜{evidence}"
+                )
+                return lyrics
+            except DeadlineExceeded:
+                logger.info("【多源歌词】专辑兜底预算耗尽，跳过剩余源")
+                break
+            except Exception as error:  # 专辑兜底失败绝不能阻断刮削
+                logger.warning(
+                    f"【多源歌词】{provider.name} 专辑兜底异常"
+                    f"（{error.__class__.__name__}）：{error}"
+                )
+                continue
+        return None
 
     def _retry_with_mb_aliases(
         self,

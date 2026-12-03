@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 from typing import Any, Optional
 
+from ..album import AlbumRef, AlbumTrack, album_candidate_score, album_search_terms
 from ..httpclient import DeadlineExceeded, ProviderError
 from ..log import logger
 from ..match import rank_candidates, split_artists, to_optional_int
@@ -21,6 +22,14 @@ from ..models import Candidate, LyricsQuery, ProviderLyrics
 from .base import BaseProvider
 
 _SEARCH_URL = "https://songsearch.kugou.com/song_search_v2"
+_ALBUM_SEARCH_URL = "https://mobiles.kugou.com/api/v3/search/album"
+_ALBUM_DETAIL_URL = "https://mobiles.kugou.com/api/v3/album/song"
+_ALBUM_SEARCH_LIMIT = 5
+#: 酷狗专辑接口只认移动端 UA / Referer；mobilecdn、msearchcdn 两个老域名已不可用。
+_ALBUM_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X)",
+    "Referer": "https://m.kugou.com/",
+}
 _TOKEN_URLS = (
     "https://lyrics.kugou.com/search",
     "http://lyrics.kugou.com/search",
@@ -279,3 +288,151 @@ class KugouProvider(BaseProvider):
             return token_candidates[0]
         logger.debug(f"【多源歌词】kugou 换票候选均未通过匹配：{query.title}")
         return None
+
+    # ------------------------------------------------------------------ #
+    # 专辑兜底
+    # ------------------------------------------------------------------ #
+    def resolve_album(self, query: LyricsQuery, deadline: float) -> Optional[AlbumRef]:
+        """按专辑名 + 艺人搜索酷狗专辑，并拉取曲目表。"""
+        if not query.album:
+            return None
+        best: Optional[AlbumRef] = None
+        best_score = 0
+        try:
+            for term in self._album_terms(query):
+                payload = self.http.get_json(
+                    _ALBUM_SEARCH_URL,
+                    params={
+                        "keyword": term,
+                        "page": 1,
+                        "pagesize": _ALBUM_SEARCH_LIMIT,
+                        "format": "json",
+                    },
+                    headers=_ALBUM_HEADERS,
+                    deadline=deadline,
+                )
+                albums = ((payload or {}).get("data") or {}).get("info") or []
+                for item in albums:
+                    ref = self._album_from_search(item)
+                    if ref is None:
+                        continue
+                    score = album_candidate_score(query, ref)
+                    if score <= best_score:
+                        continue
+                    best, best_score = ref, score
+                if best is not None:
+                    break
+        except DeadlineExceeded:
+            raise
+        except ProviderError as error:
+            logger.debug(f"【多源歌词】kugou 专辑搜索失败：{error}")
+            return None
+        if best is None:
+            logger.debug(f"【多源歌词】kugou 无可用专辑：{query.album}")
+            return None
+        tracks = self._album_tracks(best.album_id, deadline)
+        if not tracks:
+            return None
+        return AlbumRef(
+            provider=self.name,
+            album_id=best.album_id,
+            title=best.title,
+            artists=best.artists,
+            tracks=tuple(tracks),
+        )
+
+    def fetch_album_track(self, track: AlbumTrack, deadline: float) -> Optional[ProviderLyrics]:
+        """按专辑曲目的 FileHash 换票并下载 LRC。"""
+        candidate = Candidate(
+            title=track.title,
+            artists=tuple(track.artists or ()),
+            album="",
+            duration=track.duration,
+            provider_id=track.provider_id,
+            extra=dict(track.extra or {}),
+        )
+        query = LyricsQuery(
+            title=track.title,
+            artists=tuple(track.artists or ()),
+            duration=track.duration,
+        )
+        original = self._fetch_lyric(candidate, query, deadline)
+        if not original:
+            return None
+        return self._album_finish(track, original, None)
+
+    @staticmethod
+    def _album_terms(query: LyricsQuery) -> list[str]:
+        """专辑检索词：专辑名变体 + 主名/别名艺人（含退化到只搜专辑名）。"""
+        return album_search_terms(query)
+
+    @staticmethod
+    def _album_from_search(item: Any) -> Optional[AlbumRef]:
+        """把酷狗专辑搜索结果投影为待补曲目表的 AlbumRef。"""
+        if not isinstance(item, dict) or not item.get("albumid"):
+            return None
+        name = str(item.get("albumname") or "").strip()
+        if not name:
+            return None
+        return AlbumRef(
+            provider="kugou",
+            album_id=str(item.get("albumid")),
+            title=name,
+            artists=split_artists(item.get("singername")),
+            declared_count=to_optional_int(item.get("songcount")),
+        )
+
+    def _album_tracks(self, album_id: str, deadline: float) -> list[AlbumTrack]:
+        """拉取酷狗专辑曲目表。
+
+        酷狗专辑接口不返回碟号/曲序，只能把返回顺序当作曲序；这也是对齐时必须
+        用时长复核的原因。
+        """
+        try:
+            payload = self.http.get_json(
+                _ALBUM_DETAIL_URL,
+                params={
+                    "albumid": album_id,
+                    "page": 1,
+                    "pagesize": -1,
+                    "format": "json",
+                },
+                headers=_ALBUM_HEADERS,
+                deadline=deadline,
+            )
+        except DeadlineExceeded:
+            raise
+        except ProviderError as error:
+            logger.debug(f"【多源歌词】kugou 专辑详情失败 id={album_id}：{error}")
+            return []
+        songs = ((payload or {}).get("data") or {}).get("info") or []
+        tracks: list[AlbumTrack] = []
+        for index, song in enumerate(songs, start=1):
+            if not isinstance(song, dict):
+                continue
+            file_hash = str(song.get("hash") or "").strip()
+            if not file_hash:
+                continue
+            file_name = str(song.get("filename") or "").strip()
+            artist_hint = ""
+            title = file_name
+            if " - " in file_name:
+                artist_hint, _, title = file_name.partition(" - ")
+            title = title.strip()
+            if not title:
+                continue
+            tracks.append(
+                AlbumTrack(
+                    title=title,
+                    artists=split_artists(artist_hint),
+                    disc=None,
+                    index=index,
+                    duration=_duration_seconds(song.get("duration")),
+                    provider_id=file_hash,
+                    extra={"file_hash": file_hash},
+                )
+            )
+        logger.debug(
+            f"【多源歌词】kugou 专辑 {album_id} 曲目 {len(tracks)} 首"
+        )
+        return tracks
