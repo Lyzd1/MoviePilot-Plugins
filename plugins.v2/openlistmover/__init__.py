@@ -144,7 +144,7 @@ class OpenlistMover(_PluginBase):
     # 插件图标
     plugin_icon = "Ombi_A.png"
     # 插件版本
-    plugin_version = "4.7.2"
+    plugin_version = "4.7.3"
     # 插件作者
     plugin_author = "Lyzd1"
     # 作者主页
@@ -852,7 +852,7 @@ class OpenlistMover(_PluginBase):
                                             "type": "info",
                                             "variant": "tonal",
                                             "title": "额外文件优先上传（按目录上传队列）",
-                                            "text": "开启后，以单个目录（一张专辑/一部剧）为单位区分两类文件：①配置的额外后缀文件（如 .lrc/.txt/.png/.jpg/.yaml/.ass）一出现就立即上传（仅做最多 3 秒、大小连续 1 秒不变的稳定性检查），上传后触发一次「归队」；②音视频文件稳定后各自按「稳定时刻 + 移动延迟」独立等待（pending 独立媒体），不会自动并入已有队列。归队规则：若同目录有尚未开始上传的队列，则把所有 pending 媒体按 ready_at 升序追加到队尾并重置倒计时；若已有队列均已开始上传，则用当前 pending 新建一个队列（与旧队列互不影响）；没有队列时仅在有 pending 时新建。批次队列仅以自身 deadline 为放行条件，到达 deadline 后按 FIFO 每轮放行一个，不再等待目录内额外文件是否传完。关闭时恢复 4.6.9 行为：每个文件各自稳定检查 + 移动延迟，不排队。",
+                                            "text": "开启后，以单个目录（一张专辑/一部剧）为单位区分两类文件：①配置的额外后缀文件（如 .lrc/.txt/.png/.jpg/.yaml/.ass）一出现就立即上传（仅做最多 3 秒、大小连续 1 秒不变的稳定性检查），每次上传成功后触发一次「归队」；②音视频文件稳定后各自按「稳定时刻 + 移动延迟」独立等待（pending 独立媒体）。归队规则：把该目录下所有尚未提交的媒体（各批次队列的剩余项 + pending 独立媒体）按文件名去重后合并成一个批次队列，并把队列的放行时间重置为「当前时刻 + 本页设置的移动延迟」；已提交给 OpenList 的那一项无法撤回，其余全部重新计时。注意：归队没有次数上限，若目录里持续产生额外文件，队列会一直被顺延，直到额外文件停止写入并静默满一个移动延迟。批次队列仅以自身放行时间为条件，到达后按 FIFO 每轮放行一个，不再等待目录内额外文件是否传完。关闭时恢复 4.6.9 行为：每个文件各自稳定检查 + 移动延迟，不排队。",
                                         },
                                     }
                                 ]
@@ -2430,55 +2430,54 @@ class OpenlistMover(_PluginBase):
     def _requeue_after_extra(self, local_dir: str, src_dir: str):
         """
         额外文件上传成功后触发的「归队」动作：
-        a) 存在未开始上传的队列 → 把所有 pending 按 ready_at 升序追加到队尾并重置 deadline；
-        b) 队列都已开始上传 → 用当前 pending 新建一个批次队列；
-        c) 没有任何队列 → 有 pending 才新建批次队列，否则不创建。
+        把该目录下所有尚未提交的媒体（各队列剩余项 + pending 独立媒体）合并为一个
+        批次队列，并统一把 deadline 重置为「当前时间 + 面板配置的移动延迟」。
+        已提交给 OpenList 的那一项无法撤回，其余全部重新计时。
         """
         now = time.time()
         thread = None
         with self._dir_queues_lock:
             state = self._dir_queues.get(local_dir)
             if state is None:
-                logger.debug(f"目录 {local_dir} 无 pending 独立媒体，额外文件无需归队")
+                logger.debug(f"目录 {local_dir} 无待传媒体，额外文件无需归队")
                 return
 
-            pending = state["pending"]
+            # 收集所有未提交条目：先取各队列剩余项，再取 pending，按 name 去重
+            items = []
+            seen = set()
+            for queue in state["queues"]:
+                for item in queue["items"]:
+                    key = item.get("name")
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    items.append(item)
+            for item in state["pending"]:
+                key = item.get("name")
+                if key in seen:
+                    continue
+                seen.add(key)
+                items.append(item)
 
-            # 选最近创建、尚未开始上传的队列（多个队列时新的未开始队列优先）
-            target = None
-            for queue in reversed(state["queues"]):
-                if not queue["started"]:
-                    target = queue
-                    break
+            state["pending"] = []
+            state["queues"] = []
 
-            if target is not None:
-                if pending:
-                    pending.sort(key=lambda it: it["ready_at"])
-                    target["items"].extend(pending)
-                    state["pending"] = []
-                target["deadline"] = now + self._move_delay_seconds
-                logger.debug(
-                    f"目录 {local_dir} 归队：追加 pending 媒体到未开始队列，"
-                    f"队列长度 {len(target['items'])}，deadline=+{self._move_delay_seconds}s"
-                )
-            elif pending:
-                pending.sort(key=lambda it: it["ready_at"])
-                queue = {
-                    "items": list(pending),
-                    "deadline": now + self._move_delay_seconds,
-                    "started": False,
-                    "src_dir": src_dir or pending[0]["src_dir"],
-                }
-                state["queues"].append(queue)
-                state["pending"] = []
-                logger.debug(
-                    f"目录 {local_dir} 归队：用 {len(queue['items'])} 个 pending 媒体新建批次队列，"
-                    f"deadline=+{self._move_delay_seconds}s"
-                )
-            else:
+            if not items:
                 self._drop_dir_state_if_idle_locked(local_dir)
-                logger.debug(f"目录 {local_dir} 无 pending 独立媒体，额外文件无需归队")
+                logger.debug(f"目录 {local_dir} 无待传媒体，额外文件无需归队")
                 return
+
+            queue = {
+                "items": items,
+                "deadline": now + self._move_delay_seconds,
+                "started": False,
+                "src_dir": src_dir or items[0].get("src_dir"),
+            }
+            state["queues"].append(queue)
+            logger.debug(
+                f"目录 {local_dir} 归队：{len(items)} 个未上传媒体重组为一个队列，"
+                f"deadline=+{self._move_delay_seconds}s"
+            )
 
             thread = self._ensure_queue_worker_locked()
 
