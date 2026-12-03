@@ -103,6 +103,20 @@ class AliasLayerTest(unittest.TestCase):
         scored = score_candidate(query, candidate)
         self.assertFalse(scored.eligible)
 
+    def test_without_aliases_strips_both_sides(self) -> None:
+        """L1 严格层：标题别名与艺人别名都必须被剔除。"""
+        query = _query(title_aliases=("快乐",))
+        strict = query.without_aliases()
+        self.assertEqual(strict.title_aliases, ())
+        self.assertEqual(strict.artist_aliases, ())
+        self.assertNotIn("快乐", strict.title_variants)
+        self.assertFalse(
+            score_candidate(
+                strict,
+                Candidate(title="快乐", artists=("宋雨琦",), album="27", duration=253),
+            ).eligible
+        )
+
     def test_exact_title_still_ranks_above_alias(self) -> None:
         exact = Candidate(
             title="Sadness", artists=("YUQI",), album="27", duration=253, provider_id="a"

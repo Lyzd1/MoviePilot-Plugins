@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Optional
 
 _BRACKET_RE = re.compile(r"[\(（\[【]([^\)）\]】]*)[\)）\]】]")
@@ -82,6 +82,10 @@ class LyricsQuery:
         for raw in (self.album, *self.album_aliases):
             variants.extend(_title_forms(raw))
         return tuple(dict.fromkeys(variants))
+
+    def without_aliases(self) -> "LyricsQuery":
+        """返回剔除全部别名后的查询：用于严格单曲层（标题只拆括号、艺人只用主名）。"""
+        return replace(self, title_aliases=(), artist_aliases=())
 
     @property
     def primary_artist(self) -> str:

@@ -104,7 +104,7 @@ class MusicLyricsMulti(_PluginBase):
         "别名库数据来自 MP 原生 musicartistalias 表，插件只读匹配、仅页面手工写入"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.5.0"
+    plugin_version = "1.5.1"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musiclyricsmulti_"
@@ -346,32 +346,39 @@ class MusicLyricsMulti(_PluginBase):
         # 查询开始前：首次遇到新艺人（不在别名库且 7 天内未查过）时先采集别名。
         query = self._prefetch_artist_aliases(music, query)
 
-        results, diagnostics, translations, reasons = self._run_providers(query)
+        # L1 严格单曲：标题只拆括号、艺人只用主名，任何别名都不参与。
+        strict_query = query.without_aliases()
+        results, diagnostics, translations, reasons = self._run_providers(strict_query)
         artist_miss = diagnostics.artist_miss
 
-        # 三源全空且搜索中出现过「标题对上但艺人未命中」时，采集一次别名后重试一次。
-        if not results and artist_miss:
-            try:
-                results, query, retry_diagnostics, translations, reasons = (
-                    self._retry_with_mb_aliases(music, query)
-                )
-                if retry_diagnostics is not None:
-                    diagnostics = retry_diagnostics
-                artist_miss = artist_miss and not results
-            except Exception as error:  # 别名采集绝不能阻断歌词流程
-                logger.debug(
-                    f"【多源歌词】别名采集失败（{error.__class__.__name__}）：{error}"
-                )
-
-        # L3：单曲与别名层都没命中时，按站点专辑曲目表对齐补这一首。
+        # L2 专辑：严格单曲没命中，或命中的不是双语时，尝试按专辑曲目表对齐。
         album_result: Optional[MusicLyrics] = None
-        if not results:
+        if query.album and (
+            not results or not self._has_bilingual(results, translations)
+        ):
             album_result = self._album_fallback(query)
 
+        # L3 别名：严格单曲与专辑都没有结果时，才放开标题别名与艺人别名。
+        alias_used = False
+        if not results and album_result is None:
+            (
+                alias_results,
+                alias_diagnostics,
+                alias_translations,
+                alias_reasons,
+            ) = self._run_providers(query)
+            if alias_results:
+                results = alias_results
+                translations.update(alias_translations)
+                reasons.update(alias_reasons)
+                diagnostics = alias_diagnostics
+                alias_used = True
+                artist_miss = False
+
+        if album_result is not None:
+            results = [*results, album_result]
         results.sort(key=music_lyrics_rank_key, reverse=True)
         results = results[: self._max_candidates]
-        if album_result is not None and not results:
-            results = [album_result]
         # 重试后 query 可能新增别名，按最终 query 记录缓存
         self._query_cache.set(self._query_cache_key(query), (results, reasons))
         self._update_artist_stats(query, results, artist_miss)
@@ -387,6 +394,7 @@ class MusicLyricsMulti(_PluginBase):
                 f"【多源歌词】{query.title} → {best.provider} "
                 f"{int(best.match_score)} 分"
                 + (" · 时长兜底" if fallback else "")
+                + (" · 别名兜底" if alias_used and not album_aligned else "")
                 + (" · 专辑对齐" if album_aligned else "")
                 + (" · 双语" if bilingual else "")
             )
@@ -607,6 +615,18 @@ class MusicLyricsMulti(_PluginBase):
                     translations[key] = bool(provider_result.payload.translation_lrc)
                     reasons[key] = provider_result.match_reason
         return results, diagnostics, translations, reasons
+
+    @staticmethod
+    def _has_bilingual(
+        results: List[MusicLyrics],
+        translations: Dict[Tuple[str, str], bool],
+    ) -> bool:
+        """结果里是否已有双语候选（有则不必再走专辑层找更好的版本）。"""
+        for item in results:
+            key = (item.provider, str(item.provider_id or ""))
+            if translations.get(key) or is_bilingual_lyrics(item.synced_lyrics):
+                return True
+        return False
 
     @staticmethod
     def _format_diagnostics(diagnostics: MatchDiagnostics) -> str:
