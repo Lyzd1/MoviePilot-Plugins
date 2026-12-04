@@ -1539,6 +1539,38 @@ class HookModeHandlerTest(unittest.TestCase):
             self.assertEqual(guard._run_ai_landing(pending, None, None), (None, "无候选"))
         decide.assert_called_once()
 
+    def test_ai_cache_hit_returns_landing_and_logs(self):
+        """命中 _ai_cache 时直接返回 landing，并打一条 INFO 让用户看到插件在工作。"""
+        guard = self.plugin.MusicTagGuard()
+        pending = {
+            "gate": SimpleNamespace(),
+            "directory": self.directory,
+            "file_path": str(self.file),
+        }
+        decision = self.plugin.ai_stage.AIDecision(
+            decision="accepted",
+            release_group_id=VALID_RGID,
+            reason="唯一候选直采",
+        )
+        stage = self.plugin.ai_stage.AIStageResult(
+            ok=True, reason="唯一候选直采", decision=decision
+        )
+        # 直接预置缓存，模拟同一目录第二次整理时的命中路径
+        guard._ai_cache[guard._cache_key(self.directory)] = (stage, 0)
+        guard._file_facts_for = mock.Mock(return_value={})
+        expected = self.landing()
+        with mock.patch.object(
+            self.plugin.ai_stage, "build_landing", return_value=expected
+        ) as build, self.assertLogs(self.plugin.logger, level="INFO") as logs:
+            landing, reason = guard._run_ai_landing(pending, None, None)
+        self.assertIs(landing, expected)
+        self.assertEqual(reason, "")
+        build.assert_called_once()
+        hits = [line for line in logs.output if "命中判定缓存" in line]
+        self.assertEqual(len(hits), 1)
+        self.assertIn("唯一候选直采", hits[0])
+        self.assertIn(VALID_RGID, hits[0])
+
 
 class HookModeInstallTest(unittest.TestCase):
     """init_plugin：有事件则注册钩子，无事件则禁用并通知一次。"""

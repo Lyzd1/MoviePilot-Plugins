@@ -109,7 +109,7 @@ def _detail_cache_put(
 #: 检索类日志/展示使用的主站与 beta 回退地址。
 _MB_WS_ROOT = "https://musicbrainz.org/ws/2"
 _MB_WS_ROOTS = ("https://musicbrainz.org/ws/2", "https://beta.musicbrainz.org/ws/2")
-_MB_USER_AGENT = "MusicTagGuard/0.11.0 ( https://github.com/Lyzd1/MoviePilot-Plugins )"
+_MB_USER_AGENT = "MusicTagGuard/0.11.1 ( https://github.com/Lyzd1/MoviePilot-Plugins )"
 #: MusicBrainz WS 限流：约 1 req/s。所有 WS 请求共用这个节拍，避免 busy。
 _MB_MIN_INTERVAL = 1.05
 _MB_RATE_LOCK = threading.Lock()
@@ -177,7 +177,7 @@ class MusicTagGuard(_PluginBase):
         "只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.11.0"
+    plugin_version = "0.11.1"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -590,6 +590,7 @@ class MusicTagGuard(_PluginBase):
         key = self._cache_key(directory)
         cached = self._gate_cache.get(key)
         if cached is not None:
+            logger.debug(f"【音乐整理优化】目录判定命中缓存：{directory}")
             return cached
         result = judge_directory(directory)
         with self._lock:
@@ -623,6 +624,13 @@ class MusicTagGuard(_PluginBase):
             cached_stage, cached_at = cached
             if cached_stage.ok or (time.time() - cached_at) <= _AI_FAIL_CACHE_TTL:
                 stage = cached_stage
+                rgid = ""
+                if cached_stage.decision is not None:
+                    rgid = cached_stage.decision.release_group_id or ""
+                logger.info(
+                    f"【音乐整理优化】命中判定缓存：{cached_stage.reason}"
+                    f"（{rgid or '-'}）"
+                )
         if stage is None:
             directory_facts = self._ai_directory_facts(gate)
             candidates, hint = self._collect_candidates(
