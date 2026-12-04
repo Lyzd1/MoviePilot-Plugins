@@ -1563,9 +1563,11 @@ class HookModeHandlerTest(unittest.TestCase):
             self.plugin.ai_stage, "build_landing", return_value=expected
         ) as build, self.assertLogs(self.plugin.logger, level="INFO") as logs:
             landing, reason = guard._run_ai_landing(pending, None, None)
+            # 同一目录第二次命中（整理逐文件触发）不应重复打 INFO
+            guard._run_ai_landing(pending, None, None)
         self.assertIs(landing, expected)
         self.assertEqual(reason, "")
-        build.assert_called_once()
+        build.assert_called()
         hits = [line for line in logs.output if "命中判定缓存" in line]
         self.assertEqual(len(hits), 1)
         self.assertIn("唯一候选直采", hits[0])

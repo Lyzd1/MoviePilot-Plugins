@@ -35,7 +35,7 @@ import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from app.sdk.logging import logger  # type: ignore
 from app.sdk.plugin import _PluginBase  # type: ignore
@@ -109,7 +109,7 @@ def _detail_cache_put(
 #: 检索类日志/展示使用的主站与 beta 回退地址。
 _MB_WS_ROOT = "https://musicbrainz.org/ws/2"
 _MB_WS_ROOTS = ("https://musicbrainz.org/ws/2", "https://beta.musicbrainz.org/ws/2")
-_MB_USER_AGENT = "MusicTagGuard/0.11.1 ( https://github.com/Lyzd1/MoviePilot-Plugins )"
+_MB_USER_AGENT = "MusicTagGuard/0.11.2 ( https://github.com/Lyzd1/MoviePilot-Plugins )"
 #: MusicBrainz WS 限流：约 1 req/s。所有 WS 请求共用这个节拍，避免 busy。
 _MB_MIN_INTERVAL = 1.05
 _MB_RATE_LOCK = threading.Lock()
@@ -177,7 +177,7 @@ class MusicTagGuard(_PluginBase):
         "只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.11.1"
+    plugin_version = "0.11.2"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -206,6 +206,8 @@ class MusicTagGuard(_PluginBase):
 
         self._gate_cache: Dict[str, GateResult] = {}
         self._ai_cache: Dict[str, Tuple[ai_stage.AIStageResult, float]] = {}
+        # 记录已打过「命中判定缓存」INFO 的目录 key，同一目录只打一次避免逐文件刷屏。
+        self._cache_hit_logged: Set[str] = set()
         self._alias_cache: Dict[str, List[str]] = {}
         self._logged: set = set()
         self._host_log_filter_loggers: List[logging.Logger] = []
@@ -231,6 +233,7 @@ class MusicTagGuard(_PluginBase):
         self._state = self._load_state()
         self._gate_cache.clear()
         self._ai_cache.clear()
+        self._cache_hit_logged.clear()
         self._logged.clear()
         self._remove_host_log_filter()
         self._hook_mode = False
@@ -627,10 +630,13 @@ class MusicTagGuard(_PluginBase):
                 rgid = ""
                 if cached_stage.decision is not None:
                     rgid = cached_stage.decision.release_group_id or ""
-                logger.info(
-                    f"【音乐整理优化】命中判定缓存：{cached_stage.reason}"
-                    f"（{rgid or '-'}）"
-                )
+                # 整理时逐文件调用，同一目录只在首次命中时打一条 INFO。
+                if key not in self._cache_hit_logged:
+                    self._cache_hit_logged.add(key)
+                    logger.info(
+                        f"【音乐整理优化】命中判定缓存：{cached_stage.reason}"
+                        f"（{rgid or '-'}）"
+                    )
         if stage is None:
             directory_facts = self._ai_directory_facts(gate)
             candidates, hint = self._collect_candidates(
