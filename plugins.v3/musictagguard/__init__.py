@@ -73,13 +73,43 @@ from .gate import (
 
 _RECENT_LIMIT = 20
 _GATE_CACHE_LIMIT = 256
+#: 判定规则版本：并入缓存 key，改规则后不再命中旧失败结论
+_RULE_VERSION = "0.11.0"
 #: AI 失败结果缓存时长（秒）：避免一次 MusicBrainz 503 长期毒化同目录
 _AI_FAIL_CACHE_TTL = 300
+
+#: 候选详情缓存：rgid → (时间戳, 曲目数, 总时长)，避免 503 后重复补全
+_DETAIL_CACHE: Dict[str, Tuple[float, Optional[int], Optional[float]]] = {}
+_DETAIL_CACHE_TTL = 7 * 24 * 60 * 60
+_DETAIL_CACHE_LIMIT = 500
+
+
+def _detail_cache_get(rgid: str) -> Optional[Tuple[Optional[int], Optional[float]]]:
+    """读取详情缓存（过期即删）；未命中返回 None。"""
+    entry = _DETAIL_CACHE.get(rgid)
+    if not entry:
+        return None
+    timestamp, track_count, duration = entry
+    if time.time() - float(timestamp) > _DETAIL_CACHE_TTL:
+        _DETAIL_CACHE.pop(rgid, None)
+        return None
+    return track_count, duration
+
+
+def _detail_cache_put(
+    rgid: str, track_count: Optional[int], duration: Optional[float]
+) -> None:
+    """写入详情缓存；超过容量时淘汰最旧条目。"""
+    if len(_DETAIL_CACHE) >= _DETAIL_CACHE_LIMIT:
+        oldest = min(_DETAIL_CACHE, key=lambda key: _DETAIL_CACHE[key][0])
+        _DETAIL_CACHE.pop(oldest, None)
+    _DETAIL_CACHE[rgid] = (time.time(), track_count, duration)
+
 
 #: 检索类日志/展示使用的主站与 beta 回退地址。
 _MB_WS_ROOT = "https://musicbrainz.org/ws/2"
 _MB_WS_ROOTS = ("https://musicbrainz.org/ws/2", "https://beta.musicbrainz.org/ws/2")
-_MB_USER_AGENT = "MusicTagGuard/0.10.0 ( https://github.com/Lyzd1/MoviePilot-Plugins )"
+_MB_USER_AGENT = "MusicTagGuard/0.11.0 ( https://github.com/Lyzd1/MoviePilot-Plugins )"
 #: MusicBrainz WS 限流：约 1 req/s。所有 WS 请求共用这个节拍，避免 busy。
 _MB_MIN_INTERVAL = 1.05
 _MB_RATE_LOCK = threading.Lock()
@@ -147,7 +177,7 @@ class MusicTagGuard(_PluginBase):
         "只改内存，不写源文件"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.10.0"
+    plugin_version = "0.11.0"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musictagguard_"
@@ -550,9 +580,14 @@ class MusicTagGuard(_PluginBase):
     # ------------------------------------------------------------------ #
     # 目录判定
     # ------------------------------------------------------------------ #
+    @staticmethod
+    def _cache_key(directory: Path) -> str:
+        """目录缓存 key：并入规则版本，改规则后不再命中旧结论。"""
+        return f"rules={_RULE_VERSION}:{gate_cache_key(directory)}"
+
     def _judge_cached(self, directory: Path) -> GateResult:
         """同一目录内容只判定一次（目录摘要变化时重新判定）。"""
-        key = gate_cache_key(directory)
+        key = self._cache_key(directory)
         cached = self._gate_cache.get(key)
         if cached is not None:
             return cached
@@ -581,7 +616,7 @@ class MusicTagGuard(_PluginBase):
         """
         gate: GateResult = pending["gate"]
         directory: Path = pending["directory"]
-        key = gate_cache_key(directory)
+        key = self._cache_key(directory)
         stage = None
         cached = self._ai_cache.get(key)
         if cached is not None:
@@ -632,6 +667,7 @@ class MusicTagGuard(_PluginBase):
         landing.hint_album = stage.hint_album
         landing.hint_artist = stage.hint_artist
         landing.hinted = stage.hinted
+        landing.candidate_titles = stage.candidate_titles
         return landing, ""
 
     @staticmethod
@@ -793,9 +829,11 @@ class MusicTagGuard(_PluginBase):
 
         if combined:
             self._run_search_queries(combined, artist_text, add, searched)
+            self._log_search_results(candidates)
             self._fill_details(candidates, gate, title)
         elif plain:
             self._run_search_queries(plain, None, add, searched)
+            self._log_search_results(candidates)
             self._fill_details(candidates, gate, title)
 
         # 预校验 0 个可用候选：可能是标签带了版本前缀/格式说明，或同名垃圾占满。
@@ -823,9 +861,11 @@ class MusicTagGuard(_PluginBase):
                     add,
                     searched=searched,
                 )
+                self._log_search_results(candidates)
                 self._fill_details(candidates, gate, title)
 
         ordered = self._rank_candidates(candidates, directory_facts, gate, title)[:8]
+        self._log_screening(ordered, directory_facts)
         # 只保留数量：逐条 rgid 对日常排障没有增量信息，降为 DEBUG。
         logger.info(f"【音乐整理优化】AI 候选 {len(ordered)} 个")
         logger.debug(
@@ -869,14 +909,79 @@ class MusicTagGuard(_PluginBase):
                 add(item)
         return searched
 
+    @staticmethod
+    def _format_candidate_row(item: "ai_stage.Candidate") -> str:
+        """候选单行展示：``标题 — 艺人（年份/曲目数/来源）``。"""
+        year = item.year if item.year is not None else "-"
+        count = item.track_count if item.track_count is not None else "-"
+        return (
+            f"{item.title or '-'} — {item.artist or '-'}"
+            f"（{year}/{count}/{item.source or '-'}）"
+        )
+
+    def _log_search_results(self, candidates: List["ai_stage.Candidate"]) -> None:
+        """检索完成日志：先展示检索结果，再进入详情补全。"""
+        total = len(candidates)
+        shown = "；".join(self._format_candidate_row(item) for item in candidates[:5])
+        if total > 5:
+            shown += f"；等 {total} 个"
+        logger.info(f"【音乐整理优化】检索结果 {total} 个：{shown}" if shown
+                    else f"【音乐整理优化】检索结果 {total} 个")
+
+    def _log_screening(
+        self,
+        candidates: List["ai_stage.Candidate"],
+        directory_facts: Dict[str, Any],
+    ) -> None:
+        """筛选完成日志：可用候选（ok/unknown）+ 被淘汰候选及原因摘要。"""
+        usable: List["ai_stage.Candidate"] = []
+        rejected: List[Tuple["ai_stage.Candidate", List[str]]] = []
+        for item in candidates:
+            status, reasons = ai_stage.screen_candidate(
+                candidate=item,
+                directory_facts=directory_facts,
+                album=None,
+                alias_provider=self._alias_names_for,
+                track_match=self._track_match_mode(),
+            )
+            # 缺字段（unknown）不算不合格：与 ok 一同视为可用候选。
+            if status != "reject":
+                usable.append(item)
+            else:
+                rejected.append((item, reasons))
+        shown = "；".join(
+            f"{item.title or '-'} — {item.artist or '-'}（{item.rgid}）"
+            for item in usable[:5]
+        )
+        if len(usable) > 5:
+            shown += f"；等 {len(usable)} 个"
+        logger.info(
+            f"【音乐整理优化】可用候选 {len(usable)} 个：{shown}" if shown
+            else f"【音乐整理优化】可用候选 {len(usable)} 个"
+        )
+        if rejected:
+            summaries: List[str] = []
+            for item, reasons in rejected[:3]:
+                reason = "；".join(reasons)
+                if len(reason) > 40:
+                    reason = reason[:40] + "…"
+                summaries.append(f"{item.rgid}：{reason}")
+            tail = f"；等 {len(rejected)} 条" if len(rejected) > 3 else ""
+            logger.info(
+                f"【音乐整理优化】淘汰 {len(rejected)} 个：{'；'.join(summaries)}{tail}"
+            )
+
     def _fill_details(
         self,
         candidates: List["ai_stage.Candidate"],
         gate: GateResult,
         title: str,
     ) -> None:
-        """按标题相关度补候选详情（曲目数/总时长），最多补 8 个。"""
-        # WS 搜索结果常缺曲目数/总时长，预校验会因此淘汰正确候选。
+        """按标题相关度补候选详情（曲目数/总时长）：先查缓存，失败再重试两轮。
+
+        检索结果常缺曲目数/总时长；缺字段不再判为不合格（交由三态 unknown），
+        同一 rgid 的详情 7 天内复用缓存，避免 503 后反复补全。
+        """
         if gate.track_count == 1 and gate.files:
             target_title = gate.files[0].title or gate.album
         else:
@@ -889,36 +994,73 @@ class MusicTagGuard(_PluginBase):
                 return 0.0
             return 1.0 - ai_stage._title_similar(left, right)
 
-        filled = 0
-        for item in sorted(candidates, key=related_rank):
-            if item.track_count is not None and item.duration is not None:
-                continue
-            if filled >= 8:
-                break
+        def missing(item: "ai_stage.Candidate") -> bool:
+            return item.track_count is None or item.duration is None
+
+        def apply_detail(
+            item: "ai_stage.Candidate",
+            track_count: Optional[int],
+            duration: Optional[float],
+        ) -> None:
+            if track_count is not None:
+                item.track_count = track_count
+            if duration is not None:
+                item.duration = duration
+
+        def fill_from_cache(item: "ai_stage.Candidate") -> bool:
+            cached = _detail_cache_get(item.rgid)
+            if cached is None:
+                return False
+            apply_detail(item, cached[0], cached[1])
+            return True
+
+        def fetch_and_cache(item: "ai_stage.Candidate") -> bool:
             detail = self._fetch_album(item.rgid)
             if detail is None:
+                return False
+            track_count = detail.track_count
+            duration = detail.duration or ai_stage._album_duration(detail)
+            apply_detail(item, track_count, duration)
+            _detail_cache_put(item.rgid, track_count, duration)
+            return True
+
+        ordered = sorted(candidates, key=related_rank)
+        # 第一轮：补所有缺字段候选（上限 8），命中缓存的直接复用。
+        for item in [entry for entry in ordered if missing(entry)][:8]:
+            if fill_from_cache(item):
                 continue
-            item.track_count = detail.track_count or item.track_count
-            item.duration = detail.duration or item.duration
-            filled += 1
-            # MB 约 1 req/s：连续补详情会被 busy 拒绝，留出间隔
-            time.sleep(0.2)
+            if fetch_and_cache(item):
+                # MB 约 1 req/s：连续补详情会被 busy 拒绝，留出间隔
+                time.sleep(0.2)
+        # 重试：仍缺字段的候选间隔 2s、4s 各再试一轮。
+        for delay in (2.0, 4.0):
+            pending = [entry for entry in ordered if missing(entry)][:8]
+            if not pending:
+                break
+            time.sleep(delay)
+            for item in pending:
+                if fill_from_cache(item):
+                    continue
+                fetch_and_cache(item)
 
     def _has_valid_candidates(
         self,
         candidates: List["ai_stage.Candidate"],
         directory_facts: Dict[str, Any],
     ) -> bool:
-        """预校验：是否至少有一个候选通过曲目数/时长/艺人归属校验。"""
+        """非 AI 硬筛：是否存在未被硬不符淘汰的候选。
+
+        缺字段（unknown）不算不合格，因此只有全部 reject 才返回 False。
+        """
         for item in candidates:
-            ok, _reasons = ai_stage.validate_candidate(
+            status, _reasons = ai_stage.screen_candidate(
                 candidate=item,
                 directory_facts=directory_facts,
                 album=None,
                 alias_provider=self._alias_names_for,
                 track_match=self._track_match_mode(),
             )
-            if ok:
+            if status != "reject":
                 return True
         return False
 
@@ -958,43 +1100,56 @@ class MusicTagGuard(_PluginBase):
 
     @staticmethod
     def _search_music_candidates(query: str) -> List[ai_stage.Candidate]:
-        """用 MediaChain().search_music 按单个查询词检索候选。"""
+        """用 MediaChain().search_music 按单个查询词检索候选。
+
+        异常或空结果重试 1 次（间隔 2s），仍失败才返回空；日志只用 debug。
+        """
         if not query:
             return []
-        candidates: List[ai_stage.Candidate] = []
-        try:
-            from app.chain.media import MediaChain  # type: ignore
-            from app.schemas.types import MUSIC_ENTITY_ALBUM  # type: ignore
 
-            infos = MediaChain().search_music(
-                query, limit=5, music_types={MUSIC_ENTITY_ALBUM}
-            )
-            for item in infos or []:
-                rgid = (
-                    getattr(item, "musicbrainz_release_group_id", None)
-                    or getattr(item, "media_id", None)
+        def search_once() -> Optional[List[ai_stage.Candidate]]:
+            candidates: List[ai_stage.Candidate] = []
+            try:
+                from app.chain.media import MediaChain  # type: ignore
+                from app.schemas.types import MUSIC_ENTITY_ALBUM  # type: ignore
+
+                infos = MediaChain().search_music(
+                    query, limit=5, music_types={MUSIC_ENTITY_ALBUM}
                 )
-                if not rgid:
-                    continue
-                artists = getattr(item, "artists", None) or []
-                artist = getattr(item, "artist", None) or (artists[0] if artists else None)
-                candidate = ai_stage.Candidate(
-                    rgid=str(rgid),
-                    title=getattr(item, "album", None) or getattr(item, "title", None),
-                    artist=artist,
-                    year=getattr(item, "year", None),
-                    track_count=getattr(item, "total_tracks", None),
-                    duration=getattr(item, "duration", None),
-                    source="MediaChain",
-                    aliases=list(getattr(item, "artist_aliases", None) or [])[:8],
+                for item in infos or []:
+                    rgid = (
+                        getattr(item, "musicbrainz_release_group_id", None)
+                        or getattr(item, "media_id", None)
+                    )
+                    if not rgid:
+                        continue
+                    artists = getattr(item, "artists", None) or []
+                    artist = getattr(item, "artist", None) or (artists[0] if artists else None)
+                    candidates.append(ai_stage.Candidate(
+                        rgid=str(rgid),
+                        title=getattr(item, "album", None) or getattr(item, "title", None),
+                        artist=artist,
+                        year=getattr(item, "year", None),
+                        track_count=getattr(item, "total_tracks", None),
+                        duration=getattr(item, "duration", None),
+                        source="MediaChain",
+                        aliases=list(getattr(item, "artist_aliases", None) or [])[:8],
+                    ))
+            except Exception as error:
+                logger.debug(
+                    f"【音乐整理优化】MediaChain 搜索失败"
+                    f"（{error.__class__.__name__}）：{error}"
                 )
-                candidates.append(candidate)
-        except Exception as error:
-            logger.warning(
-                f"【音乐整理优化】MediaChain 搜索失败，改用 MusicBrainz WS"
-                f"（{error.__class__.__name__}）：{error}"
-            )
-        return candidates
+                return None
+            return candidates
+
+        for attempt in range(2):
+            result = search_once()
+            if result:
+                return result
+            if attempt == 0:
+                time.sleep(2.0)
+        return []
 
     def _mb_ws_releasegroup_candidates(
         self, album: str, artist: Optional[str] = None

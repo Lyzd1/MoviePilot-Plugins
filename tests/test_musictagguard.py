@@ -507,7 +507,8 @@ class AITest(unittest.TestCase):
         )
         detail = ai_stage.format_landing_detail(landing, "rg-1")
         self.assertIn("唯一候选，直接采用", detail)
-        self.assertIn("AI 清洗「LILAC / IU」后检索 6 个，校验后剩 1 个", detail)
+        self.assertIn("AI 清洗「LILAC / IU」后检索 6 个，可用 1 个", detail)
+        self.assertIn("候选 6 个 / 可用 1 个", detail)
         self.assertNotIn("\n", detail)
 
     def test_detail_without_cleanup_has_no_ai_cleanup_wording(self):
@@ -522,7 +523,8 @@ class AITest(unittest.TestCase):
         )
         detail = ai_stage.format_landing_detail(landing, "rg-1")
         self.assertNotIn("AI 清洗", detail)
-        self.assertIn("检索 3 个，校验后剩 1 个", detail)
+        self.assertIn("检索 3 个，可用 1 个", detail)
+        self.assertIn("候选 3 个 / 可用 1 个", detail)
 
     def test_detail_with_empty_stats_adds_nothing(self):
         landing = ai_stage.Landing(path="C", applied=True, reason="落地", confidence=1.0)
@@ -618,7 +620,51 @@ class AITest(unittest.TestCase):
         self.assertFalse(stage.ok)
         self.assertIn("查不到", stage.reason)
 
-    def test_single_track_directory_eliminates_multi_track_candidate(self):
+    def test_reject_candidate_selected_by_ai_is_accepted(self):
+        # 曲目数差 2 的候选被硬筛标 reject，但仍进 AI 池；AI 选中即采纳。
+        candidate = ai_stage.Candidate(
+            rgid="rg-1", title="Album", artist="Adele", year=2023,
+            track_count=4, duration=400.0,
+        )
+        stage = self.decide(
+            lambda prompt, timeout: self.reply(rgid="rg-1", confidence=1.0),
+            candidates=[candidate],
+        )
+        self.assertTrue(stage.ok, stage.reason)
+        self.assertNotIn("校验不通过", stage.reason)
+        self.assertEqual(stage.decision.release_group_id, "rg-1")
+
+    def test_unknown_candidate_without_duration_selected_by_ai_is_accepted(self):
+        # 缺总时长的候选是三态 unknown，不再被预校验淘汰。
+        candidate = ai_stage.Candidate(
+            rgid="rg-1", title="Album", artist="Adele", year=2023,
+            track_count=2, duration=None,
+        )
+        stage = self.decide(
+            lambda prompt, timeout: self.reply(rgid="rg-1", confidence=1.0),
+            candidates=[candidate],
+        )
+        self.assertTrue(stage.ok, stage.reason)
+        self.assertNotIn("校验不通过", stage.reason)
+        # 缺字段的 unknown 仍算可用候选，但不会触发「唯一候选直采」
+        self.assertEqual(stage.candidate_valid, 1)
+
+    def test_ai_prompt_includes_screening_status(self):
+        candidate = ai_stage.Candidate(
+            rgid="rg-1", title="Album", artist="Adele", year=2023,
+            track_count=4, duration=400.0,
+        )
+        prompts = []
+        self.decide(
+            lambda prompt, timeout: prompts.append(prompt) or self.reply(rgid="rg-1"),
+            candidates=[candidate],
+        )
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("screen_status", prompts[0])
+        self.assertIn("reject", prompts[0])
+
+    def test_single_track_reject_candidate_can_still_be_ai_selected(self):
+        # 硬筛只做提示：单曲目录里曲目数不符的候选仍进 AI 池，AI 选中即采纳。
         facts = {
             "album": "Radio (Dum-Dum)", "album_artist": "우기", "artists": ["우기"],
             "track_count": 1, "duration": 200.0,
@@ -634,11 +680,11 @@ class AITest(unittest.TestCase):
             candidates=[candidate],
             alias_provider=lambda artist: ["우기"],
         )
-        self.assertFalse(stage.ok)
-        self.assertIn("预校验", stage.reason)
+        self.assertTrue(stage.ok, stage.reason)
+        self.assertNotIn("校验不通过", stage.reason)
         self.assertTrue(stage.eliminated)
 
-    def test_duration_mismatch_eliminates_candidate(self):
+    def test_duration_mismatch_candidate_can_still_be_ai_selected(self):
         facts = self.facts()
         facts["duration"] = 400.0
         candidate = ai_stage.Candidate(
@@ -650,7 +696,8 @@ class AITest(unittest.TestCase):
             directory_facts=facts,
             candidates=[candidate],
         )
-        self.assertFalse(stage.ok)
+        self.assertTrue(stage.ok, stage.reason)
+        self.assertNotIn("校验不通过", stage.reason)
         self.assertIn("时长", "；".join(stage.eliminated))
 
     def test_alias_affiliation_accepts_yuqi(self):
@@ -768,6 +815,73 @@ class AITest(unittest.TestCase):
         self.assertFalse(stage.ok)
         # 失败时调用方不会调用 build_landing/apply_updates
         self.assertEqual((meta.artist, meta.album_artist), before)
+
+
+class ScreenCandidateTest(unittest.TestCase):
+    """三态筛选：缺字段 → unknown；硬不符 → reject；全齐 → ok。"""
+
+    def facts(self, **overrides):
+        data = {
+            "album": "Album", "album_artist": "Adele", "artists": ["Adele"],
+            "track_count": 13, "duration": 2908.5,
+        }
+        data.update(overrides)
+        return data
+
+    def test_missing_track_count_is_unknown(self):
+        candidate = ai_stage.Candidate(
+            rgid="rg-1", title="Album", artist="Adele", duration=2908.5,
+        )
+        status, reasons = ai_stage.screen_candidate(
+            candidate=candidate, directory_facts=self.facts()
+        )
+        self.assertEqual(status, "unknown")
+        self.assertTrue(reasons)
+        self.assertIn("曲目数", "；".join(reasons))
+
+    def test_missing_duration_is_unknown(self):
+        candidate = ai_stage.Candidate(
+            rgid="rg-1", title="Album", artist="Adele", track_count=13,
+        )
+        status, reasons = ai_stage.screen_candidate(
+            candidate=candidate, directory_facts=self.facts()
+        )
+        self.assertEqual(status, "unknown")
+        self.assertIn("时长", "；".join(reasons))
+
+    def test_track_count_diff_two_is_reject(self):
+        candidate = ai_stage.Candidate(
+            rgid="rg-1", title="Album", artist="Adele",
+            track_count=15, duration=2908.5,
+        )
+        status, reasons = ai_stage.screen_candidate(
+            candidate=candidate, directory_facts=self.facts()
+        )
+        self.assertEqual(status, "reject")
+        self.assertIn("曲目数差", "；".join(reasons))
+
+    def test_complete_match_is_ok(self):
+        candidate = ai_stage.Candidate(
+            rgid="rg-1", title="Album", artist="Adele",
+            track_count=13, duration=2908.5,
+        )
+        status, reasons = ai_stage.screen_candidate(
+            candidate=candidate, directory_facts=self.facts()
+        )
+        self.assertEqual(status, "ok")
+        self.assertEqual(reasons, [])
+
+    def test_ignore_duration_skips_duration_screen(self):
+        candidate = ai_stage.Candidate(
+            rgid="rg-1", title="Album", artist="Adele",
+            track_count=13, duration=100.0,
+        )
+        status, _reasons = ai_stage.screen_candidate(
+            candidate=candidate,
+            directory_facts=self.facts(),
+            track_match="ignore_duration",
+        )
+        self.assertEqual(status, "ok")
 
 
 class AdoptKindTest(unittest.TestCase):
@@ -1624,6 +1738,66 @@ class CollectCandidatesCleanupTest(unittest.TestCase):
         ask.assert_not_called()
         self.assertIsNone(hint)
         self.assertEqual(len(candidates), 8)
+
+
+class DetailCacheTest(unittest.TestCase):
+    """详情补全缓存：命中后不再 fetch；缓存 key 并入规则版本。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.plugin = load_plugin_module()
+
+    def setUp(self):
+        self.plugin._DETAIL_CACHE.clear()
+        self.addCleanup(self.plugin._DETAIL_CACHE.clear)
+
+    def make_gate(self):
+        return SimpleNamespace(track_count=13, files=[], album="Album")
+
+    def test_cache_hit_does_not_fetch_again(self):
+        guard = self.plugin.MusicTagGuard()
+        calls = []
+        detail = ai_stage.AlbumDetail(
+            rgid="rg-cache", track_count=13, duration=2908.5,
+        )
+
+        def fetch(rgid):
+            calls.append(rgid)
+            return detail
+
+        guard._fetch_album = fetch
+        first = ai_stage.Candidate(rgid="rg-cache", title="Album", artist="Adele")
+        with mock.patch.object(self.plugin.time, "sleep", lambda seconds: None):
+            guard._fill_details([first], self.make_gate(), "Album")
+        self.assertEqual(calls, ["rg-cache"])
+        self.assertEqual(first.track_count, 13)
+        self.assertEqual(first.duration, 2908.5)
+
+        second = ai_stage.Candidate(rgid="rg-cache", title="Album", artist="Adele")
+        with mock.patch.object(self.plugin.time, "sleep", lambda seconds: None):
+            guard._fill_details([second], self.make_gate(), "Album")
+        # 缓存命中：不再调用 fetch，字段直接从缓存补齐
+        self.assertEqual(calls, ["rg-cache"])
+        self.assertEqual(second.track_count, 13)
+        self.assertEqual(second.duration, 2908.5)
+
+    def test_expired_cache_returns_none_and_is_dropped(self):
+        self.plugin._DETAIL_CACHE["rg-old"] = (
+            self.plugin.time.time() - self.plugin._DETAIL_CACHE_TTL - 1, 1, 1.0,
+        )
+        self.assertIsNone(self.plugin._detail_cache_get("rg-old"))
+        self.assertNotIn("rg-old", self.plugin._DETAIL_CACHE)
+
+    def test_cache_key_contains_rule_version(self):
+        guard = self.plugin.MusicTagGuard()
+        with mock.patch.object(self.plugin, "gate_cache_key", return_value="dir-key"):
+            key = guard._cache_key(Path("/music/x"))
+        self.assertIn("rules=", key)
+        self.assertIn(self.plugin._RULE_VERSION, key)
+        with mock.patch.object(self.plugin, "_RULE_VERSION", "next-rules"), \
+                mock.patch.object(self.plugin, "gate_cache_key", return_value="dir-key"):
+            changed = guard._cache_key(Path("/music/x"))
+        self.assertNotEqual(key, changed)
 
 
 class RecordCountTest(unittest.TestCase):

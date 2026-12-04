@@ -163,6 +163,8 @@ class AIStageResult:
     hint_artist: str = ""
     #: 本次判定是否调用过 AI 清洗查询词（只要清洗过，最终采用一律记为「AI采集」）
     hinted: bool = False
+    #: 检索结果摘要（标题—艺人；最多 5 条），用于判定记录展示
+    candidate_titles: str = ""
 
 
 @dataclass
@@ -187,6 +189,8 @@ class Landing:
     hint_artist: str = ""
     #: 是否调用过 AI 清洗查询词（用于区分「直采」与「AI采集」）
     hinted: bool = False
+    #: 检索结果摘要（标题—艺人；最多 5 条），仅用于判定记录展示
+    candidate_titles: str = ""
 
 
 # --------------------------------------------------------------------------- #
@@ -238,36 +242,61 @@ def parse_llm_decision(text: Any) -> Optional[AIDecision]:
     )
 
 
+def _candidate_titles(
+    candidates: Sequence[Candidate], limit: int = 5, max_length: int = 160
+) -> str:
+    """检索结果摘要：``标题—艺人`` 用「；」连接，最多 ``limit`` 条，超长截断。"""
+    parts = [f"{item.title or '-'}—{item.artist or '-'}" for item in candidates[:limit]]
+    text = "；".join(parts)
+    if len(text) > max_length:
+        text = text[: max_length - 1] + "…"
+    return text
+
+
 def build_prompt(
     *,
     directory: str,
     candidates: Sequence[Candidate],
     directory_facts: Dict[str, Any],
+    screening: Optional[Dict[str, Tuple[str, List[str]]]] = None,
 ) -> str:
-    """构造只允许从候选里选择身份的 JSON 输出 Prompt。"""
-    candidate_rows = [
-        {
+    """构造只允许从候选里选择身份的 JSON 输出 Prompt。
+
+    ``screening`` 是 rgid → (状态, 原因) 的映射；只作为提示随候选带出，
+    供 AI 参考，不构成否决依据。
+    """
+    screening = screening or {}
+
+    def row(item: Candidate) -> Dict[str, Any]:
+        status, reasons = screening.get(item.rgid, ("ok", []))
+        return {
             "release_group_id": item.rgid,
             "album": item.title,
             "artist": item.artist,
             "year": item.year,
             "track_count": item.track_count,
             "aliases": list(item.aliases or [])[:5],
+            "screen_status": status,
+            "screen_reasons": list(reasons)[:3],
         }
-        for item in candidates
-    ]
+
+    candidate_rows = [row(item) for item in candidates]
     return (
         "你是音乐元数据库校对助手。下面给出一个待整理目录的本地标签事实，"
-        "以及从 MusicBrainz 检索到的候选专辑。请判断候选中有没有与该目录完全对应的发行组。\n\n"
+        "以及从 MusicBrainz 检索到的候选专辑。请判断候选中有没有与该目录对应的发行组。\n\n"
         f"目录：{directory}\n"
         f"目录事实：{json.dumps(directory_facts, ensure_ascii=False)}\n"
         f"候选（只能从中选择）：{json.dumps(candidate_rows, ensure_ascii=False)}\n\n"
+        "候选附带 screen_status（ok/unknown/reject）与 screen_reasons 是本地预校验提示："
+        "unknown 表示候选缺少曲目数/总时长等字段，reject 表示曲目数/时长/艺人与目录明显不符。"
+        "它们只是提示，不构成否决；请以目录事实与候选内容为准自行判断。\n\n"
         "硬性要求：\n"
         "1. 只能输出一个 JSON 对象，不要输出解释、Markdown 或代码块标记。\n"
         "2. release_group_id 只能取候选里的值，不得编造；无法确定时 decision 必须为 none。\n"
         "3. 不要给出候选里没有的专辑或艺人。\n"
         "4. confidence 为 0 到 1 的小数，表示你对所选身份的确信程度。\n"
-        "5. 候选附带的 aliases 是艺人别名证据；选中时必须在 reason 中说明命中的别名"
+        "5. 本地字段缺失或略有出入（如缺一两首、总时长对不上）属正常，不应据此排除候选。\n"
+        "6. 候选附带的 aliases 是艺人别名证据；选中时必须在 reason 中说明命中的别名"
         "（例如「韩文标签艺人 우기 命中候选别名 YUQI」）。\n\n"
         '输出格式：{"decision":"apply|none","release_group_id":"","artist":"",'
         '"album_artist":"","album":"","year":0,"confidence":0.0,"reason":""}'
@@ -515,24 +544,26 @@ def score_candidate(
     return round(min(score, 100.0), 1)
 
 
-def validate_candidate(
+def screen_candidate(
     *,
     candidate: Candidate,
     directory_facts: Dict[str, Any],
     album: Optional[AlbumDetail] = None,
     alias_provider: Optional[Callable[[str], Sequence[str]]] = None,
     track_match: str = "strict",
-) -> tuple[bool, List[str]]:
-    """
-    候选校验（任一不满足即淘汰）：
-    - 专辑类型/曲目数：单曲目录要求 1 首；专辑要求曲目数差 ≤1；
-    - 总时长：单曲差 ≤3s；专辑差 ≤10%（宿主配置为忽略时长时不校验）；
-    - 艺人归属：候选别名集合与标签艺人整名相等有交集。
+) -> Tuple[str, List[str]]:
+    """候选三态筛选：``("ok"|"reject"|"unknown", reasons)``。
 
-    ``track_match`` 对应宿主 ``MUSIC_TRACK_MATCH``：``ignore_duration`` 表示
-    不再用总时长淘汰候选（曲目数/艺人仍校验）。
+    - 硬不符 → reject：曲目数差 >1；单曲目录候选数 !=1；总时长差超限
+      （单曲 >3s，专辑 >10%，``track_match`` 为忽略时长时跳过）；艺人归属不匹配；
+    - 缺字段 → unknown（前提是没有硬不符）：候选缺曲目数、缺总时长、
+      目录缺曲目数；
+    - 其余 → ok。
+
+    缺字段不等于不合格：unknown 的候选仍会进入 AI 判断池。
     """
-    reasons: List[str] = []
+    hard: List[str] = []
+    missing: List[str] = []
     dir_count = directory_facts.get("track_count")
     try:
         dir_count_int = int(dir_count) if dir_count is not None else None
@@ -542,19 +573,18 @@ def validate_candidate(
     cand_count = album.track_count if album is not None and album.track_count else candidate.track_count
 
     if not isinstance(dir_count_int, int):
-        reasons.append("目录缺少曲目数，无法校验")
+        missing.append("目录缺少曲目数，无法校验")
     elif is_single:
         if cand_count != 1:
-            reasons.append(f"单曲目录要求候选恰为 1 首（候选 {cand_count}）")
-    else:
-        if not isinstance(cand_count, int):
-            reasons.append("候选缺少曲目数")
-        elif abs(cand_count - dir_count_int) > 1:
-            reasons.append(f"曲目数差 {abs(cand_count - dir_count_int)} > 1")
+            hard.append(f"单曲目录要求候选恰为 1 首（候选 {cand_count}）")
+    elif not isinstance(cand_count, int):
+        missing.append("候选缺少曲目数")
+    elif abs(cand_count - dir_count_int) > 1:
+        hard.append(f"曲目数差 {abs(cand_count - dir_count_int)} > 1")
 
     dir_duration = float(directory_facts.get("duration") or 0.0)
     cand_duration = (_album_duration(album) if album is not None else None) or candidate.duration
-    # 宿主配置为「忽略时长」时不再按时长淘汰（fallback_ignore_duration 同样视为可接受）
+    # 宿主配置为「忽略时长」时不再按时长筛选（fallback_ignore_duration 同样视为可接受）
     skip_duration = str(track_match or "").strip().lower() in {
         "ignore_duration",
         "fallback_ignore_duration",
@@ -562,14 +592,14 @@ def validate_candidate(
     if skip_duration:
         pass
     elif not dir_duration or not cand_duration:
-        reasons.append("缺少总时长，无法校验")
+        missing.append("缺少总时长，无法校验")
     else:
         diff = abs(float(cand_duration) - dir_duration)
         if is_single:
             if diff > 3.0:
-                reasons.append(f"单曲时长差 {diff:.1f}s > 3s")
+                hard.append(f"单曲时长差 {diff:.1f}s > 3s")
         elif diff > 0.10 * max(float(cand_duration), dir_duration):
-            reasons.append(f"总时长差 {diff:.1f}s > 10%")
+            hard.append(f"总时长差 {diff:.1f}s > 10%")
 
     if not artist_affiliated(
         candidate=candidate,
@@ -577,8 +607,32 @@ def validate_candidate(
         directory_facts=directory_facts,
         alias_provider=alias_provider,
     ):
-        reasons.append("艺人归属不匹配（别名集合与标签艺人无整名交集）")
-    return not reasons, reasons
+        hard.append("艺人归属不匹配（别名集合与标签艺人无整名交集）")
+
+    if hard:
+        return "reject", hard + missing
+    if missing:
+        return "unknown", missing
+    return "ok", []
+
+
+def validate_candidate(
+    *,
+    candidate: Candidate,
+    directory_facts: Dict[str, Any],
+    album: Optional[AlbumDetail] = None,
+    alias_provider: Optional[Callable[[str], Sequence[str]]] = None,
+    track_match: str = "strict",
+) -> tuple[bool, List[str]]:
+    """旧接口：仅 ``ok`` 视为通过（unknown/reject 均返回 False）。"""
+    status, reasons = screen_candidate(
+        candidate=candidate,
+        directory_facts=directory_facts,
+        album=album,
+        alias_provider=alias_provider,
+        track_match=track_match,
+    )
+    return status == "ok", reasons
 
 
 def decide_ai(
@@ -607,36 +661,45 @@ def decide_ai(
     不参与判定。
     """
     candidates = list(candidates or [])
+    total = len(candidates)
+    candidate_titles = _candidate_titles(candidates)
     if not candidates:
         return AIStageResult(
             False,
-            "没有通过预校验的 MusicBrainz 候选",
+            "没有可用的 MusicBrainz 候选",
             hint_album=hint_album,
             hint_artist=hint_artist,
             hinted=hinted,
+            candidate_titles=candidate_titles,
         )
 
-    # 先用候选自带的曲目数/时长/艺人做预校验，淘汰明显不符的候选并记录原因
-    valid: List[Candidate] = []
+    # 三态筛选（ok/unknown/reject）：硬不符只做分组提示，全部候选仍进入 AI 池。
+    groups: Dict[str, List[Candidate]] = {"ok": [], "unknown": [], "reject": []}
+    screening: Dict[str, Tuple[str, List[str]]] = {}
     eliminated: List[str] = []
     for item in candidates:
-        ok, reasons = validate_candidate(
+        status, reasons = screen_candidate(
             candidate=item,
             directory_facts=directory_facts,
             album=None,
             alias_provider=alias_provider,
             track_match=track_match,
         )
-        if ok:
-            valid.append(item)
-        else:
-            eliminated.append(f"{item.rgid}（{item.title or '-'}）：{'；'.join(reasons)}")
-    total = len(candidates)
-    valid_count = len(valid)
+        groups[status].append(item)
+        screening[item.rgid] = (status, reasons)
+        if status != "ok":
+            eliminated.append(
+                f"{item.rgid}（{item.title or '-'}）：{status}：{'；'.join(reasons)}"
+            )
+    valid = groups["ok"]
+    unknown = groups["unknown"]
+    # 可用候选 = ok + unknown：缺字段不等于不合格，仍会进入 AI 判断池。
+    valid_count = len(valid) + len(unknown)
 
     def _result(ok: bool, reason: str, **kwargs: Any) -> AIStageResult:
         """统一补上候选统计与清洗信息，避免每个返回点重复传参。"""
         kwargs.setdefault("eliminated", eliminated)
+        kwargs.setdefault("candidate_titles", candidate_titles)
         return AIStageResult(
             ok,
             reason,
@@ -648,11 +711,8 @@ def decide_ai(
             **kwargs,
         )
 
-    if not valid:
-        return _result(False, "没有通过预校验的 MusicBrainz 候选")
-
     def _accept(item: Candidate, reason: str) -> AIStageResult:
-        """直接采用某候选（仍用专辑详情复核一次，失败则放弃）。"""
+        """直接采用某候选（不再用专辑详情复核否决）。"""
         detail = _safe_fetch(fetch_album, item.rgid)
         decision = AIDecision(
             decision="apply",
@@ -673,21 +733,6 @@ def decide_ai(
                 decision=decision,
                 candidate=item,
             )
-        ok, reasons = validate_candidate(
-            candidate=item,
-            directory_facts=directory_facts,
-            album=detail,
-            alias_provider=alias_provider,
-            track_match=track_match,
-        )
-        if not ok:
-            return _result(
-                False,
-                f"{reason}，但详情复核不通过：" + "；".join(reasons),
-                decision=decision,
-                album=detail,
-                candidate=item,
-            )
         return _result(
             True,
             reason,
@@ -696,33 +741,38 @@ def decide_ai(
             candidate=item,
         )
 
-    # 唯一候选且校验通过：直接采用，不再调用 LLM（省 token，也不会被超时拖死）
-    if len(valid) == 1:
+    # 唯一候选且没有 unknown：直接采用，不再调用 LLM（省 token，也不会被超时拖死）。
+    # 存在 unknown 时说明检索结果仍有不确定项，交给 AI 判断。
+    if len(valid) == 1 and not unknown:
         return _accept(valid[0], "唯一候选，直接采用")
 
-    # 多候选：按分数排序，最高分明显领先时直接采用，只在分数接近（真歧义）时交 AI。
-    # 统一用本地同口径打分，避免宿主 score 与本地公式两套尺度混比。
-    ranked: List[tuple[float, Candidate]] = []
-    for item in valid:
-        score = score_candidate(
-            candidate=item,
-            directory_facts=directory_facts,
-            alias_provider=alias_provider,
-        )
-        ranked.append((float(score), item))
-    ranked.sort(key=lambda pair: -pair[0])
-    top_score, top_item = ranked[0]
-    second_score = ranked[1][0]
-    if top_score >= 75.0 and (top_score - second_score) >= 20.0:
-        return _accept(
-            top_item,
-            f"分数领先直接采用（{top_score:g} vs {second_score:g}）",
-        )
+    # ok 组多候选且没有 unknown：最高分明显领先时直接采用，
+    # 只在分数接近（真歧义）时交 AI。unknown/reject 不参与直采。
+    if not unknown and len(valid) >= 2:
+        ranked: List[tuple[float, Candidate]] = []
+        for item in valid:
+            score = score_candidate(
+                candidate=item,
+                directory_facts=directory_facts,
+                alias_provider=alias_provider,
+            )
+            ranked.append((float(score), item))
+        ranked.sort(key=lambda pair: -pair[0])
+        top_score, top_item = ranked[0]
+        second_score = ranked[1][0]
+        if top_score >= 75.0 and (top_score - second_score) >= 20.0:
+            return _accept(
+                top_item,
+                f"分数领先直接采用（{top_score:g} vs {second_score:g}）",
+            )
 
+    # AI 候选池：ok/unknown/reject 三组全部进入（ok 优先），最多 8 条。
+    pool = (valid + unknown + groups["reject"])[:8]
     prompt = build_prompt(
         directory=directory,
-        candidates=valid,
+        candidates=pool,
         directory_facts=directory_facts,
+        screening=screening,
     )
     try:
         reply = ask_llm(prompt, timeout)
@@ -753,7 +803,10 @@ def decide_ai(
     rgid = decision.release_group_id.strip()
     if not rgid:
         return _result(False, "AI 未给出 release_group_id", decision=decision)
-    candidate = next((item for item in valid if item.rgid == rgid), None)
+    # 只保留「AI 给出的 ID 必须真实存在」这一项护栏：
+    # 能在候选池解析到，或 fetch_album / verify_rgid 任一处确认存在即可。
+    # 曲目数/时长/艺人不再复核否决——AI 判断为是就采纳。
+    candidate = next((item for item in candidates if item.rgid == rgid), None)
     album = _safe_fetch(fetch_album, rgid)
     verified = album is not None
     if not verified and verify_rgid is not None:
@@ -764,7 +817,7 @@ def decide_ai(
     if candidate is None and not verified:
         return _result(
             False,
-            f"release_group_id 不在候选内或未通过预校验且 MusicBrainz 查不到：{rgid}",
+            f"release_group_id 不在候选内且 MusicBrainz 查不到：{rgid}",
             decision=decision,
         )
 
@@ -779,23 +832,6 @@ def decide_ai(
             source="musicbrainz",
         )
 
-    # 有专辑详情时用详情复核一次（曲目数/时长/艺人）
-    if album is not None:
-        ok, reasons = validate_candidate(
-            candidate=candidate,
-            directory_facts=directory_facts,
-            album=album,
-            alias_provider=alias_provider,
-            track_match=track_match,
-        )
-        if not ok:
-            return _result(
-                False,
-                "校验不通过：" + "；".join(reasons),
-                decision=decision,
-                album=album,
-                candidate=candidate,
-            )
     return _result(
         True,
         "AI 校验通过" if album is not None else "AI 校验通过（无专辑详情，走 A 落地）",
@@ -860,12 +896,13 @@ def format_candidate_trace(
     hint_artist: str = "",
     candidate_total: int = 0,
     candidate_valid: int = 0,
+    candidate_titles: str = "",
 ) -> str:
     """判定记录用的候选过程文案（含前导「；」，无需展示时返回空串）。
 
-    - 有 AI 清洗：写明清洗后的查询词与检索/校验结果；
-    - 无清洗但有淘汰：只写检索数与校验后剩余数；
-    - 无候选或未发生淘汰：不追加任何文案。
+    - 有 AI 清洗：写明清洗后的查询词与检索/可用结果；
+    - 无清洗但有淘汰：只写检索数与可用数；
+    - 始终补充「候选 X 个 / 可用 Y 个」与检索结果摘要（有候选时）。
     """
     total = max(int(candidate_total or 0), 0)
     valid = max(int(candidate_valid or 0), 0)
@@ -873,14 +910,19 @@ def format_candidate_trace(
     artist = (hint_artist or "").strip()
     if total <= 0:
         return ""
+    parts: List[str] = []
     if album:
-        return (
-            f"；AI 清洗「{album} / {artist or '-'}」后检索 {total} 个，"
-            f"校验后剩 {valid} 个"
+        parts.append(
+            f"AI 清洗「{album} / {artist or '-'}」后检索 {total} 个，"
+            f"可用 {valid} 个"
         )
-    if total > valid:
-        return f"；检索 {total} 个，校验后剩 {valid} 个"
-    return ""
+    elif total > valid:
+        parts.append(f"检索 {total} 个，可用 {valid} 个")
+    parts.append(f"候选 {total} 个 / 可用 {valid} 个")
+    titles = (candidate_titles or "").strip()
+    if titles:
+        parts.append(f"候选：{titles}")
+    return "；" + "；".join(parts)
 
 
 def format_landing_detail(landing: "Landing", target: str) -> str:
@@ -892,6 +934,7 @@ def format_landing_detail(landing: "Landing", target: str) -> str:
         hint_artist=landing.hint_artist,
         candidate_total=landing.candidate_total,
         candidate_valid=landing.candidate_valid,
+        candidate_titles=landing.candidate_titles,
     )
     return (
         f"{landing.path} 路径；置信度 {landing.confidence:.2f}；目标 {target}"
