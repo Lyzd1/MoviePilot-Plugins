@@ -16,6 +16,7 @@ import inspect
 import json
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -55,6 +56,9 @@ _QUERY_CACHE_TTL = 60
 _ALBUM_CACHE_SIZE = 64
 _ALBUM_CACHE_TTL = 60 * 60
 _ALBUM_BUDGET_SECONDS = 20.0
+# L2 专辑门控：单曲层最高分达到该阈值才算「高置信」，可以跳过专辑对齐。
+# 60/75 分的「时长兜底」不算高置信，不得挡住专辑层。
+_HIGH_CONFIDENCE_SCORE = 80
 
 _VALID_SOURCES = tuple(DEFAULT_SOURCES)
 _SOURCE_LABELS = {
@@ -104,7 +108,7 @@ class MusicLyricsMulti(_PluginBase):
         "别名库数据来自 MP 原生 musicartistalias 表，插件只读匹配、仅页面手工写入"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.5.1"
+    plugin_version = "1.5.2"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musiclyricsmulti_"
@@ -351,12 +355,15 @@ class MusicLyricsMulti(_PluginBase):
         results, diagnostics, translations, reasons = self._run_providers(strict_query)
         artist_miss = diagnostics.artist_miss
 
-        # L2 专辑：严格单曲没命中，或命中的不是双语时，尝试按专辑曲目表对齐。
+        # L2 专辑：单曲层没有高置信结果时才尝试按专辑曲目表对齐。低分的时长
+        # 兜底（尤其候选无专辑的误配）不能挡住专辑层。
+        # 单曲层完全为空时，把 L1 淘汰的强候选取作「候选派生专辑」种子：
+        # 宿主没给 total_tracks 时，仍可用候选自带的站点专辑名反查曲目表。
         album_result: Optional[MusicLyrics] = None
-        if query.album and (
-            not results or not self._has_bilingual(results, translations)
-        ):
-            album_result = self._album_fallback(query)
+        if query.album and not self._has_high_confidence(results):
+            album_result = self._album_fallback(
+                query, diagnostics.album_seeds if not results else None
+            )
 
         # L3 别名：严格单曲与专辑都没有结果时，才放开标题别名与艺人别名。
         alias_used = False
@@ -376,6 +383,16 @@ class MusicLyricsMulti(_PluginBase):
                 artist_miss = False
 
         if album_result is not None:
+            # 专辑对齐成功即视为更可信的证据：丢弃单曲层靠时长兜底接受的
+            # 低分候选，避免它继续留在返回列表里被宿主 _select_best 选中。
+            results = [
+                item
+                for item in results
+                if reasons.get(
+                    (item.provider, str(item.provider_id or "")), ""
+                )
+                != DURATION_FALLBACK_REASON
+            ]
             results = [*results, album_result]
         results.sort(key=music_lyrics_rank_key, reverse=True)
         results = results[: self._max_candidates]
@@ -617,16 +634,12 @@ class MusicLyricsMulti(_PluginBase):
         return results, diagnostics, translations, reasons
 
     @staticmethod
-    def _has_bilingual(
-        results: List[MusicLyrics],
-        translations: Dict[Tuple[str, str], bool],
-    ) -> bool:
-        """结果里是否已有双语候选（有则不必再走专辑层找更好的版本）。"""
-        for item in results:
-            key = (item.provider, str(item.provider_id or ""))
-            if translations.get(key) or is_bilingual_lyrics(item.synced_lyrics):
-                return True
-        return False
+    def _has_high_confidence(results: List[MusicLyrics]) -> bool:
+        """候选里是否有达到高置信阈值的命中（≥80 分，如标题命中/专辑对齐）。"""
+        return any(
+            int(getattr(item, "match_score", 0) or 0) >= _HIGH_CONFIDENCE_SCORE
+            for item in results
+        )
 
     @staticmethod
     def _format_diagnostics(diagnostics: MatchDiagnostics) -> str:
@@ -664,38 +677,73 @@ class MusicLyricsMulti(_PluginBase):
             tuple(query.album_aliases),
         )
 
-    def _album_fallback(self, query: LyricsQuery) -> Optional[MusicLyrics]:
+    def _album_fallback(
+        self,
+        query: LyricsQuery,
+        seeds: Optional[Dict[str, List[Any]]] = None,
+    ) -> Optional[MusicLyrics]:
         """
         专辑兜底：站点专辑曲目表按「碟号+曲序 → 时长」对齐后直接取词。
 
         只在单曲/别名两层都未命中时调用；整张曲目表按专辑缓存 1 小时，
         同专辑后续曲目不再重复搜索。任何异常都只记日志，不阻断刮削。
+
+        宿主未给 ``total_tracks``、且单曲层淘汰了「标题对不上但主艺人全中 +
+        时长几乎相同 + 自带专辑名」的强候选时，改用该候选的**站点专辑名**
+        反查曲目表（只派生一层，不递归），并要求对齐到的曲目 ``provider_id``
+        与种子一致。这样既不放松专辑名准入，又能绕开 total_tracks 缺失。
+
+        :param seeds: ``{provider_name: [Candidate, ...]}``，来自 L1 诊断
         """
         if not query.album:
             return None
+        seeds = seeds or {}
         deadline = time.monotonic() + _ALBUM_BUDGET_SECONDS
-        cache_key = self._album_cache_key(query)
         for provider in self._providers:
             try:
+                provider_seeds = seeds.get(provider.name) or []
+                seed = provider_seeds[0] if provider_seeds else None
+                album_query = query
+                expected_id = ""
+                derived = False
+                # 只有 total_tracks 未知时才需要派生；已知时曲目数本身就足以准入，
+                # 继续走原来的专辑名检索，避免额外改变行为。
+                if seed is not None and query.total_tracks is None and str(seed.album or "").strip():
+                    album_query = replace(
+                        query, album=str(seed.album), album_aliases=()
+                    )
+                    expected_id = str(seed.provider_id or "")
+                    derived = True
+                cache_key = self._album_cache_key(album_query)
                 ref = self._album_cache.get((provider.name, cache_key))
                 if ref is None:
-                    ref = provider.resolve_album(query, deadline)
+                    ref = provider.resolve_album(album_query, deadline)
                     self._album_cache.set((provider.name, cache_key), ref or False)
                     if ref is not None:
                         logger.info(
-                            f"【多源歌词】专辑解析：{query.album} → {provider.name}"
+                            f"【多源歌词】专辑解析"
+                            f"{'（候选派生）' if derived else ''}："
+                            f"{album_query.album} → {provider.name}"
                             f"《{ref.title}》（{ref.track_count} 首）"
                         )
                 if not ref:
                     continue
-                aligned = align_album_track(query, ref.tracks)
+                aligned = align_album_track(album_query, ref.tracks)
                 if aligned is None:
                     logger.debug(
                         f"【多源歌词】{provider.name} 专辑 {ref.title} 无法对齐："
-                        f"曲序={query.track_number} 时长={query.duration} 曲目={ref.track_count}"
+                        f"曲序={album_query.track_number} 时长={album_query.duration} "
+                        f"曲目={ref.track_count}"
                     )
                     continue
                 track, evidence = aligned
+                # 派生专辑必须命中同一个曲目：专辑里同名/同时长的其它曲目一律拒绝。
+                if expected_id and str(track.provider_id) != expected_id:
+                    logger.debug(
+                        f"【多源歌词】{provider.name} 派生专辑曲目不一致："
+                        f"对齐到 {track.provider_id}，种子 {expected_id}，放弃"
+                    )
+                    continue
                 result = provider.fetch_album_track(track, deadline)
                 if not result:
                     continue
@@ -703,8 +751,9 @@ class MusicLyricsMulti(_PluginBase):
                 if lyrics is None:
                     continue
                 logger.info(
-                    f"【多源歌词】专辑补齐：{query.title} → {provider.name}"
-                    f"《{ref.title}》{track.title}｜{evidence}"
+                    f"【多源歌词】专辑补齐"
+                    f"{'（候选派生）' if derived else ''}：{query.title} → "
+                    f"{provider.name}《{ref.title}》{track.title}｜{evidence}"
                 )
                 return lyrics
             except DeadlineExceeded:

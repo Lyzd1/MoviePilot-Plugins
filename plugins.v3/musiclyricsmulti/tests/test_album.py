@@ -36,7 +36,12 @@ from musiclyricsmulti.album import (  # noqa: E402
     align_album_track,
     album_candidate_score,
 )
-from musiclyricsmulti.match import ALBUM_ALIGN_REASON, score_candidate  # noqa: E402
+from musiclyricsmulti.match import (  # noqa: E402
+    ALBUM_ALIGN_REASON,
+    MatchDiagnostics,
+    rank_candidates,
+    score_candidate,
+)
 from musiclyricsmulti.models import Candidate, LyricsQuery  # noqa: E402
 
 
@@ -129,6 +134,77 @@ class AliasLayerTest(unittest.TestCase):
             score_candidate(query, exact).score,
             score_candidate(query, alias).score,
         )
+
+
+class AlbumSeedTest(unittest.TestCase):
+    """候选派生专辑：只把「标题未命中但证据充分」的强候选当作种子。"""
+
+    def _query(self) -> LyricsQuery:
+        return LyricsQuery(
+            title="seesaw",
+            artists=("Crush", "IU"),
+            album="seesaw",
+            duration=181,
+            total_tracks=None,
+        )
+
+    def _correct(self) -> Candidate:
+        return Candidate(
+            title="삐그덕 (Feat. 아이유)",
+            artists=("Crush", "IU"),
+            album="삐그덕 (Feat. 아이유)",
+            duration=181,
+            provider_id="3452464624",
+        )
+
+    def _henry(self) -> Candidate:
+        return Candidate(
+            title="How Deep Is Your Love & Love Never Feel So Good (Busking Ver.)",
+            artists=("HENRY刘宪华", "Crush"),
+            album="",
+            duration=181,
+            provider_id="1465345969",
+        )
+
+    def test_cross_language_candidate_becomes_seed(self) -> None:
+        with MatchDiagnostics() as diagnostics:
+            diagnostics.set_provider("netease")
+            rank_candidates(self._query(), [self._correct()])
+        seed = diagnostics.album_seed("netease")
+        self.assertIsNotNone(seed)
+        self.assertEqual(seed.provider_id, "3452464624")
+
+    def test_candidate_without_album_is_not_seed(self) -> None:
+        with MatchDiagnostics() as diagnostics:
+            diagnostics.set_provider("netease")
+            rank_candidates(self._query(), [self._henry()])
+        self.assertIsNone(diagnostics.album_seed("netease"))
+
+    def test_candidate_missing_a_primary_artist_is_not_seed(self) -> None:
+        candidate = Candidate(
+            title="삐그덕 (Feat. 아이유)",
+            artists=("Crush",),
+            album="삐그덕 (Feat. 아이유)",
+            duration=181,
+            provider_id="x",
+        )
+        with MatchDiagnostics() as diagnostics:
+            diagnostics.set_provider("netease")
+            rank_candidates(self._query(), [candidate])
+        self.assertIsNone(diagnostics.album_seed("netease"))
+
+    def test_version_marker_is_not_seed(self) -> None:
+        candidate = Candidate(
+            title="Seesaw (Live)",
+            artists=("Crush", "IU"),
+            album="Live Album",
+            duration=181,
+            provider_id="x",
+        )
+        with MatchDiagnostics() as diagnostics:
+            diagnostics.set_provider("netease")
+            rank_candidates(self._query(), [candidate])
+        self.assertIsNone(diagnostics.album_seed("netease"))
 
 
 class AlbumLayerTest(unittest.TestCase):

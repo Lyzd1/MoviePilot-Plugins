@@ -40,12 +40,15 @@ _TITLE_CONTAINS = 25
 # 时按别名命中处理，分数低于真实标题命中，避免压过正常结果。
 _TITLE_ALIAS = 20
 _ALIAS_DURATION = 2
-# 时长兜底：标题、艺人、专辑任一环节对不上时的最后保障。分数必须低于
+# 时长兜底：标题对不上、但主艺人命中且专辑一致时的最后保障。分数必须低于
 # ``_TITLE_ALIAS``，确保它永远压不过正常标题命中与既有跨语言别名命中。
+# 专辑一致是硬证据：候选专辑为空时不得仅凭时长接近接受。
 _DURATION_FALLBACK_SCORE = 15
 _DURATION_FALLBACK_DIFF = 2
-# 候选没有专辑信息时，只能用更严格的时长差抵消缺失的专辑证据
-_DURATION_FALLBACK_NO_ALBUM_DIFF = 1
+# 候选派生专辑的准入：标题对不上、但主艺人全中、时长差极小且候选自带专辑名时，
+# 把该候选视为「种子」，用它的专辑名去反查曲目表（插件层要求曲目 id 一致）。
+# 只是发现候选，不在这里接受歌词；专辑对齐与 id 复核由插件层完成。
+_SEED_DURATION_DIFF = 1
 # 接受原因：插件层据此在日志里单独标记
 DURATION_FALLBACK_REASON = "时长兜底"
 # 专辑级兜底：按站点曲目表对齐后直接取词，分数必须低于单曲/别名命中，
@@ -202,6 +205,8 @@ class MatchDiagnostics:
     def __enter__(self) -> "MatchDiagnostics":
         self.artist_miss = False
         self.providers: dict[str, dict[str, object]] = {}
+        #: 各源里被淘汰、但仍可作为「候选派生专辑」种子的强候选（每个源保留首条）
+        self.album_seeds: dict[str, list[Candidate]] = {}
         self._provider = ""
         self._seen: set[tuple[object, ...]] = set()
         self._previous = getattr(_MATCH_STATE, "current", None)
@@ -247,6 +252,8 @@ class MatchDiagnostics:
         if key in self._seen:
             return
         self._seen.add(key)
+        if _is_album_seed(result):
+            self.album_seeds.setdefault(self._provider, []).append(result.candidate)
         info = self._provider_info(self._provider)
         info["searched"] = int(info["searched"]) + 1
         if result.eligible:
@@ -255,6 +262,11 @@ class MatchDiagnostics:
         reasons = info["reasons"]
         assert isinstance(reasons, dict)
         reasons[result.reason] = int(reasons.get(result.reason, 0)) + 1
+
+    def album_seed(self, name: str) -> Optional[Candidate]:
+        """返回某源的首条「候选派生专辑」种子（无则 None）。"""
+        seeds = self.album_seeds.get(str(name or ""))
+        return seeds[0] if seeds else None
 
 
 def _record_diagnostic(result: ScoredCandidate) -> None:
@@ -317,7 +329,11 @@ def _compatible_text(expected: str, candidate: str) -> bool:
 
 @dataclass(frozen=True)
 class ScoredCandidate:
-    """带匹配分与淘汰原因的候选。"""
+    """带匹配分与淘汰原因的候选。
+
+    ``duration_diff`` / ``primary_matched`` / ``all_primary_matched`` /
+    ``version_mismatch`` 是打分时的中间证据，供诊断层判断「候选派生专辑」种子。
+    """
 
     candidate: Candidate
     score: int
@@ -327,6 +343,30 @@ class ScoredCandidate:
     duration_score: int
     eligible: bool
     reason: str = ""
+    duration_diff: Optional[int] = None
+    primary_matched: bool = False
+    all_primary_matched: bool = False
+    version_mismatch: bool = False
+
+
+def _is_album_seed(result: ScoredCandidate) -> bool:
+    """是否为「候选派生专辑」的种子。
+
+    条件：标题完全对不上、全部主艺人命中、时长差 ≤1 秒、候选自带专辑名、
+    不含查询未要求的版本标记。种子只用于反查曲目表，最终取词还要求
+    专辑曲目 id 与种子一致，因此这里只做保守准入。
+    """
+    candidate = result.candidate
+    return (
+        not result.eligible
+        and result.title_score == 0
+        and result.all_primary_matched
+        and result.duration_diff is not None
+        and result.duration_diff <= _SEED_DURATION_DIFF
+        and bool(str(candidate.album or "").strip())
+        and bool(candidate.provider_id)
+        and not result.version_mismatch
+    )
 
 
 def _contains_marker(text: str, marker: str) -> bool:
@@ -347,8 +387,8 @@ def score_candidate(query: LyricsQuery, candidate: Candidate) -> ScoredCandidate
     - 专辑命中 10；
     - 时长差 ≤2s +15、≤5s +5、>10s 淘汰；时长缺失不淘汰。
     - 标题未命中，或查询有艺人但艺人未命中 → 直接不合适；
-      标题未命中但主艺人命中、时长差 ≤2s、专辑一致（候选无专辑时差 ≤1s）
-      时按「时长兜底」接受，分数低于正常标题命中。
+      标题未命中但主艺人命中、时长差 ≤2s、且专辑一致时按「时长兜底」接受，
+      分数低于正常标题命中；候选专辑为空时无论时长多接近都不接受。
     - 查询标题不含某版本标记而候选标题含有时 → 直接淘汰（查询含同一标记时豁免）。
 
     :param query: 标准化查询条件
@@ -387,6 +427,11 @@ def score_candidate(query: LyricsQuery, candidate: Candidate) -> ScoredCandidate
         keys for keys in (normalize_artist(name) for name in candidate.artists) if keys
     ]
     artist_score = 0
+    primary_names = [name for name in query.artists if str(name or "").strip()]
+    # 全部主艺人是否都直接命中（不使用别名，别名无法安全归属到具体主艺人）。
+    all_primary_matched = bool(primary_names) and all(
+        _name_hits(name, cand_artist_sets) for name in primary_names
+    )
     if expected_artist_sets:
         hit_any = any(
             _artist_sets_hit(expected, cand)
@@ -395,9 +440,13 @@ def score_candidate(query: LyricsQuery, candidate: Candidate) -> ScoredCandidate
         )
         if hit_any:
             artist_score = _ARTIST_HIT
-            primary_names = [name for name in query.artists if str(name or "").strip()]
-            aliases = tuple(
-                alias for alias in query.artist_aliases if str(alias or "").strip()
+            # 只有单一主艺人时，别名池可无歧义地归属给该艺人（YUQI ↔ 宋雨琦），
+            # all-bonus 允许别名参与；多主艺人时别名无法归属——否则 Crush 的
+            # 韩文别名会顶替 IU——只认主名直接命中。
+            aliases = (
+                tuple(alias for alias in query.artist_aliases if str(alias or "").strip())
+                if len(primary_names) == 1
+                else ()
             )
             if primary_names and all(
                 _name_hits(name, cand_artist_sets)
@@ -429,13 +478,11 @@ def score_candidate(query: LyricsQuery, candidate: Candidate) -> ScoredCandidate
             duration_score = _DURATION_WEAK_BONUS
 
     # 跨语言标题别名：曲名写成英文/译文时，CN 站点常只登记原文（韩文/中文）标题。
-    # 艺人全中 + 时长几乎相同 + 专辑一致（查询带专辑时）足以认定同一首歌。
-    # 换票类接口可能不返回专辑，此时要求时长差 ≤1 秒来抵消缺少专辑的风险。
+    # 艺人命中 + 时长几乎相同 + 专辑一致足以认定同一首歌；专辑一致是硬证据，
+    # 候选专辑为空或查询本身不带专辑时不再仅凭时长接受。
     alias_album_ok = album_score > 0
-    alias_album_missing = not normalize_text(candidate.album)
     # 只要有主艺人对上即可：曲目常带 feat. 嘉宾，站点侧嘉宾名可能是译名/汉字写法，
     # 要求“艺人全中”会让这类曲目永远进不来。
-    primary_artist = normalize_text(query.primary_artist)
     # 主艺人是否命中：必须接受别名（YUQI ↔ 宋雨琦），否则「英文曲名 / 中文原名」
     # 这类跨语言场景即使时长与专辑完全一致，时长兜底也永远进不来。
     primary_matched = any(
@@ -454,21 +501,15 @@ def score_candidate(query: LyricsQuery, candidate: Candidate) -> ScoredCandidate
             f"diff={duration_diff} primary_matched={primary_matched}"
         )
 
-    # 时长兜底（最后保障）：标题对不上、且带专辑证据时优先按它接受，日志可单独
-    # 标记；此时分数低于 _TITLE_ALIAS，不会压过真实标题命中。
-    # 候选缺专辑时要求更严（≤1 秒），用时长证据替代专辑证据。
+    # 时长兜底（最后保障）：标题对不上、但专辑一致时按它接受，日志可单独标记；
+    # 此时分数低于 _TITLE_ALIAS，不会压过真实标题命中。专辑为空是危险信号，
+    # 不能因为时长接近（181.2s≈181s）就把无关歌曲当成同一个录音。
     duration_fallback = (
         title_score == 0
         and primary_matched
         and duration_diff is not None
         and duration_diff <= _DURATION_FALLBACK_DIFF
-        and (
-            album_score > 0
-            or (
-                alias_album_missing
-                and duration_diff <= _DURATION_FALLBACK_NO_ALBUM_DIFF
-            )
-        )
+        and alias_album_ok
     )
     if duration_fallback:
         title_score = _DURATION_FALLBACK_SCORE
@@ -476,13 +517,10 @@ def score_candidate(query: LyricsQuery, candidate: Candidate) -> ScoredCandidate
         title_score == 0
         and primary_matched
         and duration_diff is not None
-        and (
-            (alias_album_ok and duration_diff <= _ALIAS_DURATION)
-            or (not expected_album and duration_diff <= _ALIAS_DURATION)
-            or (alias_album_missing and duration_diff <= 1)
-        )
+        and alias_album_ok
+        and duration_diff <= _ALIAS_DURATION
     ):
-        # 既有跨语言别名规则保留给查询不带专辑的场景（无法取得专辑证据）。
+        # 跨语言别名层同样必须带专辑一致这个证据。
         title_score = _TITLE_ALIAS
 
     # 版本判断必须看原始标题：归一化会去掉括号里的 (Live)/(Remix) 标记。
@@ -521,6 +559,10 @@ def score_candidate(query: LyricsQuery, candidate: Candidate) -> ScoredCandidate
         duration_score=duration_score,
         eligible=eligible,
         reason=reason,
+        duration_diff=duration_diff,
+        primary_matched=primary_matched,
+        all_primary_matched=all_primary_matched,
+        version_mismatch=version_mismatch,
     )
 
 
