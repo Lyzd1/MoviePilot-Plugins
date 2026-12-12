@@ -5,8 +5,11 @@
 - ``music_lyrics`` 返回最可信的一条，用于短路内置 LRCLIB；
 - ``music_lyrics_candidates`` 每个源返回一条候选，交给宿主 LyricsChain 择优。
 
-同步实现（宿主插件接口是同步的），只读网络请求，不写文件；艺人别名只读
-宿主 ``musicartistalias`` 表，仅页面手工操作时写入该表。
+整理完成后，可按配置在本地媒体库副本里删除音频内嵌的「逐字歌词」标签，
+仅保留同目录的行级 ``.lrc`` 旁挂歌词。
+
+同步实现（宿主插件接口是同步的），歌词请求只读网络；艺人别名只读宿主
+``musicartistalias`` 表，仅页面手工操作时写入该表。
 """
 
 from __future__ import annotations
@@ -24,7 +27,16 @@ from app.domain.context import MusicLyrics  # type: ignore
 from app.sdk.logging import logger  # type: ignore
 from app.sdk.plugin import _PluginBase  # type: ignore
 
+try:  # 宿主事件总线；旧宿主缺少 TransferComplete 时清理功能自动停用
+    from app.schemas.types import EventType  # type: ignore
+    from app.sdk.events import Event, eventmanager  # type: ignore
+except Exception:  # pragma: no cover - 依赖宿主版本
+    EventType = None  # type: ignore
+    Event = Any  # type: ignore
+    eventmanager = None  # type: ignore
+
 from .album import AlbumRef, align_album_track
+from .cleanup import EmbeddedLyricsCleanup
 from .mp_aliases import MpAliasStore
 from .fingerprint import load_expected, verify_fingerprints
 from .cache import TTLCache
@@ -79,6 +91,13 @@ _MISS_REASON_LABELS = {
     VERSION_MISMATCH_REASON: "版本不符",
 }
 
+#: 整理完成事件；旧宿主没有该枚举时清理功能不注册。
+_TRANSFER_COMPLETE_EVENT = getattr(EventType, "TransferComplete", None)
+#: 只对本地音乐媒体库里的这些音频扩展名执行清理。
+_CLEANUP_AUDIO_EXTENSIONS = frozenset(
+    {".flac", ".mp3", ".m4a", ".ape", ".wav", ".aiff", ".dsf"}
+)
+
 
 def music_lyrics_rank_key(item: Any) -> Tuple[int, bool, int, int]:
     """歌词候选排序键：``(quality_rank, 双语, match_score, provider_priority)``。
@@ -105,10 +124,11 @@ class MusicLyricsMulti(_PluginBase):
     plugin_name = "多源歌词"
     plugin_desc = (
         "聚合网易云、QQ 音乐、酷狗歌词，严格匹配并支持双语合并；"
-        "别名库数据来自 MP 原生 musicartistalias 表，插件只读匹配、仅页面手工写入"
+        "别名库数据来自 MP 原生 musicartistalias 表，插件只读匹配、仅页面手工写入；"
+        "整理入库时只在本地媒体库副本里删除逐字内嵌歌词（可在配置中关闭）"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.5.2"
+    plugin_version = "1.5.3"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musiclyricsmulti_"
@@ -138,6 +158,17 @@ class MusicLyricsMulti(_PluginBase):
         self._fingerprint_ok = False
         self._fingerprint_detail = "尚未校验"
 
+        # 内嵌逐字歌词清理（与歌词指纹无关，独立开关）
+        self._embedded_cleanup_enabled = True
+        self._embedded_cleanup_dry_run = True
+        self._embedded_stable_seconds = 8.0
+        self._embedded_poll_seconds = 3.0
+        self._embedded_max_wait_seconds = 900.0
+        self._embedded_notify = False
+        self._cleanup = EmbeddedLyricsCleanup()
+        self._cleanup.set_notifier(self._notify_embedded_cleanup)
+        self._cleanup_event_registered = False
+
     # ------------------------------------------------------------------ #
     # 生命周期 / 配置
     # ------------------------------------------------------------------ #
@@ -158,6 +189,35 @@ class MusicLyricsMulti(_PluginBase):
         self._max_candidates = self._normalize_int(config.get("max_candidates"), 4, 1, 10)
         # 旧配置里的 mb_query_budget 键仍可存在，但插件已不再自动采集，一律忽略。
         self._alias_store = MpAliasStore()
+
+        self._embedded_cleanup_enabled = self._normalize_bool(
+            config.get("embedded_word_cleanup_enabled"), True
+        )
+        self._embedded_cleanup_dry_run = self._normalize_bool(
+            config.get("embedded_word_cleanup_dry_run"), True
+        )
+        self._embedded_stable_seconds = self._normalize_float(
+            config.get("embedded_word_stable_seconds"), 8.0, 1.0, 600.0
+        )
+        self._embedded_poll_seconds = self._normalize_float(
+            config.get("embedded_word_poll_seconds"), 3.0, 0.5, 600.0
+        )
+        self._embedded_max_wait_seconds = self._normalize_float(
+            config.get("embedded_word_max_wait_seconds"), 900.0, 5.0, 86400.0
+        )
+        self._embedded_notify = self._normalize_bool(
+            config.get("embedded_word_notify"), False
+        )
+        self._cleanup.configure(
+            enabled=self._embedded_cleanup_enabled,
+            dry_run=self._embedded_cleanup_dry_run,
+            stable_seconds=self._embedded_stable_seconds,
+            poll_seconds=self._embedded_poll_seconds,
+            max_wait_seconds=self._embedded_max_wait_seconds,
+            notify=self._embedded_notify,
+        )
+        # 注册与歌词指纹校验无关：歌词源码变化不应让清理功能失效。
+        self._register_transfer_complete()
 
         with self._lock:
             old_http = self._http
@@ -246,7 +306,12 @@ class MusicLyricsMulti(_PluginBase):
         return self._enabled
 
     def stop_service(self) -> None:
-        """关闭 HTTP 连接池并清理缓存。"""
+        """关闭 HTTP 连接池、清理缓存并注销整理完成事件。"""
+        self._unregister_transfer_complete()
+        try:
+            self._cleanup.cancel_all()
+        except Exception as error:
+            logger.debug(f"【多源歌词】取消内嵌歌词清理计时器失败：{error}")
         with self._lock:
             http = self._http
             self._http = None
@@ -255,6 +320,116 @@ class MusicLyricsMulti(_PluginBase):
             http.close()
         self._query_cache.clear()
         self._album_cache.clear()
+
+    # ------------------------------------------------------------------ #
+    # 内嵌逐字歌词清理
+    # ------------------------------------------------------------------ #
+    def _register_transfer_complete(self) -> None:
+        """幂等注册 ``TransferComplete`` 处理器（先注销再注册）。"""
+        event = _TRANSFER_COMPLETE_EVENT
+        if event is None or eventmanager is None:
+            self._cleanup_event_registered = False
+            logger.debug("【多源歌词】宿主不支持 TransferComplete，跳过内嵌歌词清理注册")
+            return
+        try:
+            eventmanager.remove_event_listener(event, self.on_transfer_complete)
+        except Exception:
+            pass
+        try:
+            eventmanager.register(event)(self.on_transfer_complete)
+            self._cleanup_event_registered = True
+            logger.debug("【多源歌词】已注册 TransferComplete，用于内嵌逐字歌词清理")
+        except Exception as error:
+            self._cleanup_event_registered = False
+            logger.warning(
+                f"【多源歌词】注册 TransferComplete 失败"
+                f"（{error.__class__.__name__}）：{error}"
+            )
+
+    def _unregister_transfer_complete(self) -> None:
+        """注销 ``TransferComplete`` 处理器（幂等）。"""
+        event = _TRANSFER_COMPLETE_EVENT
+        if event is None or eventmanager is None:
+            return
+        try:
+            eventmanager.remove_event_listener(event, self.on_transfer_complete)
+        except Exception as error:
+            logger.debug(f"【多源歌词】注销 TransferComplete 失败：{error}")
+        self._cleanup_event_registered = False
+
+    @staticmethod
+    def _pick_member(value: Any, key: str) -> Any:
+        """兼容 dict 与对象两种 payload 的成员读取。"""
+        if value is None:
+            return None
+        if isinstance(value, dict):
+            return value.get(key)
+        return getattr(value, key, None)
+
+    def on_transfer_complete(self, event: Event) -> None:
+        """整理完成回调：只解析路径并登记清理任务，立即返回。
+
+        该回调运行在宿主 durable outbox 工作线程内，禁止 sleep、读大文件或
+        阻塞等待锁；真正的工作全部交给 :class:`EmbeddedLyricsCleanup` 的后台
+        计时器线程。
+        """
+        try:
+            if not self._enabled or not self._embedded_cleanup_enabled:
+                return
+            data = getattr(event, "event_data", None)
+            if data is None:
+                return
+            transferinfo = self._pick_member(data, "transferinfo")
+            if transferinfo is None:
+                return
+            if self._pick_member(transferinfo, "success") is False:
+                return
+
+            target_item = self._pick_member(transferinfo, "target_item")
+            storage = self._pick_member(target_item, "storage")
+            if storage is None:
+                fileitem = self._pick_member(data, "fileitem") or self._pick_member(
+                    transferinfo, "fileitem"
+                )
+                storage = self._pick_member(fileitem, "storage")
+            if storage is not None and str(storage) != "local":
+                return
+
+            candidates: List[str] = []
+            target_path = self._pick_member(target_item, "path")
+            if target_path:
+                candidates.append(str(target_path))
+            file_list_new = self._pick_member(transferinfo, "file_list_new") or []
+            if isinstance(file_list_new, str):
+                file_list_new = [file_list_new]
+            try:
+                candidates.extend(str(item) for item in file_list_new if item)
+            except TypeError:
+                pass
+
+            scheduled = 0
+            for raw_path in candidates:
+                path = Path(raw_path)
+                if path.suffix.casefold() not in _CLEANUP_AUDIO_EXTENSIONS:
+                    continue
+                self._cleanup.schedule(path, "local")
+                scheduled += 1
+            if scheduled:
+                logger.debug(
+                    f"【多源歌词】已登记内嵌逐字歌词清理：{scheduled} 个音频"
+                )
+        except Exception as error:  # outbox 线程内绝不抛出
+            logger.warning(
+                f"【多源歌词】处理 TransferComplete 异常"
+                f"（{error.__class__.__name__}）：{error}"
+            )
+
+    def _notify_embedded_cleanup(self, text: str) -> None:
+        """发送「已清理」通知（可在配置中关闭）。"""
+        try:
+            self.post_message(title="多源歌词：内嵌逐字歌词已清理", text=text)
+        except Exception as error:
+            logger.debug(f"【多源歌词】发送清理通知失败：{error}")
 
     @staticmethod
     def _normalize_sources(value: Any) -> List[str]:
@@ -287,6 +462,22 @@ class MusicLyricsMulti(_PluginBase):
         except (TypeError, ValueError):
             number = default
         return min(max(number, minimum), maximum)
+
+    @staticmethod
+    def _normalize_bool(value: Any, default: bool) -> bool:
+        """把配置转成布尔值；无法识别时返回默认值。"""
+        if value is None:
+            return default
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return value != 0
+        text = str(value).strip().lower()
+        if text in ("1", "true", "yes", "on"):
+            return True
+        if text in ("0", "false", "no", "off", ""):
+            return False
+        return default
 
     # ------------------------------------------------------------------ #
     # 模块声明
@@ -1073,8 +1264,9 @@ class MusicLyricsMulti(_PluginBase):
                                             "style": "white-space: pre-line;",
                                             "text": (
                                                 "聚合网易云、QQ 音乐、酷狗三个歌词源，"
-                                                "逐源串行探测并向宿主提供歌词候选，"
-                                                "不写入任何文件。\n"
+                                                "逐源串行探测并向宿主提供歌词候选；"
+                                                "整理入库时只在本地媒体库副本里删除逐字内嵌歌词"
+                                                "（可在配置中关闭）。\n"
                                                 "匹配要求标题命中且艺人对上（有艺人信息时），"
                                                 "时长差超过 10 秒的候选直接淘汰。\n"
                                                 "别名库数据来自 MP 原生 musicartistalias 表，"
@@ -1202,6 +1394,140 @@ class MusicLyricsMulti(_PluginBase):
                             },
                         ],
                     },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12},
+                                "content": [
+                                    {
+                                        "component": "VAlert",
+                                        "props": {
+                                            "type": "info",
+                                            "variant": "tonal",
+                                            "class": "mb-2",
+                                            "style": "white-space: pre-line;",
+                                            "text": (
+                                                "内嵌逐字歌词清理：整理完成后，若音频内嵌歌词为"
+                                                "逐字格式（A2 增强 LRC，字前带 <mm:ss.xx>），"
+                                                "且同目录已有行级 .lrc 旁挂歌词，则删除音频内的"
+                                                "逐字歌词标签，仅保留旁挂 .lrc。\n"
+                                                "默认 dry-run 只记日志不改文件；确认无误后再关闭。"
+                                                "只处理本地存储，云端副本需重新整理或手动处理。"
+                                            ),
+                                        },
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "embedded_word_cleanup_enabled",
+                                            "label": "清理内嵌逐字歌词",
+                                            "hint": "关闭后不监听整理完成事件",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "embedded_word_cleanup_dry_run",
+                                            "label": "仅试运行（dry-run）",
+                                            "hint": "只记录将删除的标签，不写文件",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "embedded_word_notify",
+                                            "label": "清理后通知",
+                                            "hint": "每个目录合并为一条通知",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "embedded_word_stable_seconds",
+                                            "label": "文件稳定等待（秒）",
+                                            "type": "number",
+                                            "placeholder": "8",
+                                            "hint": "音频签名连续不变多久后开始检查",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "embedded_word_poll_seconds",
+                                            "label": "轮询间隔（秒）",
+                                            "type": "number",
+                                            "placeholder": "3",
+                                            "hint": "等待刮削锁与旁挂 .lrc 的检查间隔",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "embedded_word_max_wait_seconds",
+                                            "label": "最长等待（秒）",
+                                            "type": "number",
+                                            "placeholder": "900",
+                                            "hint": "超时后放弃本目录；云盘搬运前完成清理",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
                 ],
             }
         ]
@@ -1212,6 +1538,12 @@ class MusicLyricsMulti(_PluginBase):
             "request_interval": 0.3,
             "timeout": 8,
             "max_candidates": 4,
+            "embedded_word_cleanup_enabled": True,
+            "embedded_word_cleanup_dry_run": True,
+            "embedded_word_stable_seconds": 8,
+            "embedded_word_poll_seconds": 3,
+            "embedded_word_max_wait_seconds": 900,
+            "embedded_word_notify": False,
         }
         return form, defaults
 
