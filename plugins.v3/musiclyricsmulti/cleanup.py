@@ -6,12 +6,13 @@
 1 秒去抖的 daemon ``Timer`` 把真正的等待与文件操作放到后台线程：
 
 1. 等音频文件签名（ino/size/mtime_ns）连续稳定若干秒；
-2. 等宿主整个刮削批次结束（只读 ``scraping_lock.locked()``，绝不 acquire）；
-3. 等同目录行级 ``.lrc`` 出现且自身不是逐字格式；
+2. 用 ``lyrics_matcher`` 确认本插件刚为这首歌拿到过同步歌词；
+3. 若同目录此刻仍有同名 ``.lrc`` 且它本身是逐字格式，则放弃（说明宿主把
+   A2 抄进了旁挂歌词）；``.lrc`` 不存在不再等待；
 4. 调用 :func:`embedded.remove_word_level_tags` 删除内嵌逐字歌词。
 
-所有回调都吞掉异常；轮询 / 未命中 / 等锁只记 DEBUG，失败与权限问题记
-WARNING（同目录同错误去重）。
+所有回调都吞掉异常；轮询 / 未命中只记 DEBUG，失败与权限问题记 WARNING
+（同目录同错误去重），等待超时记一条 INFO。
 """
 
 from __future__ import annotations
@@ -46,10 +47,11 @@ class EmbeddedLyricsCleanup:
         """初始化空的调度状态，不启动任何线程。"""
         self._enabled = True
         self._dry_run = True
-        self._stable_seconds = 8.0
-        self._poll_seconds = 3.0
+        self._stable_seconds = 2.0
+        self._poll_seconds = 1.0
         self._max_wait_seconds = 900.0
         self._notify = False
+        self._lyrics_matcher: Optional[Callable[[Path], bool]] = None
 
         self._lock = threading.Lock()
         self._timers: Dict[str, threading.Timer] = {}
@@ -61,8 +63,6 @@ class EmbeddedLyricsCleanup:
         self._logged_missing: Set[str] = set()
         self._logged_errors: Set[Tuple[str, str]] = set()
         self._notifier: Optional[Callable[[str], None]] = None
-        self._scraping_lock: Optional[object] = None
-        self._scraping_lock_loaded = False
 
     # ------------------------------------------------------------------ #
     # 配置 / 生命周期
@@ -71,12 +71,17 @@ class EmbeddedLyricsCleanup:
         self,
         enabled: bool = True,
         dry_run: bool = True,
-        stable_seconds: float = 8.0,
-        poll_seconds: float = 3.0,
+        stable_seconds: float = 2.0,
+        poll_seconds: float = 1.0,
         max_wait_seconds: float = 900.0,
         notify: bool = False,
+        lyrics_matcher: Optional[Callable[[Path], bool]] = None,
     ) -> None:
-        """更新配置；重新配置时取消所有旧计时器。"""
+        """更新配置；重新配置时取消所有旧计时器。
+
+        ``lyrics_matcher`` 接收音频路径，返回本插件是否刚为这首歌拿到过同步
+        歌词。为 None 时永远无法确认，不会删除任何标签。
+        """
         self.cancel_all()
         with self._lock:
             self._enabled = bool(enabled)
@@ -85,6 +90,7 @@ class EmbeddedLyricsCleanup:
             self._poll_seconds = max(0.5, float(poll_seconds))
             self._max_wait_seconds = max(self._poll_seconds, float(max_wait_seconds))
             self._notify = bool(notify)
+            self._lyrics_matcher = lyrics_matcher
 
     def set_notifier(self, notifier: Optional[Callable[[str], None]]) -> None:
         """注入成功通知回调（接收一行文本）。"""
@@ -153,7 +159,7 @@ class EmbeddedLyricsCleanup:
     # 后台执行
     # ------------------------------------------------------------------ #
     def _run_dir(self, directory: str, generation: int) -> None:
-        """等待目录内音频稳定、旁挂行级 .lrc 就绪后执行清理。"""
+        """等待目录内音频稳定并确认同步歌词记录后执行清理。"""
         notify_lines: List[str] = []
         try:
             with self._lock:
@@ -169,8 +175,9 @@ class EmbeddedLyricsCleanup:
                     return
                 now = time.monotonic()
                 if now - started > self._max_wait_seconds:
-                    logger.debug(
-                        f"【多源歌词】内嵌逐字歌词清理等待超时，放弃本目录：{directory}"
+                    logger.info(
+                        "【多源歌词】未确认同步歌词，跳过删除："
+                        f"{directory}（等待 {self._max_wait_seconds:g} 秒）"
                     )
                     with self._lock:
                         self._pending.pop(directory, None)
@@ -215,10 +222,6 @@ class EmbeddedLyricsCleanup:
             self._forget(directory, path_text)
             return
 
-        if self._scraping_locked():
-            logger.debug(f"【多源歌词】刮削批次进行中，等待：{path.name}")
-            return
-
         try:
             signature = audio_signature(path)
         except OSError as error:
@@ -245,21 +248,43 @@ class EmbeddedLyricsCleanup:
             logger.debug(f"【多源歌词】音频仍在变化窗口内：{path.name}")
             return
 
-        sidecar, note = find_line_level_sidecar(path)
-        if sidecar is None:
-            logger.debug(f"【多源歌词】等待行级 .lrc（{note}）：{path.name}")
+        with self._lock:
+            lyrics_matcher = self._lyrics_matcher
+        if lyrics_matcher is None:
+            logger.debug(f"【多源歌词】未配置同步歌词判据，等待：{path.name}")
             return
         try:
-            text = self._read_sidecar(sidecar)
-        except OSError as error:
+            matched = bool(lyrics_matcher(path))
+        except Exception as error:
             self._warn_once(
                 directory,
-                f"读取旁挂歌词失败：{error.__class__.__name__}: {error}",
+                f"匹配同步歌词记录失败：{error.__class__.__name__}: {error}",
             )
             return
-        if detect_word_level_text(text):
-            logger.debug(f"【多源歌词】旁挂 .lrc 仍是逐字格式，等待：{sidecar.name}")
+        if not matched:
+            logger.debug(f"【多源歌词】尚未确认同步歌词，等待：{path.name}")
             return
+
+        # .lrc 不存在不再等待（OpenlistMover 会在秒级移走旁挂歌词）；只有
+        # 同名 .lrc 此刻存在且本身就是逐字格式时，才说明宿主把 A2 抄进了
+        # 旁挂歌词，删除内嵌会丢歌词，放弃本文件。
+        sidecar, _note = find_line_level_sidecar(path)
+        if sidecar is not None:
+            try:
+                text = self._read_sidecar(sidecar)
+            except OSError as error:
+                self._warn_once(
+                    directory,
+                    f"读取旁挂歌词失败：{error.__class__.__name__}: {error}",
+                )
+                return
+            if detect_word_level_text(text):
+                logger.info(
+                    "【多源歌词】同目录 .lrc 本身是逐字格式，跳过删除："
+                    f"{sidecar.name}"
+                )
+                self._forget(directory, path_text)
+                return
 
         result = remove_word_level_tags(path, dry_run=self._dry_run)
         if not result.ok:
@@ -270,9 +295,10 @@ class EmbeddedLyricsCleanup:
         if result.changed:
             removed = "、".join(dict.fromkeys(result.removed)) or "歌词标签"
             prefix = "dry-run " if result.dry_run else ""
+            sidecar_note = f"；旁挂 {sidecar.name}" if sidecar is not None else ""
             logger.info(
                 f"【多源歌词】{prefix}已删除内嵌逐字歌词：{path}"
-                f"（{removed}；旁挂 {sidecar.name}）"
+                f"（{removed}；已确认同步歌词{sidecar_note}）"
             )
             notify_lines.append(f"{path.name}（{removed}）")
         else:
@@ -319,30 +345,12 @@ class EmbeddedLyricsCleanup:
                 continue
         return data.decode("utf-8", errors="ignore")
 
-    def _scraping_locked(self) -> bool:
-        """只读判断宿主刮削锁是否被占用；绝不 acquire。"""
-        if not self._scraping_lock_loaded:
-            self._scraping_lock_loaded = True
-            try:
-                from app.chain.scraping import scraping_lock  # type: ignore
-
-                self._scraping_lock = scraping_lock
-            except Exception:
-                self._scraping_lock = None
-        lock = self._scraping_lock
-        if lock is None:
-            return False
-        try:
-            return bool(lock.locked())  # type: ignore[attr-defined]
-        except Exception:
-            return False
-
     def _flush_notify(self, lines: List[str]) -> None:
         """把本目录成功清理的文件合并成一条通知。"""
         notifier = self._notifier
         if notifier is None:
             return
-        text = "内嵌逐字歌词已清理（保留旁挂行级 .lrc）：\n" + "\n".join(lines)
+        text = "内嵌逐字歌词已清理（已确认同步歌词）：\n" + "\n".join(lines)
         try:
             notifier(text)
         except Exception as error:

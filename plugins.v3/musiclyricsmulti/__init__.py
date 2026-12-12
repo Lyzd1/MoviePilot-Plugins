@@ -5,8 +5,9 @@
 - ``music_lyrics`` 返回最可信的一条，用于短路内置 LRCLIB；
 - ``music_lyrics_candidates`` 每个源返回一条候选，交给宿主 LyricsChain 择优。
 
-整理完成后，可按配置在本地媒体库副本里删除音频内嵌的「逐字歌词」标签，
-仅保留同目录的行级 ``.lrc`` 旁挂歌词。
+刮削开始后，可按配置在本地媒体库副本里删除音频内嵌的「逐字歌词」标签：
+以本插件刚为该曲返回的同步歌词记录为安全判据，不再要求同目录已有
+``.lrc``（开启 ``extra_first_enabled`` 时旁挂歌词会被 OpenlistMover 秒级移走）。
 
 同步实现（宿主插件接口是同步的），歌词请求只读网络；艺人别名只读宿主
 ``musicartistalias`` 表，仅页面手工操作时写入该表。
@@ -19,6 +20,7 @@ import inspect
 import json
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -37,6 +39,7 @@ except Exception:  # pragma: no cover - 依赖宿主版本
 
 from .album import AlbumRef, align_album_track
 from .cleanup import EmbeddedLyricsCleanup
+from .embedded import build_lyrics_record, match_lyrics_record, read_audio_identity
 from .mp_aliases import MpAliasStore
 from .fingerprint import load_expected, verify_fingerprints
 from .cache import TTLCache
@@ -93,6 +96,11 @@ _MISS_REASON_LABELS = {
 
 #: 整理完成事件；旧宿主没有该枚举时清理功能不注册。
 _TRANSFER_COMPLETE_EVENT = getattr(EventType, "TransferComplete", None)
+#: 刮削开始事件：先于实际刮削发送，用来提前登记清理任务。
+_METADATA_SCRAPE_EVENT = getattr(EventType, "MetadataScrape", None)
+#: 「刚拿到同步歌词」内存记录：上限 500 条、TTL 30 分钟。
+_LYRICS_RECORD_LIMIT = 500
+_LYRICS_RECORD_TTL = 30 * 60
 #: 只对本地音乐媒体库里的这些音频扩展名执行清理。
 _CLEANUP_AUDIO_EXTENSIONS = frozenset(
     {".flac", ".mp3", ".m4a", ".ape", ".wav", ".aiff", ".dsf"}
@@ -128,7 +136,7 @@ class MusicLyricsMulti(_PluginBase):
         "整理入库时只在本地媒体库副本里删除逐字内嵌歌词（可在配置中关闭）"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.5.3"
+    plugin_version = "1.5.4"
     plugin_author = "Lyzd1"
     author_url = "https://github.com/Lyzd1"
     plugin_config_prefix = "musiclyricsmulti_"
@@ -161,13 +169,16 @@ class MusicLyricsMulti(_PluginBase):
         # 内嵌逐字歌词清理（与歌词指纹无关，独立开关）
         self._embedded_cleanup_enabled = True
         self._embedded_cleanup_dry_run = True
-        self._embedded_stable_seconds = 8.0
-        self._embedded_poll_seconds = 3.0
+        self._embedded_stable_seconds = 2.0
+        self._embedded_poll_seconds = 1.0
         self._embedded_max_wait_seconds = 900.0
         self._embedded_notify = False
+        # 「本插件刚为这首歌拿到过同步歌词」记录，供清理线程判定安全删除。
+        self._lyrics_records: "OrderedDict[Tuple[Any, ...], Any]" = OrderedDict()
         self._cleanup = EmbeddedLyricsCleanup()
         self._cleanup.set_notifier(self._notify_embedded_cleanup)
         self._cleanup_event_registered = False
+        self._metadata_scrape_event_registered = False
 
     # ------------------------------------------------------------------ #
     # 生命周期 / 配置
@@ -197,10 +208,10 @@ class MusicLyricsMulti(_PluginBase):
             config.get("embedded_word_cleanup_dry_run"), True
         )
         self._embedded_stable_seconds = self._normalize_float(
-            config.get("embedded_word_stable_seconds"), 8.0, 1.0, 600.0
+            config.get("embedded_word_stable_seconds"), 2.0, 0.5, 600.0
         )
         self._embedded_poll_seconds = self._normalize_float(
-            config.get("embedded_word_poll_seconds"), 3.0, 0.5, 600.0
+            config.get("embedded_word_poll_seconds"), 1.0, 0.5, 600.0
         )
         self._embedded_max_wait_seconds = self._normalize_float(
             config.get("embedded_word_max_wait_seconds"), 900.0, 5.0, 86400.0
@@ -215,8 +226,12 @@ class MusicLyricsMulti(_PluginBase):
             poll_seconds=self._embedded_poll_seconds,
             max_wait_seconds=self._embedded_max_wait_seconds,
             notify=self._embedded_notify,
+            lyrics_matcher=self._match_lyrics_record,
         )
         # 注册与歌词指纹校验无关：歌词源码变化不应让清理功能失效。
+        # MetadataScrape 立即登记（抢在 OpenlistMover 搬走音频之前），
+        # TransferComplete 只作兜底。
+        self._register_metadata_scrape()
         self._register_transfer_complete()
 
         with self._lock:
@@ -306,7 +321,8 @@ class MusicLyricsMulti(_PluginBase):
         return self._enabled
 
     def stop_service(self) -> None:
-        """关闭 HTTP 连接池、清理缓存并注销整理完成事件。"""
+        """关闭 HTTP 连接池、清理缓存并注销清理相关事件。"""
+        self._unregister_metadata_scrape()
         self._unregister_transfer_complete()
         try:
             self._cleanup.cancel_all()
@@ -316,6 +332,7 @@ class MusicLyricsMulti(_PluginBase):
             http = self._http
             self._http = None
             self._providers = []
+            self._lyrics_records.clear()
         if http is not None:
             http.close()
         self._query_cache.clear()
@@ -350,12 +367,47 @@ class MusicLyricsMulti(_PluginBase):
         """注销 ``TransferComplete`` 处理器（幂等）。"""
         event = _TRANSFER_COMPLETE_EVENT
         if event is None or eventmanager is None:
+            self._cleanup_event_registered = False
             return
         try:
             eventmanager.remove_event_listener(event, self.on_transfer_complete)
         except Exception as error:
             logger.debug(f"【多源歌词】注销 TransferComplete 失败：{error}")
         self._cleanup_event_registered = False
+
+    def _register_metadata_scrape(self) -> None:
+        """幂等注册 ``MetadataScrape`` 处理器（先注销再注册）。"""
+        event = _METADATA_SCRAPE_EVENT
+        if event is None or eventmanager is None:
+            self._metadata_scrape_event_registered = False
+            logger.debug("【多源歌词】宿主不支持 MetadataScrape，清理仅靠 TransferComplete 兜底")
+            return
+        try:
+            eventmanager.remove_event_listener(event, self.on_metadata_scrape)
+        except Exception:
+            pass
+        try:
+            eventmanager.register(event)(self.on_metadata_scrape)
+            self._metadata_scrape_event_registered = True
+            logger.debug("【多源歌词】已注册 MetadataScrape，用于提前登记内嵌歌词清理")
+        except Exception as error:
+            self._metadata_scrape_event_registered = False
+            logger.warning(
+                f"【多源歌词】注册 MetadataScrape 失败"
+                f"（{error.__class__.__name__}）：{error}"
+            )
+
+    def _unregister_metadata_scrape(self) -> None:
+        """注销 ``MetadataScrape`` 处理器（幂等）。"""
+        event = _METADATA_SCRAPE_EVENT
+        if event is None or eventmanager is None:
+            self._metadata_scrape_event_registered = False
+            return
+        try:
+            eventmanager.remove_event_listener(event, self.on_metadata_scrape)
+        except Exception as error:
+            logger.debug(f"【多源歌词】注销 MetadataScrape 失败：{error}")
+        self._metadata_scrape_event_registered = False
 
     @staticmethod
     def _pick_member(value: Any, key: str) -> Any:
@@ -366,8 +418,70 @@ class MusicLyricsMulti(_PluginBase):
             return value.get(key)
         return getattr(value, key, None)
 
+    def _schedule_cleanup_paths(self, raw_paths: Any) -> int:
+        """把一批候选路径中扩展名受支持的音频登记为清理任务。"""
+        scheduled = 0
+        for raw_path in raw_paths:
+            if not raw_path:
+                continue
+            try:
+                path = Path(str(raw_path))
+            except Exception:
+                continue
+            if path.suffix.casefold() not in _CLEANUP_AUDIO_EXTENSIONS:
+                continue
+            self._cleanup.schedule(path, "local")
+            scheduled += 1
+        return scheduled
+
+    def on_metadata_scrape(self, event: Event) -> None:
+        """刮削开始回调：只解析路径并登记清理任务，立即返回。
+
+        该事件先于实际刮削发送，此时本插件还没拿到歌词，因此这里只登记；
+        后台线程会等音频稳定且 ``lyrics_matcher`` 确认同步歌词后再删除。
+
+        payload: ``fileitem``（目标目录项，带 ``storage``）、``file_list``
+        （目标音频绝对路径列表）、``meta`` / ``mediainfo`` / ``overwrite`` /
+        ``file_contexts``。
+        """
+        try:
+            if not self._enabled or not self._embedded_cleanup_enabled:
+                return
+            data = getattr(event, "event_data", None)
+            if data is None:
+                return
+            fileitem = self._pick_member(data, "fileitem")
+            storage = self._pick_member(fileitem, "storage")
+            if storage is not None and str(storage) != "local":
+                return
+
+            file_list = self._pick_member(data, "file_list") or []
+            if isinstance(file_list, str):
+                file_list = [file_list]
+            try:
+                items = list(file_list)
+            except TypeError:
+                return
+            candidates: List[Any] = []
+            for item in items:
+                candidates.append(self._pick_member(item, "path") or item)
+            scheduled = self._schedule_cleanup_paths(candidates)
+            if scheduled:
+                logger.debug(
+                    f"【多源歌词】MetadataScrape 已登记内嵌逐字歌词清理：{scheduled} 个音频"
+                )
+        except Exception as error:  # 事件线程内绝不抛出
+            logger.warning(
+                f"【多源歌词】处理 MetadataScrape 异常"
+                f"（{error.__class__.__name__}）：{error}"
+            )
+
     def on_transfer_complete(self, event: Event) -> None:
-        """整理完成回调：只解析路径并登记清理任务，立即返回。
+        """整理完成兜底回调：只解析路径并登记清理任务，立即返回。
+
+        主触发已改为 ``MetadataScrape``；本回调只在宿主未发送刮削事件时兜底。
+        两条路径按音频路径在 :class:`EmbeddedLyricsCleanup` 内去重，同一路径
+        重复登记不会重复删除。
 
         该回调运行在宿主 durable outbox 工作线程内，禁止 sleep、读大文件或
         阻塞等待锁；真正的工作全部交给 :class:`EmbeddedLyricsCleanup` 的后台
@@ -407,13 +521,7 @@ class MusicLyricsMulti(_PluginBase):
             except TypeError:
                 pass
 
-            scheduled = 0
-            for raw_path in candidates:
-                path = Path(raw_path)
-                if path.suffix.casefold() not in _CLEANUP_AUDIO_EXTENSIONS:
-                    continue
-                self._cleanup.schedule(path, "local")
-                scheduled += 1
+            scheduled = self._schedule_cleanup_paths(candidates)
             if scheduled:
                 logger.debug(
                     f"【多源歌词】已登记内嵌逐字歌词清理：{scheduled} 个音频"
@@ -430,6 +538,71 @@ class MusicLyricsMulti(_PluginBase):
             self.post_message(title="多源歌词：内嵌逐字歌词已清理", text=text)
         except Exception as error:
             logger.debug(f"【多源歌词】发送清理通知失败：{error}")
+
+    def _remember_lyrics_record(self, query: Any, results: Any) -> None:
+        """记录「本插件刚为这首歌拿到过同步歌词」。
+
+        只在至少一条最终候选带同步歌词时记录；记录有界（500 条）且
+        TTL 30 分钟，供清理线程按音频标签确认后再删内嵌逐字歌词。
+        """
+        try:
+            items = list(results or [])
+            if not any(
+                str(getattr(item, "synced_lyrics", None) or "").strip()
+                for item in items
+            ):
+                return
+            record = build_lyrics_record(
+                getattr(query, "title", ""),
+                getattr(query, "artists", ()),
+                getattr(query, "album", ""),
+                getattr(query, "duration", None),
+            )
+            if not record.title:
+                return
+            key = (record.title, record.artists, record.album, record.duration)
+            now = time.time()
+            with self._lock:
+                records = self._lyrics_records
+                records.pop(key, None)
+                records[key] = record
+                cutoff = now - _LYRICS_RECORD_TTL
+                while records:
+                    oldest_key = next(iter(records))
+                    if records[oldest_key].created_at >= cutoff:
+                        break
+                    records.pop(oldest_key, None)
+                while len(records) > _LYRICS_RECORD_LIMIT:
+                    records.popitem(last=False)
+            logger.debug(f"【多源歌词】已登记同步歌词记录：{record.title}")
+        except Exception as error:
+            logger.debug(
+                f"【多源歌词】登记同步歌词记录失败"
+                f"（{error.__class__.__name__}）：{error}"
+            )
+
+    def _match_lyrics_record(self, path: Path) -> bool:
+        """判断音频标签身份是否命中本插件刚登记的同步歌词记录。"""
+        identity = read_audio_identity(path)
+        if identity is None:
+            logger.debug(f"【多源歌词】无法读取音频标签身份，暂不确认：{path.name}")
+            return False
+        now = time.time()
+        with self._lock:
+            records = list(self._lyrics_records.values())
+        for record in records:
+            if now - record.created_at > _LYRICS_RECORD_TTL:
+                continue
+            if match_lyrics_record(
+                record,
+                identity.title,
+                identity.artists,
+                identity.album,
+                identity.duration,
+            ):
+                logger.debug(f"【多源歌词】已确认同步歌词记录：{path.name}")
+                return True
+        return False
 
     @staticmethod
     def _normalize_sources(value: Any) -> List[str]:
@@ -536,6 +709,7 @@ class MusicLyricsMulti(_PluginBase):
             logger.debug(
                 f"【多源歌词】查询缓存命中：{query.title}（{len(cached_results)} 条）"
             )
+            self._remember_lyrics_record(query, cached_results)
             return list(cached_results)
 
         # 查询开始前：首次遇到新艺人（不在别名库且 7 天内未查过）时先采集别名。
@@ -587,6 +761,8 @@ class MusicLyricsMulti(_PluginBase):
             results = [*results, album_result]
         results.sort(key=music_lyrics_rank_key, reverse=True)
         results = results[: self._max_candidates]
+        # 最终候选确定后立即登记同步歌词记录，供内嵌逐字清理判定。
+        self._remember_lyrics_record(query, results)
         # 重试后 query 可能新增别名，按最终 query 记录缓存
         self._query_cache.set(self._query_cache_key(query), (results, reasons))
         self._update_artist_stats(query, results, artist_miss)
@@ -1409,10 +1585,12 @@ class MusicLyricsMulti(_PluginBase):
                                             "class": "mb-2",
                                             "style": "white-space: pre-line;",
                                             "text": (
-                                                "内嵌逐字歌词清理：整理完成后，若音频内嵌歌词为"
-                                                "逐字格式（A2 增强 LRC，字前带 <mm:ss.xx>），"
-                                                "且同目录已有行级 .lrc 旁挂歌词，则删除音频内的"
-                                                "逐字歌词标签，仅保留旁挂 .lrc。\n"
+                                                "内嵌逐字歌词清理：刮削开始即登记任务，"
+                                                "一旦确认本插件刚为这首歌返回过同步歌词，"
+                                                "就删除音频内的逐字歌词标签（A2 增强 LRC，"
+                                                "字前带 <mm:ss.xx>）。不再要求同目录已有 .lrc"
+                                                "（开启 extra_first_enabled 时旁挂歌词会被"
+                                                "OpenlistMover 秒级移走）。\n"
                                                 "默认 dry-run 只记日志不改文件；确认无误后再关闭。"
                                                 "只处理本地存储，云端副本需重新整理或手动处理。"
                                             ),
@@ -1434,7 +1612,7 @@ class MusicLyricsMulti(_PluginBase):
                                         "props": {
                                             "model": "embedded_word_cleanup_enabled",
                                             "label": "清理内嵌逐字歌词",
-                                            "hint": "关闭后不监听整理完成事件",
+                                            "hint": "关闭后不监听刮削/整理完成事件",
                                             "persistent-hint": True,
                                         },
                                     }
@@ -1485,7 +1663,7 @@ class MusicLyricsMulti(_PluginBase):
                                             "model": "embedded_word_stable_seconds",
                                             "label": "文件稳定等待（秒）",
                                             "type": "number",
-                                            "placeholder": "8",
+                                            "placeholder": "2",
                                             "hint": "音频签名连续不变多久后开始检查",
                                             "persistent-hint": True,
                                         },
@@ -1502,8 +1680,8 @@ class MusicLyricsMulti(_PluginBase):
                                             "model": "embedded_word_poll_seconds",
                                             "label": "轮询间隔（秒）",
                                             "type": "number",
-                                            "placeholder": "3",
-                                            "hint": "等待刮削锁与旁挂 .lrc 的检查间隔",
+                                            "placeholder": "1",
+                                            "hint": "等待同步歌词记录的检查间隔",
                                             "persistent-hint": True,
                                         },
                                     }
@@ -1540,8 +1718,8 @@ class MusicLyricsMulti(_PluginBase):
             "max_candidates": 4,
             "embedded_word_cleanup_enabled": True,
             "embedded_word_cleanup_dry_run": True,
-            "embedded_word_stable_seconds": 8,
-            "embedded_word_poll_seconds": 3,
+            "embedded_word_stable_seconds": 2,
+            "embedded_word_poll_seconds": 1,
             "embedded_word_max_wait_seconds": 900,
             "embedded_word_notify": False,
         }

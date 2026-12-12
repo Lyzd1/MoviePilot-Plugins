@@ -21,6 +21,7 @@ import re
 import shutil
 import statistics
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, List, Optional, Sequence, Tuple
@@ -34,6 +35,30 @@ _METADATA_LINE_PATTERN = re.compile(
     r"^\s*\[(?:ti|ar|al|by|offset|length|re|ve|tool)\s*:.*\]\s*$",
     re.IGNORECASE,
 )
+# 同步歌词记录匹配：括号注释与标点只用于生成匹配键
+_IDENTITY_BRACKET_RE = re.compile(r"[\(（\[【][^\)）\]】]*[\)）\]】]")
+_IDENTITY_NON_WORD_RE = re.compile(r"[^\w]+", flags=re.UNICODE)
+# 记录匹配的时长容差（秒）
+_IDENTITY_DURATION_TOLERANCE = 3.0
+# 不同标签容器的歌词身份键（归一化后）到字段的映射
+_IDENTITY_TAG_FIELDS = {
+    "title": "title",
+    "tit2": "title",
+    "\xa9nam": "title",
+    "artist": "artist",
+    "tpe1": "artist",
+    "\xa9art": "artist",
+    "author": "artist",
+    "wm/author": "artist",
+    "albumartist": "albumartist",
+    "album_artist": "albumartist",
+    "tpe2": "albumartist",
+    "aart": "albumartist",
+    "album": "album",
+    "talb": "album",
+    "\xa9alb": "album",
+    "wm/albumtitle": "album",
+}
 
 # Vorbis / FLAC 歌词键（去掉空格、下划线并小写后比较）
 _WORD_LEVEL_VORBIS_KEYS = frozenset(
@@ -229,6 +254,183 @@ def find_line_level_sidecar(audio_path: Path) -> Tuple[Optional[Path], str]:
         if os.path.splitext(name)[0].casefold() == stem.casefold():
             return parent / name, f"大小写不一致（{name}）"
     return None, "同目录未找到行级 .lrc"
+
+
+@dataclass(frozen=True)
+class LyricsRecord:
+    """本插件刚为某首歌拿到同步歌词时留下的内存记录。"""
+
+    title: str
+    artists: Tuple[str, ...] = ()
+    album: str = ""
+    duration: Optional[float] = None
+    created_at: float = 0.0
+
+
+@dataclass(frozen=True)
+class AudioIdentity:
+    """从音频文件标签读出的身份信息（未归一化，供匹配使用）。"""
+
+    title: str = ""
+    artists: Tuple[str, ...] = ()
+    album: str = ""
+    duration: Optional[float] = None
+
+
+def normalize_identity_text(value: Any) -> str:
+    """生成同步歌词记录匹配键：去括号注释、casefold、去标点与空白。"""
+    text = _IDENTITY_BRACKET_RE.sub("", str(value or "")).strip()
+    return _IDENTITY_NON_WORD_RE.sub("", text.casefold())
+
+
+def _identity_artists(value: Any) -> Tuple[str, ...]:
+    """把单值 / 多值艺人字段归一化为去重元组。"""
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        raw_items: List[Any] = [value]
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        raw_items = list(value)
+    else:
+        raw_items = [value]
+    names: List[str] = []
+    for item in raw_items:
+        name = normalize_identity_text(item)
+        if name and name not in names:
+            names.append(name)
+    return tuple(names)
+
+
+def _coerce_identity_duration(value: Any) -> Optional[float]:
+    """把时长安全转成正的浮点秒数；不可用时返回 None。"""
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    return seconds if seconds > 0 else None
+
+
+def build_lyrics_record(
+    title: Any,
+    artists: Any = (),
+    album: Any = "",
+    duration: Any = None,
+    created_at: Optional[float] = None,
+) -> LyricsRecord:
+    """用宿主查询条件构造一条归一化的同步歌词记录。"""
+    return LyricsRecord(
+        title=normalize_identity_text(title),
+        artists=_identity_artists(artists),
+        album=normalize_identity_text(album),
+        duration=_coerce_identity_duration(duration),
+        created_at=time.time() if created_at is None else float(created_at),
+    )
+
+
+def match_lyrics_record(
+    record: Optional[LyricsRecord],
+    title: Any,
+    artists: Any = (),
+    album: Any = "",
+    duration: Any = None,
+) -> bool:
+    """判断音频标签身份是否命中一条同步歌词记录。
+
+    命中条件：标题规范化后相等；专辑双方都有值时相等；时长双方都有值时
+    差值不超过 3 秒；艺人双方都有值时至少有一个名字相同。任一侧缺少某项
+    信息时该项不参与否决，避免宿主标签缺字段导致永远无法确认。
+
+    :param record: :func:`build_lyrics_record` 构造的记录
+    :param title: 音频标签标题
+    :param artists: 音频标签艺人（单值或多值）
+    :param album: 音频标签专辑
+    :param duration: 音频时长（秒）
+    :return: 命中返回 True
+    """
+    if record is None:
+        return False
+    record_title = normalize_identity_text(record.title)
+    if not record_title or record_title != normalize_identity_text(title):
+        return False
+
+    record_album = normalize_identity_text(record.album)
+    audio_album = normalize_identity_text(album)
+    if record_album and audio_album and record_album != audio_album:
+        return False
+
+    record_duration = _coerce_identity_duration(record.duration)
+    audio_duration = _coerce_identity_duration(duration)
+    if record_duration is not None and audio_duration is not None:
+        if abs(record_duration - audio_duration) > _IDENTITY_DURATION_TOLERANCE:
+            return False
+
+    record_artists = set(_identity_artists(record.artists))
+    audio_artists = set(_identity_artists(artists))
+    if record_artists and audio_artists and not (record_artists & audio_artists):
+        return False
+    return True
+
+
+def _normalize_identity_key(value: Any) -> str:
+    """标签键归一化：casefold 并去掉空格、下划线。"""
+    return str(value).casefold().replace(" ", "").replace("_", "")
+
+
+def _identity_tag_texts(value: Any) -> List[str]:
+    """把任意标签值（字符串 / 帧 / 多值）拆成非空文本列表。"""
+    texts: List[str] = []
+    for item in _as_value_list(value):
+        inner = getattr(item, "text", None)
+        candidates = _as_value_list(inner) if inner is not None else [item]
+        for candidate in candidates:
+            text = _coerce_text(candidate).strip()
+            if text and text not in texts:
+                texts.append(text)
+    return texts
+
+
+def read_audio_identity(path: Path) -> Optional[AudioIdentity]:
+    """用 mutagen 读取音频标签身份；无法识别或读取失败时返回 None。
+
+    ``mutagen`` 只在函数内部导入，保证本模块的纯判定逻辑可在没有 mutagen
+    的环境里直接单测。
+    """
+    try:
+        import mutagen  # type: ignore
+
+        try:
+            audio = mutagen.File(str(path), easy=True)
+        except Exception:
+            audio = None
+        if audio is None:
+            audio = mutagen.File(str(path))
+        if audio is None:
+            return None
+
+        tags = getattr(audio, "tags", None) or {}
+        values: dict = {"title": [], "artist": [], "albumartist": [], "album": []}
+        try:
+            tag_items = list(tags.items())
+        except Exception:
+            tag_items = []
+        for key, value in tag_items:
+            field = _IDENTITY_TAG_FIELDS.get(_normalize_identity_key(key))
+            if field is None:
+                continue
+            for text in _identity_tag_texts(value):
+                if text not in values[field]:
+                    values[field].append(text)
+
+        artists = values["artist"] or values["albumartist"]
+        length = getattr(getattr(audio, "info", None), "length", None)
+        return AudioIdentity(
+            title=values["title"][0] if values["title"] else "",
+            artists=tuple(artists),
+            album=values["album"][0] if values["album"] else "",
+            duration=_coerce_identity_duration(length),
+        )
+    except Exception:
+        return None
 
 
 def audio_signature(path: Path) -> Tuple[int, int, int]:

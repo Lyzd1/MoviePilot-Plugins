@@ -35,9 +35,11 @@ if _PACKAGE not in sys.modules:
 
 from musiclyricsmulti.embedded import (  # noqa: E402
     audio_signature,
+    build_lyrics_record,
     detect_word_level_sylt,
     detect_word_level_text,
     find_line_level_sidecar,
+    match_lyrics_record,
 )
 
 _A2_SAMPLE = """[ti:我不难过]
@@ -191,6 +193,76 @@ class FindSidecarTest(unittest.TestCase):
             found, note = find_line_level_sidecar(audio)
             self.assertIsNone(found)
             self.assertIn("未找到", note)
+
+
+class LyricsRecordMatchTest(unittest.TestCase):
+    """``match_lyrics_record`` 同步歌词记录正反例。"""
+
+    def setUp(self) -> None:
+        self.record = build_lyrics_record(
+            "我不难过",
+            ["李荣浩"],
+            "单曲",
+            260,
+            created_at=1000.0,
+        )
+
+    def test_exact_identity_matches(self) -> None:
+        self.assertTrue(
+            match_lyrics_record(self.record, "我不难过", ["李荣浩"], "单曲", 260)
+        )
+
+    def test_title_brackets_and_case_are_normalized(self) -> None:
+        self.assertTrue(
+            match_lyrics_record(
+                self.record, "我不难过 (Remastered)", ["李荣浩"], "单曲", 260
+            )
+        )
+
+    def test_artist_alias_any_hit_matches(self) -> None:
+        record = build_lyrics_record(
+            "我不难过", ["李荣浩", "Ronghao Li"], "单曲", 260
+        )
+        self.assertTrue(
+            match_lyrics_record(record, "我不难过", ["Ronghao Li"], "单曲", 260)
+        )
+
+    def test_duration_within_three_seconds_matches(self) -> None:
+        self.assertTrue(
+            match_lyrics_record(self.record, "我不难过", ["李荣浩"], "单曲", 263)
+        )
+        self.assertTrue(
+            match_lyrics_record(self.record, "我不难过", ["李荣浩"], "单曲", 257)
+        )
+
+    def test_duration_over_three_seconds_rejects(self) -> None:
+        self.assertFalse(
+            match_lyrics_record(self.record, "我不难过", ["李荣浩"], "单曲", 264)
+        )
+
+    def test_artist_mismatch_rejects(self) -> None:
+        self.assertFalse(
+            match_lyrics_record(self.record, "我不难过", ["陈奕迅"], "单曲", 260)
+        )
+
+    def test_album_mismatch_rejects(self) -> None:
+        self.assertFalse(
+            match_lyrics_record(self.record, "我不难过", ["李荣浩"], "模特", 260)
+        )
+
+    def test_missing_album_or_duration_does_not_reject(self) -> None:
+        self.assertTrue(match_lyrics_record(self.record, "我不难过", ["李荣浩"], "", 260))
+        self.assertTrue(
+            match_lyrics_record(self.record, "我不难过", ["李荣浩"], "单曲", None)
+        )
+
+    def test_title_mismatch_rejects(self) -> None:
+        self.assertFalse(
+            match_lyrics_record(self.record, "模特", ["李荣浩"], "单曲", 260)
+        )
+
+    def test_none_record_rejects(self) -> None:
+        self.assertFalse(match_lyrics_record(None, "我不难过", ["李荣浩"], "单曲", 260))
 
 
 class AudioSignatureTest(unittest.TestCase):
